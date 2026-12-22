@@ -30,6 +30,11 @@ pub const SOURCE_FAIL_LIMIT: u32 = 5;
 /// closed loop is abandoned and the duty is pinned at 100% *bypassing* the
 /// slew limiter. The loop is gentle by design — this is its hard backstop.
 pub const EMERGENCY_MARGIN_C: f32 = 8.0;
+/// Budget mode: the emergency pin releases once the reading falls back this
+/// far above `budget_c` (design §4: trigger at `budget + 8`, release at
+/// `budget + 3` — the ServerGuard-style latch that keeps a reading hovering
+/// near the margin from making the fan flap).
+pub const EMERGENCY_RELEASE_C: f32 = 3.0;
 
 /// Budget mode probing (the "learn the minimum that works" half of the loop):
 /// with the temperature parked inside the band, the duty walks down 2% at a
@@ -109,13 +114,16 @@ fn budget_probe(
     if let Some(from) = st.probe_from {
         let target = from - PROBE_STEP;
         if over {
-            // Failed: the duty we came from was the last sufficient one. Stop
-            // probing and back off exponentially; adding air stays `base`'s job.
+            // Failed: the duty we came from was the last sufficient one. Fall
+            // back to it (not to the add-air target — the overshoot was the
+            // probe's own doing), remember it as the learned floor, and back
+            // off exponentially.
             st.probe_from = None;
+            st.learned_floor = Some(from);
             let interval = st.probe_interval_s.max(PROBE_COOLDOWN_MIN_S);
             st.probe_interval_s = (interval * 2.0).min(PROBE_COOLDOWN_MAX_S);
             st.next_probe_at = Some(now + Duration::from_secs_f32(st.probe_interval_s));
-            return base;
+            return from;
         }
         if st.last_duty <= target + 0.01 {
             // Survived all the way down: the new level is the resting point.
@@ -208,6 +216,14 @@ pub struct ChannelState {
     /// Budget mode: the duty the running downward probe started from
     /// (`None` = not probing).
     pub probe_from: Option<f32>,
+    /// Budget mode: the last duty a failed probe fell back from — the level
+    /// known to hold the band (the "learned floor", design §8). Memory-only,
+    /// like the rest of the probe state: a reboot re-learns.
+    pub learned_floor: Option<f32>,
+    /// Budget mode: emergency backstop latch (design §4). Trips past
+    /// `budget_c + EMERGENCY_MARGIN_C`, holds until the reading falls to
+    /// `budget_c + EMERGENCY_RELEASE_C`.
+    pub emergency_latched: bool,
     /// Budget mode: cooldown between probes in seconds (exponential backoff).
     pub probe_interval_s: f32,
     /// Budget mode: earliest time the next probe may start.
@@ -356,10 +372,6 @@ impl Engine {
         // Budget mode swaps the decision layer; everything downstream (the
         // hysteresis bypass below, the slew limiter, spin-up, clamp) is shared.
         // Past `budget_c + EMERGENCY_MARGIN_C` the gentle loop is off the table.
-        let emergency = matches!(c.mode, FanMode::Budget)
-            && c.budget_c.is_finite()
-            && c.budget_c > 0.0
-            && eff_temp > c.budget_c + EMERGENCY_MARGIN_C;
         let curve_duty = if matches!(c.mode, FanMode::Budget) {
             let base = budget_decide(c, eff_temp, state.last_duty);
             budget_probe(c, state, eff_temp, base, now)
@@ -456,8 +468,18 @@ impl Engine {
 
         // Budget emergency: past the hard margin, pin 100% without waiting for
         // the ramp — the closed loop is gentle by design, this is the backstop.
-        if emergency {
-            duty = 100.0;
+        // Latched like the ServerGuard (design §4): it trips past `budget + 8`
+        // and only releases once the reading falls back to `budget + 3`, so a
+        // temperature hovering near the margin cannot make the fan flap.
+        if matches!(c.mode, FanMode::Budget) && c.budget_c.is_finite() && c.budget_c > 0.0 {
+            if eff_temp > c.budget_c + EMERGENCY_MARGIN_C {
+                state.emergency_latched = true;
+            } else if eff_temp <= c.budget_c + EMERGENCY_RELEASE_C {
+                state.emergency_latched = false;
+            }
+            if state.emergency_latched {
+                duty = 100.0;
+            }
         }
 
         // --- spin-up: kick from standstill, then hold for SPIN_UP_MS ---
@@ -1026,9 +1048,52 @@ mod tests {
         // Cooldown passed, still steady: probe 2 → 96.
         assert!(duty_ok(e.targets(&cfg, &one(57.0), t0 + SEC * 600)[0], 96.0));
         // The temperature leaves the band upwards mid-probe: judged failed,
-        // the cooldown doubles, and the add-air decision goes through.
-        assert!(duty_ok(e.targets(&cfg, &one(63.0), t0 + SEC * 601)[0], 100.0));
+        // the cooldown doubles, and the duty falls back to the pre-probe level
+        // (the learned floor) — the overshoot was the probe's own doing.
+        assert!(duty_ok(e.targets(&cfg, &one(63.0), t0 + SEC * 601)[0], 98.0));
+        assert_eq!(e.states[0].learned_floor, Some(98.0));
         assert_eq!(e.states[0].probe_interval_s, PROBE_COOLDOWN_MIN_S * 2.0);
         assert!(e.states[0].probe_from.is_none());
+    }
+
+    /// §4: the emergency pin is latched — it trips past `budget + 8` and holds
+    /// even after the reading dips back under the trigger, until it falls to
+    /// the `budget + 3` release line.
+    #[test]
+    fn budget_emergency_latches_until_the_release_line() {
+        let mut c = budget_chan(60.0, 5.0);
+        c.ramp_up_pct_s = 10.0; // a polite ramp that the latch must bypass
+        let cfg = app(c);
+        let mut e = Engine::new(1);
+        let t0 = Instant::now();
+        assert!(duty_ok(e.targets(&cfg, &one(40.0), t0)[0], 0.0)); // seed below the band
+        assert!(duty_ok(e.targets(&cfg, &one(69.0), t0 + SEC)[0], 100.0)); // trips and latches
+        assert!(e.states[0].emergency_latched);
+        // The duty is knocked down while still latched (e.g. an external
+        // write): 66 is under the 68 trigger but over the 63 release line, so
+        // the latch keeps pinning instead of letting the ramp walk back up.
+        e.note_write(0, 60.0, t0 + SEC * 2);
+        assert!(duty_ok(e.targets(&cfg, &one(66.0), t0 + SEC * 3)[0], 100.0));
+        assert!(e.states[0].emergency_latched);
+        // 62 <= 63: the latch releases and the ordinary loop takes over.
+        assert!(duty_ok(e.targets(&cfg, &one(62.0), t0 + SEC * 4)[0], 100.0));
+        assert!(!e.states[0].emergency_latched);
+    }
+
+    /// §10: the inside-band hold and the below-band fall must work without the
+    /// curve hysteresis stacking a second hold band on top of the budget's own
+    /// deadband.
+    #[test]
+    fn budget_skips_curve_hysteresis() {
+        let mut c = budget_chan(60.0, 5.0);
+        c.ramp_down_pct_s = 100.0; // land moves immediately
+        let cfg = app(c);
+        let mut e = Engine::new(1);
+        let t0 = Instant::now();
+        assert!(duty_ok(e.targets(&cfg, &one(65.0), t0)[0], 100.0)); // over -> 100
+        assert!(duty_ok(e.targets(&cfg, &one(57.0), t0 + SEC)[0], 100.0)); // in band: hold
+        // 54 is below the band; the curve hysteresis would hold until 57 - 5
+        // = 52, the budget's own deadband must release at once.
+        assert!(duty_ok(e.targets(&cfg, &one(54.0), t0 + SEC * 2)[0], 0.0));
     }
 }

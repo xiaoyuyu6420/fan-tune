@@ -170,10 +170,15 @@ pub fn read_gpu() -> Option<(f32, f32)> {
     Some((t, u))
 }
 
-/// NVMe temps via smartctl. Returns [(drive index, temp C)] for /dev/sda..sdc.
+/// NVMe temps via smartctl. Returns [(drive index, temp C)] where the index
+/// is the model-derived [`stable_index`] — the same key space the GUI's
+/// `read_smart_full` uses, so `nvme:N` means the same physical drive in both
+/// controllers. (This used to return the raw probe order here and leave the
+/// stable mapping to the caller, but the daemon never applied it: the same
+/// key then pointed at different drives depending on which controller ran.)
 pub fn read_smart_drives() -> Vec<(usize, f32)> {
-    let mut out = Vec::new();
     let candidates = smartctl_candidates();
+    let mut probed: Vec<(usize, String, f32)> = Vec::new();
     for (i, dev) in drives().iter().enumerate() {
         for exe in &candidates {
             let mut cmd = std::process::Command::new(exe);
@@ -181,26 +186,18 @@ pub fn read_smart_drives() -> Vec<(usize, f32)> {
             let Some(bytes) = run_tool(&mut cmd, SMARTCTL_TIMEOUT) else {
                 continue;
             };
-            let s = String::from_utf8_lossy(&bytes);
-            let mut found = None;
-            for line in s.lines() {
-                if let Some(rest) = line.strip_prefix("Temperature:") {
-                    if let Ok(t) = rest.trim().trim_end_matches("Celsius").trim().parse::<f32>() {
-                        found = Some(t);
-                    }
-                    break;
-                }
-            }
-            if found.is_some() {
-                // index is fixed up by the caller against the model list; see
-                // read_smart_full — read_smart_drives keeps the probe index and
-                // lets the daemon resolve it, because a second smartctl sweep
-                // here would double an already slow path.
-                out.push((i, found.unwrap()));
+            if let Some((_, temp, model, _)) = parse_smart(&String::from_utf8_lossy(&bytes), i) {
+                probed.push((i, model, temp));
             }
             break;
         }
     }
+    let identity: Vec<(usize, String)> = probed.iter().map(|(i, m, _)| (*i, m.clone())).collect();
+    let mut out: Vec<(usize, f32)> = probed
+        .into_iter()
+        .map(|(probe, model, temp)| (stable_index(probe, &model, &identity), temp))
+        .collect();
+    out.sort_by_key(|(i, _)| *i);
     out
 }
 

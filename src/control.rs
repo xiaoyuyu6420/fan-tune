@@ -68,8 +68,8 @@ pub const STALE_DATA_MS: u128 = 6000;
 /// Duty the "quiet" one-click override writes.
 pub const QUIET_DUTY: f32 = 40.0;
 /// Duty the "full speed" one-click override (and the server thermal guard)
-/// writes.
-const FULL_DUTY: f32 = 100.0;
+/// writes. One definition shared with the GUI's tray menu and overlay panel.
+pub const FULL_DUTY: f32 = 100.0;
 
 /// Everything one pass needs that is not persistent engine state.
 pub struct PassInput<'a> {
@@ -138,13 +138,29 @@ impl ControlPass {
     ) -> PassOutput {
         let mut out = PassOutput::default();
 
+        // One place that turns a hardware write into either `written[i] =
+        // Some(duty)` or a logged failure — a rejected write must not be
+        // reported as "written" to the UI, and must not be forgotten.
+        let write = |i: usize, duty: f32, out: &mut PassOutput| -> bool {
+            match hw.set_duty_pct(i, duty) {
+                Ok(()) => {
+                    out.written[i] = Some(duty);
+                    true
+                }
+                Err(e) => {
+                    log(&format!("channel {i}: write {duty:.0}% failed: {e}"));
+                    false
+                }
+            }
+        };
+
         // --- identification pulse: an explicit, temporary request ---
         // It outranks the overlay and the curves — the user asked for it.
         if let Some((ch, until)) = input.pulse {
             if now < until && ch < hw.fan_count() {
-                let _ = hw.set_duty_pct(ch, FULL_DUTY);
-                self.engine.note_write(ch, FULL_DUTY, now);
-                out.written[ch] = Some(FULL_DUTY);
+                if write(ch, FULL_DUTY, &mut out) {
+                    self.engine.note_write(ch, FULL_DUTY, now);
+                }
                 self.reset_failures(log);
                 return out;
             }
@@ -183,9 +199,9 @@ impl ControlPass {
                 if c.hands_off() {
                     continue;
                 }
-                let _ = hw.set_duty_pct(i, duty);
-                self.engine.note_write(i, duty, now);
-                out.written[i] = Some(duty);
+                if write(i, duty, &mut out) {
+                    self.engine.note_write(i, duty, now);
+                }
             }
         } else {
             // `resolve` must be `Fn` (it is called once per source per
@@ -234,11 +250,9 @@ impl ControlPass {
                 };
                 match want {
                     Some(duty) => {
-                        let _ = hw.set_duty_pct(i, duty);
-                        if matches!(c.mode, FanMode::Manual) {
+                        if write(i, duty, &mut out) && matches!(c.mode, FanMode::Manual) {
                             self.engine.note_write(i, duty, now);
                         }
-                        out.written[i] = Some(duty);
                     }
                     None => {
                         // a curve/budget channel with no data is a real failure
@@ -287,9 +301,9 @@ impl ControlPass {
                 && !c.hands_off()
                 && matches!(c.mode, FanMode::Curve | FanMode::Budget)
             {
-                let _ = hw.set_duty_pct(i, SAFE_DUTY);
-                self.engine.note_write(i, SAFE_DUTY, now);
-                out.written[i] = Some(SAFE_DUTY);
+                if write(i, SAFE_DUTY, &mut out) {
+                    self.engine.note_write(i, SAFE_DUTY, now);
+                }
             }
         }
         out.safe = true;

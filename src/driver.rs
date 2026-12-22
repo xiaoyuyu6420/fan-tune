@@ -905,12 +905,6 @@ pub fn uninstall_service() {
     }
 }
 
-#[allow(dead_code)]
-fn _unused(_: HANDLE) {}
-const _: () = {
-    // touch SERVICE_STOPPED so the import isn't flagged unused on some versions
-    let _ = SERVICE_STOPPED;
-};
 #[cfg(test)]
 mod tests {
     use super::*;

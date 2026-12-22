@@ -80,7 +80,8 @@ fn main() {
                  \x20                      while open; stops the daemon on start and\n\
                  \x20                      hands control back to it on exit\n\
                  \x20 tray                 same as gui, but starts hidden (autostart)\n\
-                 \x20 daemon               background curve loop (GUI-exit fallback)\n\
+                 \x20                      and is the GUI-exit successor\n\
+                 \x20 daemon               headless background control loop\n\
                  \x20 install              register tray GUI as logon autostart task (admin)\n\
                  \x20 uninstall            remove the scheduled task"
             );
@@ -505,9 +506,11 @@ fn cmd_install_task() {
     let o = String::from_utf8_lossy(&out.stdout).to_string();
     let e = String::from_utf8_lossy(&out.stderr).to_string();
     println!("{o}{e}");
-    if !e.contains("拒绝") && !o.is_empty() {
+    // The exit code, not the stderr text: "拒绝"/"ERROR:" only appears on some
+    // localisations, while schtasks sets a non-zero code on every failure.
+    if out.status.success() {
         println!("[+] FanTune tray GUI registered (logon autostart, restart on failure)");
-        println!("[+] on exit it hands control to the background daemon");
+        println!("[+] on exit it hands control to a background tray instance");
         // start it right away
         let run = std::process::Command::new("schtasks")
             .args(["/Run", "/TN", "FanTune"])

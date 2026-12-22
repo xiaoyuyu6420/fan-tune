@@ -274,6 +274,13 @@ fn main() {
             let idx = ch - 1;
             let mut ctrl = controller::Controller::open().expect("controller");
             let out = controller::OUTPUTS[idx];
+            if count == 0 || from >= out.leds || count > out.leds - from {
+                eprintln!(
+                    "[err] 灯珠范围越界：{} 只有 {} 颗（--from {from} --count {count}）",
+                    out.name, out.leds
+                );
+                std::process::exit(2);
+            }
             println!(
                 "[walk] {}：灯珠 {from}..{}，每颗 {step}ms，颜色 #{:02X}{:02X}{:02X}",
                 out.name,

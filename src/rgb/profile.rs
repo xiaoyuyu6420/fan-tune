@@ -84,7 +84,20 @@ impl RgbProfile {
         let path = RgbProfile::path();
         let text = match std::fs::read_to_string(&path) {
             Ok(s) => s,
-            Err(_) => return (None, None),
+            // No main file — usually a fresh install. If a previous failure
+            // renamed it away, the backup keeps being used until the next save.
+            Err(_) => {
+                let bak = path.with_extension("json.bak");
+                if let Ok(s) = std::fs::read_to_string(&bak) {
+                    if let Ok(p) = serde_json::from_str::<RgbProfile>(&s) {
+                        return (
+                            Some(p),
+                            Some(format!("灯光主配置缺失，已改用备份 {}", bak.display())),
+                        );
+                    }
+                }
+                return (None, None);
+            }
         };
         match serde_json::from_str::<RgbProfile>(&text) {
             Ok(p) => (Some(p), None),

@@ -353,24 +353,20 @@ impl Nct<Driver> {
             // activate the logical device (register 0x30 bit0 = 1)
             driver.write_io_port(reg_port, 0x30);
             let activate = driver.read_io_port(val_port);
-            eprintln!("[debug] LDN 0x0B activate register = 0x{activate:02X}");
             if activate & 1 == 0 {
                 driver.write_io_port(val_port, activate | 0x01);
-                eprintln!("[debug] activated LDN (wrote 0x{:02X})", activate | 0x01);
             }
             // read base address (BAR) twice and compare
             driver.write_io_port(reg_port, 0x60);
-            let bar_lo = driver.read_io_port(val_port);
+            let _ = driver.read_io_port(val_port);
             driver.write_io_port(reg_port, 0x61);
-            let bar_hi = driver.read_io_port(val_port);
-            let bar = ((bar_hi as u16) << 8) | bar_lo as u16;
+            let _ = driver.read_io_port(val_port);
             // also try alternate BAR registers 0x62/0x63
             driver.write_io_port(reg_port, 0x62);
             let bar2_lo = driver.read_io_port(val_port);
             driver.write_io_port(reg_port, 0x63);
             let bar2_hi = driver.read_io_port(val_port);
             let bar2 = ((bar2_hi as u16) << 8) | bar2_lo as u16;
-            eprintln!("[debug] BAR0(0x60/61)=0x{bar:04X}  BAR1(0x62/63)=0x{bar2:04X}");
             driver.write_io_port(reg_port, 0x60);
             let bar_lo = driver.read_io_port(val_port);
             driver.write_io_port(reg_port, 0x61);
@@ -397,25 +393,17 @@ impl Nct<Driver> {
                 ));
             }
             let port = if bar & 0x07 == 0x05 { bar & 0xFFF8 } else { bar };
-            eprintln!("[debug] reg_port=0x{reg_port:02X} id=0x{id:02X} rev=0x{rev:02X} bar=0x{bar:04X} port=0x{port:04X}");
             let nct = Nct { driver: driver.clone(), port, spec, initial: std::sync::Mutex::new(std::array::from_fn(|_| None)), io: std::sync::Arc::new(std::sync::Mutex::new(())), slow: Default::default(), originals: std::path::PathBuf::new() };
-            let vid_hi = nct.read_reg(VENDOR_ID_HIGH);
-            let vid_lo = nct.read_reg(VENDOR_ID_LOW);
-            let vid = (vid_hi as u16) << 8 | vid_lo as u16;
-            eprintln!("[debug] vendor hi=0x{vid_hi:02X} lo=0x{vid_lo:02X} -> 0x{vid:04X}");
             if nct.vendor_ok() {
                 return Ok(nct);
             }
             // BAR didn't work — try common Nuvoton EC base addresses
-            eprintln!("[debug] BAR-based vendor check failed, trying common bases...");
             for try_port in [0x290u16, 0xA00, 0x800, 0x500, 0x250, 0xA20, 0x228, 0xFF00] {
                 let nct2 = Nct { driver: driver.clone(), port: try_port, spec, initial: std::sync::Mutex::new(std::array::from_fn(|_| None)), io: std::sync::Arc::new(std::sync::Mutex::new(())), slow: Default::default(), originals: std::path::PathBuf::new() };
                 let vid_hi = nct2.read_reg(VENDOR_ID_HIGH);
                 let vid_lo = nct2.read_reg(VENDOR_ID_LOW);
                 let vid = (vid_hi as u16) << 8 | vid_lo as u16;
-                eprintln!("[debug]   try 0x{try_port:04X}: vid=0x{vid:04X}");
                 if vid == NUVOTON_VENDOR_ID {
-                    eprintln!("[debug]   FOUND at 0x{try_port:04X}");
                     return Ok(nct2);
                 }
             }

@@ -231,7 +231,25 @@ impl AppConfig {
         let path = config_path();
         let text = match std::fs::read_to_string(&path) {
             Ok(s) => s,
-            Err(_) => return (AppConfig::default_with_7(), None), // no file yet
+            // No main file — usually a fresh install. If a previous failure
+            // renamed it away and no save has rebuilt it since, the last good
+            // backup must keep being used: a silent revert to defaults would
+            // drop curves that cannot be re-derived.
+            Err(_) => {
+                let bak = path.with_extension("json.bak");
+                if let Ok(s) = std::fs::read_to_string(&bak) {
+                    if let Ok(cfg) = serde_json::from_str::<AppConfig>(&s) {
+                        return (
+                            cfg,
+                            Some(format!(
+                                "主配置文件缺失\n\n已改用上一版备份：{}\n请尽快保存一次配置以重建主文件",
+                                bak.display()
+                            )),
+                        );
+                    }
+                }
+                return (AppConfig::default_with_7(), None);
+            }
         };
         match serde_json::from_str::<AppConfig>(&text) {
             Ok(cfg) => (cfg, None),

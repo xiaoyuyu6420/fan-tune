@@ -14,7 +14,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use crate::config::{eval_curve, AppConfig, FanChannelConfig, FanMode, FanProfile, SourceCombine};
-use crate::control::{ControlPass, PassInput, QUIET_DUTY};
+use crate::control::{ControlPass, FULL_DUTY, PassInput, QUIET_DUTY};
 use crate::nct::{Nct, NctReading, FAN_COUNT};
 use crate::nvme;
 use fan_tune::rgb::{self, Diffusion, RgbEngine, RgbProfile, Shape, Strategy};
@@ -726,17 +726,21 @@ fn take_over_from_daemon() {
     glog("warning: daemon still alive after force attempts");
 }
 
-/// Hand control to a successor on a NORMAL exit: a direct detached spawn, not
-/// the scheduled task — the task refuses to start a second instance while ours
+/// Hand control to a successor on exit: a direct detached spawn, not the
+/// scheduled task — the task refuses to start a second instance while ours
 /// still runs (IgnoreNew), and the successor must open the driver device
 /// BEFORE we release it, or the kernel driver unloads and hangs for minutes.
-/// The task takes over again at the next logon. Returns whether a successor
-/// was launched; the caller then waits briefly for the handle overlap.
-fn start_daemon_fallback() -> bool {
+/// The task takes over again at the next logon. `mode` is "tray" for a normal
+/// exit (GUI round-trip) or "daemon" when the GUI backend cannot start (e.g.
+/// OpenGL 2.0+ unavailable on the display adapter): a headless successor
+/// keeps the fans under control instead of respawning a GUI that would die
+/// the same way in a loop. Returns whether a successor was launched; the
+/// caller then waits briefly for the handle overlap.
+fn start_successor(mode: &str) -> bool {
     use std::os::windows::process::CommandExt;
     if let Ok(exe) = std::env::current_exe() {
         let mut cmd = std::process::Command::new(&exe);
-        cmd.arg("tray").creation_flags(DETACHED_PROCESS | CREATE_NO_WINDOW);
+        cmd.arg(mode).creation_flags(DETACHED_PROCESS | CREATE_NO_WINDOW);
         if let Some(dir) = exe.parent() {
             cmd.current_dir(dir);
         }
@@ -1550,14 +1554,34 @@ pub fn run(minimized: bool) -> Result<(), String> {
         glog("maintenance exit — config untouched, no successor spawned");
     }
     release_singleton(singleton);
+    // A GUI that never came up (run_native errored immediately, e.g. OpenGL
+    // 2.0+ missing on the display adapter) must NOT respawn a tray successor:
+    // that successor needs the very same GUI backend and would die the same
+    // way, relaunching forever — each round toggling the fans between our
+    // takeover and the board default. Hand the fans to the headless daemon
+    // instead; the next healthy GUI launch takes them back as usual.
+    let gui_dead = result.is_err();
     let successor = if maint {
         false
+    } else if gui_dead {
+        if let Err(ref e) = result {
+            glog(&format!(
+                "GUI backend unavailable ({e}) — headless daemon takes the fans"
+            ));
+        }
+        start_successor("daemon")
     } else {
-        start_daemon_fallback()
+        start_successor("tray")
     };
     if successor {
         glog("successor launched — holding the device 8s for a clean overlap");
         std::thread::sleep(Duration::from_millis(8000));
+    }
+    if gui_dead && successor {
+        // The fans are safe with the daemon, so this is NOT a failure the
+        // task's RestartOnFailure should retry: exit 0, or the scheduler
+        // would spawn three more GUI rounds that each fling the fans again.
+        std::process::exit(0);
     }
     result
 }
@@ -1756,13 +1780,13 @@ fn create_tray(
                         if let Ok(mut o) = ovr.lock() {
                             *o = FanOverride::Full;
                         }
-                        set_all(100.0);
+                        set_all(FULL_DUTY);
                     }
                     "quiet" => {
                         if let Ok(mut o) = ovr.lock() {
                             *o = FanOverride::Quiet;
                         }
-                        set_all(40.0);
+                        set_all(QUIET_DUTY);
                     }
                     "profile_std" => {
                         profile_req.store(0, Ordering::Relaxed);
@@ -1774,7 +1798,7 @@ fn create_tray(
                         profile_req.store(2, Ordering::Relaxed);
                     }
                     // normal exit path: run_native returns → config saved →
-                    // daemon started by start_daemon_fallback(). The X button
+                    // tray successor started by start_successor(). The X button
                     // is intercepted in update() and only hides the window, so
                     // this menu item is the way to actually stop the app.
                     "quit" => {
@@ -2004,6 +2028,13 @@ impl App {
     fn apply_channel(&mut self, i: usize, cfg: &AppConfig) {
         let c = &cfg.channels[i];
         let name = channel_display_name(c);
+        if !c.managed() {
+            // `enabled: false` is a contract with the BIOS: nothing writes this
+            // channel, including one-shot applies from the panel. The control
+            // loop checks this too — this is the manual-path counterpart.
+            self.toast = Some((format!("{name}：未启用（交给 BIOS），不写入"), Instant::now()));
+            return;
+        }
         let res = match c.mode {
             FanMode::Manual => self.nct.set_duty_pct(i, c.manual_duty),
             FanMode::Curve => match self.resolve_channel(c) {
@@ -4002,9 +4033,6 @@ impl eframe::App for App {
                                 if apply_now {
                                     self.apply_channel(i, &cfg);
                                 }
-                                if apply_now {
-                                    self.apply_channel(i, &cfg);
-                                }
                                 if let FanMode::Manual = cfg.channels[i].mode {
                                     ui.horizontal(|ui| {
                                         let c = &mut cfg.channels[i];
@@ -4296,7 +4324,7 @@ egui::CollapsingHeader::new(theme::tracked_fitted(
         if prev_ovr != ovr {
             match ovr {
                 FanOverride::Full | FanOverride::Quiet => {
-                    let duty = if matches!(ovr, FanOverride::Full) { 100.0 } else { 40.0 };
+                    let duty = if matches!(ovr, FanOverride::Full) { FULL_DUTY } else { QUIET_DUTY };
                     for (i, c) in cfg.channels.iter().enumerate().take(self.nct.fan_count()) {
                         if c.hands_off() {
                             continue; // pump / enabled:false are not dragged along
