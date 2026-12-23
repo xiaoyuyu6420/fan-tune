@@ -353,9 +353,16 @@ impl StorageReader {
             if !e.ext.is_empty() {
                 self.drives[i].ext = e.ext.clone();
             }
-            if self.drives[i].source == TempSource::Smartctl {
+            // A drive the native paths never reached (or that went back to
+            // "None") gets its temperature from smartctl — and becomes a
+            // Smartctl-sourced drive, so `needs_smartctl` keeps the sweep
+            // going. The first version only filled drives whose source was
+            // already Smartctl, which nothing ever set: the temperatures were
+            // parsed, matched, and dropped on the floor.
+            if smart_temperature_applies(self.drives[i].source) {
                 if let Some(t) = e.temp {
                     self.drives[i].temp = Some(t);
+                    self.drives[i].source = TempSource::Smartctl;
                 }
             }
         }
@@ -414,6 +421,13 @@ impl StorageReader {
     }
 }
 
+/// Whether a smartctl temperature may stand in for this drive's current
+/// source. A drive on a native path keeps the native reading; anything else
+/// (None, or a previous Smartctl reading) takes the smartctl temperature.
+fn smart_temperature_applies(source: TempSource) -> bool {
+    !matches!(source, TempSource::NativeLogPage | TempSource::NativeProperty)
+}
+
 /// Match a drive to a smartctl report: serial (per-unit unique) beats model
 /// (not unique across twin drives); only a drive with no identity at all may
 /// fall back to aligning ranks, and only against an equally anonymous report.
@@ -449,9 +463,11 @@ fn match_entry<'a>(d: &DriveState, rank: usize, entries: &'a [SmartEntry]) -> Op
 // ---------------------------------------------------------------------------
 
 /// `IOCTL_STORAGE_QUERY_PROPERTY` =
-/// `CTL_CODE(0x2d /* IOCTL_STORAGE_BASE */, 0x0400, METHOD_BUFFERED, FILE_ANY_ACCESS)`
-/// = 0x002D1400 (matches the value observed on this machine).
-const IOCTL_STORAGE_QUERY_PROPERTY: u32 = (0x2d << 16) | (0x0400 << 2);
+/// `CTL_CODE(0x2d /* IOCTL_STORAGE_BASE */, 0x0500, METHOD_BUFFERED, FILE_ANY_ACCESS)`
+/// = 0x002D1400. The function code is 0x0500, not 0x0400: the first version
+/// computed `(0x0400 << 2)` and got 0x2D1000, so *every* query answered
+/// ERROR_INVALID_FUNCTION and the whole native path was dead on arrival.
+const IOCTL_STORAGE_QUERY_PROPERTY: u32 = (0x2d << 16) | (0x0500 << 2);
 
 /// Property IDs, counted off winioctl.h (SDK 10.0.26100): the tail of
 /// `STORAGE_PROPERTY_ID` is anchored at `StorageDeviceIoCapabilityProperty = 48`,
@@ -551,15 +567,18 @@ fn put32(b: &mut [u8], off: usize, v: u32) {
     b[off..off + 4].copy_from_slice(&v.to_le_bytes());
 }
 
-/// Input buffer for a protocol-specific property query:
-/// STORAGE_PROPERTY_QUERY (PropertyId, QueryType) at 0..8, then
-/// STORAGE_PROTOCOL_SPECIFIC_DATA at 8..48 (it sits in
-/// `AdditionalParameters`, which starts at byte 8). The struct is ten ULONGs
-/// (ntddstor.h/winioctl.h): ProtocolType, DataType, RequestValue,
-/// RequestSubValue, ProtocolDataOffset, ProtocolDataLength,
-/// FixedProtocolReturnData, SubValue2/3/4. `ProtocolDataOffset` is relative
-/// to the protocol-data structure itself — the Microsoft sample sets it to
-/// `sizeof(STORAGE_PROTOCOL_SPECIFIC_DATA)` = 40.
+/// Input buffer for a protocol-specific property query.
+///
+/// STORAGE_PROTOCOL_SPECIFIC_DATA (ten DWORDs: ProtocolType, DataType,
+/// RequestValue, RequestSubValue, ProtocolDataOffset, ProtocolDataLength,
+/// FixedProtocolReturnData, SubValue2/3/4) is written at **offset 8**, right
+/// after `PropertyId`/`QueryType` — inside `AdditionalParameters[0]` rather
+/// than after the 12-byte C `sizeof(STORAGE_PROPERTY_QUERY)` padding. That is
+/// what the storage stack copies out, and it was verified on a real
+/// machine: the query returns a 560-byte STORAGE_PROTOCOL_DATA_DESCRIPTOR
+/// (48-byte descriptor + 512-byte log page, data at 48 = 8 + the echoed
+/// ProtocolDataOffset of 40) with the block at 8, and fails with
+/// ERROR_INVALID_PARAMETER when the block starts at 12.
 fn build_protocol_query(data_type: u32, req: u32, sub: u32, data_len: u32) -> Vec<u8> {
     let mut b = vec![0u8; 52];
     put32(&mut b, 0, PROP_PROTOCOL_SPECIFIC);
@@ -568,9 +587,9 @@ fn build_protocol_query(data_type: u32, req: u32, sub: u32, data_len: u32) -> Ve
     put32(&mut b, 12, data_type);
     put32(&mut b, 16, req); // log page id / CNS
     put32(&mut b, 20, sub); // lower offset / namespace id
-    put32(&mut b, 24, 40); // ProtocolDataOffset
+    put32(&mut b, 24, 40); // ProtocolDataOffset (relative to the protocol block)
     put32(&mut b, 28, data_len); // ProtocolDataLength
-    // FixedProtocolReturnData and SubValue2/3/4 stay zero.
+    // FixedProtocolReturnData (32) and SubValue2/3/4 (36/40/44) stay zero.
     b
 }
 
@@ -598,7 +617,11 @@ struct DeviceIdentity {
 }
 
 fn query_identity(handle: HANDLE) -> Option<DeviceIdentity> {
-    let mut input = [0u8; 8];
+    // 12 bytes: sizeof(STORAGE_PROPERTY_QUERY) includes the AdditionalParameters
+    // byte and its padding. An 8-byte input fails with ERROR_BAD_LENGTH (24) —
+    // verified on real hardware, and it silently disabled the whole native path
+    // (identity included) until it was fixed.
+    let mut input = [0u8; 12];
     put32(&mut input, 0, PROP_DEVICE);
     let mut output = vec![0u8; 1024];
     let n = query_property(handle, &input, &mut output).ok()?;
@@ -732,7 +755,8 @@ fn parse_temperature_descriptor(buf: &[u8]) -> (Option<f32>, Vec<f32>) {
 }
 
 fn query_temperature_property(handle: HANDLE) -> Option<(f32, Vec<f32>)> {
-    let mut input = [0u8; 8];
+    // See query_identity: 8 bytes is ERROR_BAD_LENGTH, 12 works.
+    let mut input = [0u8; 12];
     put32(&mut input, 0, PROP_TEMPERATURE);
     let mut output = vec![0u8; TEMPERATURE_HEADER_SIZE + TEMPERATURE_INFO_SIZE * 16];
     let n = query_property(handle, &input, &mut output).ok()?;
@@ -1030,10 +1054,25 @@ const SMARTCTL_PROBE_TIMEOUT: Duration = Duration::from_secs(6);
 /// transport, so SATA and NVMe both work through the same /dev/sdX name (the
 /// old forced `-d nvme` made SATA drives error out).
 fn probe_device(exe: &str, dev: &str) -> Option<String> {
-    let mut cmd = std::process::Command::new(exe);
-    cmd.args(["-a", &format!("/dev/{dev}")]);
-    run_tool(&mut cmd, SMARTCTL_PROBE_TIMEOUT)
-        .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
+    // smartctl on Windows maps /dev/sdX to \Device\HarddiskX\Partition0 and
+    // cannot guess the protocol: without `-d nvme` (or `-d sat`) it answers
+    // "Unable to detect device type" and exits — the temperature never shows
+    // up. The pre-overhaul code passed `-d nvme`; this one tries NVMe first
+    // and falls back to SATA for the mixed machines.
+    let path = format!("/dev/{dev}");
+    let mut last: Option<String> = None;
+    for dtype in Some("nvme").into_iter().chain(Some("sat")) {
+        let mut cmd = std::process::Command::new(exe);
+        cmd.args(["-a", "-d", dtype, &path]);
+        if let Some(bytes) = run_tool(&mut cmd, SMARTCTL_PROBE_TIMEOUT) {
+            let text = String::from_utf8_lossy(&bytes).into_owned();
+            if text.contains("Temperature:") {
+                return Some(text);
+            }
+            last = Some(text);
+        }
+    }
+    last
 }
 
 /// All drives, one thread each (bounded so a pathological FANTUNE_DRIVES
@@ -1405,13 +1444,43 @@ Media and Data Integrity Errors:    0
     /// The protocol query buffer must match the documented layout exactly:
     /// 8-byte property header, 40-byte protocol block at offset 8,
     /// ProtocolDataOffset = 40 (relative to the protocol block itself).
+    /// smartctl only stands in for drives that have no native reading.
+    #[test]
+    fn smart_temperature_promotes_only_unnative_drives() {
+        assert!(smart_temperature_applies(TempSource::None));
+        assert!(smart_temperature_applies(TempSource::Smartctl));
+        assert!(!smart_temperature_applies(TempSource::NativeLogPage));
+        assert!(!smart_temperature_applies(TempSource::NativeProperty));
+    }
+
+    /// Read-only live check (no hardware writes): what does StorageReader
+    /// see on this machine right now? Run with
+    /// `cargo test --bin fan-tune storage_live -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn storage_live() {
+        let mut r = StorageReader::new();
+        let t0 = std::time::Instant::now();
+        let v = r.poll();
+        println!("poll took {:?}, native_ok={}, drives={}:", t0.elapsed(), r.native_ok, r.drives.len());
+        for d in &r.drives {
+            println!("  state: phys={} bus={} model={:?} serial={:?} source={:?} temp={:?} open_mode={}",
+                d.physical, d.bus, d.model, d.serial, d.source, d.temp, d.open_mode);
+        }
+        for d in &v {
+            println!("  info : index={} model={} bus={} temp={:?} source={:?} rated={:?}",
+                d.index, d.model, d.bus, d.temp_c, d.temp_source, d.rated_max_power_w);
+        }
+        println!("summary: {}", r.summary());
+    }
+
     #[test]
     fn protocol_query_layout_matches_the_documented_structs() {
         let q = build_protocol_query(NVME_DATA_TYPE_LOG_PAGE, 0x02, 0, 512);
         assert_eq!(q.len(), 52);
         assert_eq!(le32(&q[0..4]), 50); // StorageDeviceProtocolSpecificProperty
         assert_eq!(le32(&q[4..8]), 0); // PropertyStandardQuery
-        assert_eq!(le32(&q[8..12]), 3); // ProtocolTypeNvme
+        assert_eq!(le32(&q[8..12]), 3); // ProtocolTypeNvme (protocol block at offset 8)
         assert_eq!(le32(&q[12..16]), 2); // NVMeDataTypeLogPage
         assert_eq!(le32(&q[16..20]), 0x02); // log page id
         assert_eq!(le32(&q[20..24]), 0); // sub value
