@@ -2100,6 +2100,7 @@ pub fn run(minimized: bool) -> Result<(), String> {
         rgb_profile_dirty,
         ctx_slot,
         boot_start: Instant::now(),
+        start_hidden: minimized,
     };
 
     glog("threads spawned, entering eframe");
@@ -2667,6 +2668,9 @@ fn clock_strings() -> (String, String) {
 #[derive(Clone)]
 struct AppSeed {
     cfg: Arc<Mutex<AppConfig>>,
+    /// Launched in tray/autostart mode: eframe shows the window after the
+    /// first painted frame, so the first update() has to put it back.
+    start_hidden: bool,
     ovr: Arc<Mutex<FanOverride>>,
     shared: Arc<Mutex<Shared>>,
     nct: Arc<Nct>,
@@ -2775,6 +2779,7 @@ fn curve_edit_after_delete(
 }
 
 pub struct App {
+    start_hidden: bool,
     cfg: Arc<Mutex<AppConfig>>,
     ovr: Arc<Mutex<FanOverride>>,
     shared: Arc<Mutex<Shared>>,
@@ -2868,6 +2873,7 @@ impl App {
             pulse: seed.pulse,
             spin_phase: 0.0,
             boot_start: seed.boot_start,
+            start_hidden: seed.start_hidden,
             duty_hist: vec![std::collections::VecDeque::new(); 7],
             rgb: seed.rgb,
             rgb_note: seed.rgb_note,
@@ -4032,7 +4038,23 @@ impl eframe::App for App {
         // visible AND focused. Everything else repaints at 1 fps with the icons
         // frozen (numbers still update) — an unfocused or tray-resident panel
         // used to keep redrawing at 30 fps.
-        let focused = ctx.input(|i| i.viewport().focused.unwrap_or(false));
+        // eframe makes the window visible once the first frame has been
+        // painted (eframe::native::epi_integration::post_rendering: "we keep
+        // hidden until we've painted something"). The glow backend never
+        // painted that frame while hidden, so a tray/autostart instance was
+        // simply invisible; the wgpu backend does paint it, so the panel
+        // popped up on every logon and rendered at 30 fps (~14 % of a core,
+        // measured). Ask to hide again on that first frame: eframe applies the
+        // command in the same frame, right after it has shown the window.
+        let force_hide = self.start_hidden && self.hidden.load(Ordering::Relaxed);
+        if force_hide {
+            self.start_hidden = false;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+        }
+        // On the hide-again frame the window may have grabbed focus just
+        // before the command took effect: do not let the self-heal below read
+        // that as "the user brought the panel up".
+        let focused = !force_hide && ctx.input(|i| i.viewport().focused.unwrap_or(false));
         // self-heal: a focused window is definitionally not hidden, no matter
         // which path brought it back (tray click, focus_existing_window from a
         // second launch, OS restore) — otherwise it would render at 1 fps with
