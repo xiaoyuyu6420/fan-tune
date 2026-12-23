@@ -3965,6 +3965,14 @@ impl eframe::App for App {
 
         // frame-local working copies; published back at the end of the frame
         let mut cfg: AppConfig = self.cfg.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        // Set by the discrete "make it take effect now" controls (enabled /
+        // protected / mode / temperature source): the control loop in this
+        // process sees the frame-local copy through the shared Arc, but a
+        // running daemon only reloads the file on mtime, and a saved file is
+        // what survives a crash. Curve points and numeric knobs keep the
+        // explicit save — committing a half-dragged curve would push it to
+        // the fans mid-drag.
+        let mut quick_save = false;
         // Any channel the user actually puts under control (enabled + a mode
         // other than Auto) means the first-run card has served its purpose.
         if !cfg.first_run_done
@@ -5504,6 +5512,7 @@ impl eframe::App for App {
                                                 let on_this = c.mode == want;
                                                 if theme::chip(ui, label, on_this).clicked() {
                                                     c.mode = want;
+                                                    quick_save = true;
                                                 }
                                             };
                                             pick(ui, FanMode::Curve, i18n::tr("曲线"));
@@ -5790,14 +5799,24 @@ egui::CollapsingHeader::new(theme::tracked_fitted(
                                         theme::t().line_dim,
                                     ));
                                     ui.horizontal(|ui| {
-                                        ui.checkbox(&mut c.enabled, theme::micro(i18n::tr("交给本程序"), theme::t().fg_soft))
+                                        if ui
+                                            .checkbox(&mut c.enabled, theme::micro(i18n::tr("交给本程序"), theme::t().fg_soft))
                                             .on_hover_text(i18n::tr(
-                                                "勾上 = 按下面的模式/曲线控制它。取消勾选 = 程序完全不写这个通道(泵、或不想动的东西),交给 BIOS。",
-                                            ));
-                                        ui.checkbox(&mut c.protected, theme::micro(i18n::tr("保护"), theme::t().fg_soft))
+                                                "勾上 = 按下面的模式/曲线控制它,保存后立即生效。取消勾选 = 程序完全不写这个通道(泵、或不想动的东西),交给 BIOS。",
+                                            ))
+                                            .changed()
+                                        {
+                                            quick_save = true;
+                                        }
+                                        if ui
+                                            .checkbox(&mut c.protected, theme::micro(i18n::tr("保护"), theme::t().fg_soft))
                                             .on_hover_text(i18n::tr(
                                                 "勾上 = 一键全速/静音、以及温度源失效兜底都不会碰它,只有它自己的模式/曲线会写它。给水泵这类不能随便降速的部件用。",
-                                            ));
+                                            ))
+                                            .changed()
+                                        {
+                                            quick_save = true;
+                                        }
                                     });
                                     ui.label(theme::micro(
                                         i18n::tr("温度源(多选;未选则沿用单一来源)"),
@@ -5813,6 +5832,7 @@ egui::CollapsingHeader::new(theme::tracked_fitted(
                                                 } else {
                                                     c.sources.push(key.clone());
                                                 }
+                                                quick_save = true;
                                             }
                                         }
                                     });
@@ -5828,6 +5848,7 @@ egui::CollapsingHeader::new(theme::tracked_fitted(
                                         let mut pick = |ui: &mut egui::Ui, want: SourceCombine, label: &str| {
                                             if theme::chip(ui, label, c.combine == want).clicked() {
                                                 c.combine = want;
+                                                quick_save = true;
                                             }
                                         };
                                         pick(ui, SourceCombine::Max, i18n::tr("取最大"));
@@ -5962,6 +5983,14 @@ egui::CollapsingHeader::new(theme::tracked_fitted(
         // the shared value under its lock (see `change_override`), so a tray
         // menu action landing mid-frame is never clobbered by this frame's
         // stale copy. The immediate hardware effect ran at the click site.
+        // A discrete control was clicked: commit the frame-local copy to disk
+        // right away so a daemon's mtime reload picks it up on its next pass
+        // and the choice survives a crash without waiting for the save chip.
+        // (Saved before the copy is moved into the shared Arc below.)
+        if quick_save {
+            let msg = save_toast(&cfg, i18n::tr("配置已保存（控制立即生效）").into());
+            self.toast = Some((msg, Instant::now()));
+        }
         *self.cfg.lock().unwrap_or_else(|e| e.into_inner()) = cfg;
 
         // ~30 fps while the window is visible (fan icons, duty bars and the
