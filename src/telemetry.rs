@@ -59,9 +59,6 @@ struct State {
 }
 
 /// One consistent view of every producer, cheap enough to take every frame.
-// The fields beyond the two control-pass lists are read by the panel, which
-// switches to this hub in the GUI stage.
-#[allow(dead_code)]
 #[derive(Clone, Debug, Default)]
 pub struct TelemetrySnapshot {
     /// `gpu:IDX` readings for the control pass: `(index, °C, age_ms)`.

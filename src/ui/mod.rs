@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 use crate::config::{eval_curve, AppConfig, FanChannelConfig, FanMode, FanProfile, SourceCombine};
 use crate::control::{ControlPass, FULL_DUTY, PassInput, QUIET_DUTY};
 use crate::nct::{Nct, NctReading, FAN_COUNT};
-use crate::nvme;
+use crate::telemetry::{Telemetry, TelemetrySnapshot};
 use fan_tune::rgb::{self, Diffusion, RgbEngine, RgbProfile, Shape, Strategy};
 
 // ---------- palette ----------
@@ -124,19 +124,14 @@ pub struct HistPoint {
 
 pub struct Shared {
     pub reading: NctReading,
-    pub nvme: Vec<(usize, f32)>,
-    /// drive model names (same indexes as `nvme`)
-    pub nvme_model: Vec<(usize, String)>,
-    /// per-drive extended SMART fields, same drive indexes as `nvme`
-    pub nvme_ext: Vec<(usize, Vec<(String, String)>)>,
     /// per-logical-processor temps (MSR 0x19C), refreshed on the 2s beat
     pub core_temps: Vec<(String, f32)>,
-    pub gpu: Option<(f32, f32)>, // (temp C, util %)
-    pub gpu_ext: Vec<(String, String)>, // additional gpu key-values
     pub sys: SysInfo,
     pub chip: String,
     /// how many fan channels the detected chip actually has
     pub fans: usize,
+    /// when the chip reading was last published: the control loop derives the
+    /// chip source's own age from this, and the header's link age from it
     pub last_update: Instant,
     /// false until the poller has produced its first reading: lets the control
     /// loop tell "still warming up" (nothing to judge) apart from "the reading
@@ -159,16 +154,15 @@ fn channel_display_name(c: &FanChannelConfig) -> String {
 
 /// Drive label for the UI: the model name (recognizable) when known, else the
 /// bare index. Full name kept on hover by the caller.
-fn drive_display_name(i: usize, models: &[(usize, String)]) -> String {
-    match models.iter().find(|(idx, _)| *idx == i) {
-        Some((_, m)) if !m.is_empty() => {
-            let mut short: String = m.chars().take(24).collect();
-            if m.chars().count() > 24 {
-                short.push('…');
-            }
-            format!("硬盘 {i} · {short}")
+fn drive_display_name(i: usize, model: &str) -> String {
+    if !model.is_empty() {
+        let mut short: String = model.chars().take(24).collect();
+        if model.chars().count() > 24 {
+            short.push('…');
         }
-        _ => format!("硬盘 {i}"),
+        format!("硬盘 {i} · {short}")
+    } else {
+        format!("硬盘 {i}")
     }
 }
 
@@ -178,50 +172,6 @@ pub struct SysInfo {
     pub ram_load: f32,  // %
     pub ram_used: f32,  // GB
     pub ram_total: f32, // GB
-}
-
-#[derive(Default, Clone)]
-pub struct GpuInfo {
-    pub temp: Option<f32>,
-    pub mem_temp: Option<f32>,
-    pub util: Option<f32>,
-    pub mem_used: Option<f32>,  // MB
-    pub mem_total: Option<f32>, // MB
-    pub power: Option<f32>,     // W
-    pub fan: Option<f32>,       // %
-}
-
-/// Query a batch of GPU stats via nvidia-smi; "N/A" fields become None.
-/// One spawn per call — the caller decides how often (see the sensor thread's
-/// 5s cache: a spawn per second was the largest waste in the whole program).
-fn read_gpu_ext() -> GpuInfo {
-    let mut g = GpuInfo::default();
-    let mut out = None;
-    for exe in nvme::nvidia_smi_candidates() {
-        let mut cmd = std::process::Command::new(&exe);
-        cmd.args([
-            "--query-gpu=temperature.gpu,temperature.memory,utilization.gpu,memory.used,memory.total,power.draw,fan.speed",
-            "--format=csv,noheader,nounits",
-        ]);
-        if let Some(bytes) = nvme::run_tool(&mut cmd, nvme::NVIDIA_TIMEOUT) {
-            out = Some(bytes);
-            break;
-        }
-    }
-    let Some(bytes) = out else { return g };
-    let s = String::from_utf8_lossy(&bytes);
-    let fields: Vec<&str> = s.trim().split(',').map(|x| x.trim()).collect();
-    let parse = |i: usize| -> Option<f32> {
-        fields.get(i).and_then(|f| f.parse::<f32>().ok())
-    };
-    g.temp = parse(0);
-    g.mem_temp = parse(1);
-    g.util = parse(2);
-    g.mem_used = parse(3);
-    g.mem_total = parse(4);
-    g.power = parse(5);
-    g.fan = parse(6);
-    g
 }
 
 fn cpu_usage() -> Option<f32> {
@@ -280,48 +230,76 @@ fn ram_info() -> Option<(f32, f32, f32)> {
 }
 
 /// System stats poller thread (CPU load + RAM + per-core temps), ~2s cadence.
-/// Also the single producer of the history ring buffer. GPU stats come from the
-/// sensor thread's cache — this loop must not spawn nvidia-smi of its own.
+/// Also the single producer of the history ring buffer. GPU/drive stats come
+/// from the telemetry hub — this loop must not spawn any tool of its own.
 /// Monotonic origin for the sensor poller's slow-refresh schedule. Wall-clock
 /// time can step backwards (NTP, resume from suspend); this cannot.
 static POLL_START: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
-fn sys_poller(shared: Arc<Mutex<Shared>>, driver: crate::driver::Driver) {
+
+/// Human-readable text for a caught panic payload.
+fn panic_message(payload: &(dyn std::any::Any + Send)) -> String {
+    payload
+        .downcast_ref::<&str>()
+        .map(|s| s.to_string())
+        .or_else(|| payload.downcast_ref::<String>().cloned())
+        .unwrap_or_else(|| "unknown panic".into())
+}
+
+fn sys_poller(shared: Arc<Mutex<Shared>>, driver: crate::driver::Driver, tel: Telemetry) {
+    let mut panic_streak = false;
     loop {
-        let cpu = cpu_usage();
-        let ram = ram_info();
-        // MSR reads hop cores via affinity — do it outside the shared lock
-        let cores = crate::cpu::read_core_temps(&driver);
-        if let Ok(mut s) = shared.lock() {
-            if let Some((load, used, total)) = ram {
-                s.sys.ram_load = load;
-                s.sys.ram_used = used;
-                s.sys.ram_total = total;
+        // A panic here used to kill the only CPU/RAM/core-temp producer and
+        // freeze the panel silently. Report it once per streak and keep going.
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let cpu = cpu_usage();
+            let ram = ram_info();
+            // MSR reads hop cores via affinity — do it outside the shared lock
+            let cores = crate::cpu::read_core_temps(&driver);
+            let snap = tel.snapshot();
+            if let Ok(mut s) = shared.lock() {
+                if let Some((load, used, total)) = ram {
+                    s.sys.ram_load = load;
+                    s.sys.ram_used = used;
+                    s.sys.ram_total = total;
+                }
+                if let Some(cl) = cpu {
+                    s.sys.cpu_load = cl;
+                }
+                s.core_temps = cores;
+                // history: one point per 2s tick (CPU temp / hottest drive / max duty)
+                let cpu_t = s
+                    .reading
+                    .temps
+                    .iter()
+                    .find(|(n, _)| n.contains("PECI"))
+                    .map(|(_, t)| *t);
+                let hot_nvme = snap
+                    .drives
+                    .iter()
+                    .map(|(_, t, _)| *t)
+                    .fold(None, |a: Option<f32>, b| Some(a.map_or(b, |x| x.max(b))));
+                let max_duty = s
+                    .reading
+                    .controls_pct
+                    .iter()
+                    .filter_map(|x| *x)
+                    .fold(0.0f32, f32::max);
+                s.hist.push_back(HistPoint { cpu: cpu_t, nvme: hot_nvme, duty: max_duty });
+                while s.hist.len() > HIST_CAP {
+                    s.hist.pop_front();
+                }
             }
-            if let Some(cl) = cpu {
-                s.sys.cpu_load = cl;
-            }
-            s.core_temps = cores;
-            // history: one point per 2s tick (CPU temp / hottest drive / max duty)
-            let cpu_t = s
-                .reading
-                .temps
-                .iter()
-                .find(|(n, _)| n.contains("PECI"))
-                .map(|(_, t)| *t);
-            let hot_nvme = s
-                .nvme
-                .iter()
-                .map(|(_, t)| *t)
-                .fold(None, |a: Option<f32>, b| Some(a.map_or(b, |x| x.max(b))));
-            let max_duty = s
-                .reading
-                .controls_pct
-                .iter()
-                .filter_map(|x| *x)
-                .fold(0.0f32, f32::max);
-            s.hist.push_back(HistPoint { cpu: cpu_t, nvme: hot_nvme, duty: max_duty });
-            while s.hist.len() > HIST_CAP {
-                s.hist.pop_front();
+        }));
+        match outcome {
+            Ok(()) => panic_streak = false,
+            Err(payload) => {
+                if !panic_streak {
+                    panic_streak = true;
+                    glog(&format!(
+                        "sys_poller panicked (it keeps trying): {}",
+                        panic_message(&*payload)
+                    ));
+                }
             }
         }
         std::thread::sleep(Duration::from_millis(2000));
@@ -656,16 +634,58 @@ fn wake_own_window() {
     }
 }
 
-/// True if a `fan-tune.exe daemon` process is currently running.
+/// PowerShell regex equivalent of [`is_daemon_cmdline`], matched with
+/// `-cmatch` (case-sensitive) so a path containing "daemon" never counts.
+const DAEMON_CMDLINE_PATTERN: &str = r#"^\s*(?:"[^"]*"|\S+)\s+daemon(?:\s|$)"#;
+
+/// True when the raw command line names `daemon` as its *first* argument.
+///
+/// Only the executable token is skipped: a binary installed under a folder
+/// containing "daemon", or a `tray` instance (even with a path like
+/// `C:\daemon\fan-tune.exe`), must never be mistaken for the daemon. The old
+/// substring match with a case-insensitive PowerShell `-match` did both — and
+/// a GUI that thought it was the daemon killed itself.
+fn is_daemon_cmdline(cmdline: &str) -> bool {
+    let s = cmdline.trim_start();
+    let rest = if let Some(after) = s.strip_prefix('"') {
+        match after.find('"') {
+            Some(close) => &after[close + 1..],
+            None => return false,
+        }
+    } else {
+        match s.find(char::is_whitespace) {
+            Some(i) => &s[i..],
+            None => return false,
+        }
+    };
+    // The argument must be separated from the executable by whitespace
+    // (`"exe"daemon` is not a daemon launch).
+    if !rest.chars().next().is_some_and(char::is_whitespace) {
+        return false;
+    }
+    let rest = rest.trim_start();
+    match rest.strip_prefix("daemon") {
+        Some(after) => after.is_empty() || after.chars().next().is_some_and(char::is_whitespace),
+        None => false,
+    }
+}
+
+/// True if a `fan-tune.exe daemon` process is currently running. PowerShell
+/// only hands back the raw command lines; the decision is made by the
+/// unit-tested [`is_daemon_cmdline`] rule, the same one the graceful wait and
+/// force-kill scripts express as a `-cmatch` regex.
 fn daemon_alive() -> bool {
     use std::os::windows::process::CommandExt;
-    let script = "(Get-CimInstance Win32_Process -Filter \"Name='fan-tune.exe'\" | Where-Object { $_.CommandLine -match 'daemon' } | Measure-Object).Count";
+    let script = "Get-CimInstance Win32_Process -Filter \"Name='fan-tune.exe'\" | \
+                  ForEach-Object { $_.CommandLine }";
     match std::process::Command::new("powershell")
         .args(["-NoProfile", "-Command", script])
         .creation_flags(CREATE_NO_WINDOW)
         .output()
     {
-        Ok(o) => String::from_utf8_lossy(&o.stdout).trim().parse::<u32>().unwrap_or(0) > 0,
+        Ok(o) => String::from_utf8_lossy(&o.stdout)
+            .lines()
+            .any(is_daemon_cmdline),
         Err(_) => false,
     }
 }
@@ -678,7 +698,8 @@ fn wait_daemon_exit(timeout_ms: u64) -> bool {
         "$d=(Get-Date).AddMilliseconds({timeout_ms}); \
          while((Get-Date) -lt $d) {{ \
            $n=(Get-CimInstance Win32_Process -Filter \"Name='fan-tune.exe'\" | \
-           Where-Object {{ $_.CommandLine -match 'daemon' }} | Measure-Object).Count; \
+           Where-Object {{ $_.CommandLine -cmatch '{DAEMON_CMDLINE_PATTERN}' }} | \
+           Measure-Object).Count; \
            if($n -eq 0) {{ exit 0 }}; Start-Sleep -Milliseconds 400 }}; exit 1"
     );
     match std::process::Command::new("powershell")
@@ -691,39 +712,75 @@ fn wait_daemon_exit(timeout_ms: u64) -> bool {
     }
 }
 
+/// Last resort: force-kill a daemon that would not stop gracefully. Never
+/// targets `$PID` (ourselves), and matches only the `daemon` argument.
+fn force_kill_daemon() -> bool {
+    use std::os::windows::process::CommandExt;
+    let script = format!(
+        "Get-CimInstance Win32_Process -Filter \"Name='fan-tune.exe'\" | \
+         Where-Object {{ ($_.CommandLine -cmatch '{DAEMON_CMDLINE_PATTERN}') -and ($_.ProcessId -ne $PID) }} | \
+         ForEach-Object {{ Stop-Process -Id $_.ProcessId -Force }}"
+    );
+    for _ in 0..3 {
+        let _ = std::process::Command::new("powershell")
+            .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", &script])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output();
+        if wait_daemon_exit(5000) {
+            return true;
+        }
+    }
+    false
+}
+
 /// GUI takes ownership of the fan hardware. Preferred path: ask the daemon to
 /// exit via the sentinel file (clean handle teardown — keeps the driver
 /// healthy). Only if that times out do we force-kill (which can wedge the
 /// kernel driver until reboot). Never uses `schtasks /End` — the GUI itself
 /// may BE the task instance (tray autostart), and /End would kill us.
-fn take_over_from_daemon() {
-    use std::os::windows::process::CommandExt;
+///
+/// Must run *before* the driver is opened: the daemon only sees the sentinel
+/// and releases its device handle while it still owns the hardware lock. If
+/// the GUI grabbed the lock first, the daemon would never stop and the GUI
+/// would spin on bring-up retries until it gave up.
+fn take_over_from_daemon(graceful_ms: u64) {
     if !daemon_alive() {
         return;
     }
     // 1) graceful: sentinel → daemon exits its loop and closes handles
     let sentinel = crate::driver::stop_sentinel_path();
     let _ = std::fs::write(&sentinel, "stop");
-    let graceful = wait_daemon_exit(8000);
+    let graceful = wait_daemon_exit(graceful_ms);
     let _ = std::fs::remove_file(&sentinel);
     if graceful {
         glog("daemon exited gracefully");
         return;
     }
-    // 2) last resort: force kill (matches strictly on the `daemon` argument,
-    // so we never kill ourselves)
+    // 2) last resort: force kill
     glog("graceful stop timed out, forcing");
-    let script = "Get-CimInstance Win32_Process -Filter \"Name='fan-tune.exe'\" | Where-Object { $_.CommandLine -match 'daemon' } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force }";
-    for _ in 0..3 {
-        let _ = std::process::Command::new("powershell")
-            .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", script])
-            .creation_flags(CREATE_NO_WINDOW)
-            .output();
-        if wait_daemon_exit(5000) {
-            return;
-        }
+    if !force_kill_daemon() {
+        glog("warning: daemon still alive after force attempts");
     }
-    glog("warning: daemon still alive after force attempts");
+}
+
+/// A stop sentinel only asks *this* run to exit when it was written after the
+/// process started (plus the filesystem timestamp tolerance). A leftover file
+/// from a previous maintenance session otherwise makes a double-click appear
+/// to do nothing — the old code silently exited on any pre-existing file.
+const STOP_SENTINEL_SLACK: Duration = Duration::from_secs(2);
+
+fn stop_sentinel_is_fresh(
+    path: &std::path::Path,
+    process_start: std::time::SystemTime,
+) -> bool {
+    if !path.exists() {
+        return false;
+    }
+    let cutoff = process_start + STOP_SENTINEL_SLACK;
+    match std::fs::metadata(path).and_then(|m| m.modified()) {
+        Ok(mtime) => mtime > cutoff,
+        Err(_) => false,
+    }
 }
 
 /// Hand control to a successor on exit: a direct detached spawn, not the
@@ -772,20 +829,25 @@ pub(crate) fn start_successor(mode: &str, env: &[(&str, &str)]) -> bool {
 // ---------- in-GUI control loop (the daemon's logic, ported) ----------
 
 /// Resolve a temperature-source key ("nct:NAME" / "nvme:IDX" / "gpu:0")
-/// against the poller thread's cached readings. Used by the panels; the
-/// control loop resolves through [`crate::control`].
+/// against the poller thread's cached readings and the telemetry hub's
+/// snapshot. Used by the panels; the control loop resolves through
+/// [`crate::control`] with its own freshness rules.
 fn resolve_key(
     key: &str,
     temps: &[(String, f32)],
-    nvme: &[(usize, f32)],
-    gpu: Option<f32>,
+    snap: &TelemetrySnapshot,
 ) -> Option<f32> {
-    if key.starts_with("gpu") {
-        return gpu;
+    if let Some(idx) = key.strip_prefix("gpu:") {
+        let i: usize = idx.parse().ok()?;
+        return snap.gpus.iter().find(|(n, _, _)| *n == i).map(|(_, t, _)| *t);
+    }
+    // Legacy keys predating the index suffix referred to the first GPU.
+    if key == "gpu" {
+        return snap.gpus.first().map(|(_, t, _)| *t);
     }
     if let Some(idx) = key.strip_prefix("nvme:") {
         let i: usize = idx.parse().ok()?;
-        return nvme.iter().find(|(n, _)| *n == i).map(|(_, t)| *t);
+        return snap.drives.iter().find(|(n, _, _)| *n == i).map(|(_, t, _)| *t);
     }
     if let Some(name) = key.strip_prefix("nct:") {
         return temps.iter().find(|(n, _)| n == name).map(|(_, t)| *t);
@@ -800,8 +862,7 @@ fn apply_all_channels(
     nct: &Nct,
     cfg: &AppConfig,
     temps: &[(String, f32)],
-    nvme: &[(usize, f32)],
-    gpu: Option<f32>,
+    snap: &TelemetrySnapshot,
 ) {
     for (i, c) in cfg.channels.iter().enumerate().take(nct.fan_count()) {
         if !c.managed() {
@@ -819,7 +880,7 @@ fn apply_all_channels(
                 };
                 let vals: Vec<f32> = keys
                     .iter()
-                    .filter_map(|k| resolve_key(k, temps, nvme, gpu))
+                    .filter_map(|k| resolve_key(k, temps, snap))
                     .collect();
                 if vals.is_empty() {
                     continue; // same as the engine: nothing to follow yet
@@ -852,22 +913,26 @@ fn rgb_inputs(
     shared: &Arc<Mutex<Shared>>,
     cfg: &Arc<Mutex<AppConfig>>,
     ovr: &Arc<Mutex<FanOverride>>,
+    tel: &Telemetry,
 ) -> rgb::Inputs {
     let mut inp = rgb::Inputs::default();
+    let snap = tel.snapshot();
     if let Ok(s) = shared.lock() {
         inp.temps.extend(s.reading.temps.iter().cloned());
-        for (i, t) in &s.nvme {
-            inp.temps.push((format!("nvme:{i}"), *t));
+        for (i, t, _) in &snap.gpus {
+            inp.temps.push((format!("gpu:{i}"), *t));
         }
-        if let Some((t, _)) = s.gpu {
-            inp.temps.push(("gpu:0".to_string(), t));
+        for (i, t, _) in &snap.drives {
+            inp.temps.push((format!("nvme:{i}"), *t));
         }
         for (i, d) in s.reading.controls_pct.iter().enumerate().take(7) {
             inp.duty[i] = *d;
         }
         // the same rule as the banner, by construction: one definition, so
         // the lights cannot disagree with what the panel is telling you
-        inp.alert = any_alert(&s.reading.temps, &s.nvme);
+        let drive_temps: Vec<(usize, f32)> =
+            snap.drives.iter().map(|(i, t, _)| (*i, *t)).collect();
+        inp.alert = any_alert(&s.reading.temps, &drive_temps);
     }
     if let Ok(c) = cfg.lock() {
         inp.profile = match c.profile {
@@ -978,29 +1043,36 @@ fn control_loop(
     cfg: Arc<Mutex<AppConfig>>,
     ovr: Arc<Mutex<FanOverride>>,
     pulse: Arc<Mutex<Option<(usize, Instant)>>>,
+    tel: Telemetry,
 ) {
     let mut pass = ControlPass::new(FAN_COUNT);
     let glogf = |msg: &str| glog(msg);
     loop {
-        let interval_ms = cfg.lock().map(|c| c.interval_ms.max(500)).unwrap_or(2000);
+        let interval_ms = cfg
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .interval_ms
+            .max(500);
         // one control pass; a panic here must not kill the only controller
         let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let (temps, nvme, gpu_t, has_data, age_ms) = match shared.lock() {
+            let (temps, has_data, chip_age_ms) = match shared.lock() {
                 Ok(s) => (
                     s.reading.temps.clone(),
-                    s.nvme.clone(),
-                    s.gpu.map(|(t, _)| t),
                     s.has_reading,
-                    s.last_update.elapsed().as_millis(),
+                    s.has_reading.then(|| s.last_update.elapsed().as_millis()),
                 ),
-                // poisoned lock: treat it as a dead source, not as "fine"
-                Err(_) => (vec![], vec![], None, true, u128::from(u32::MAX)),
+                // poisoned lock: treat every source as dead, not as "fine"
+                Err(_) => (vec![], true, None),
             };
+            // Each producer carries its own age now: the chip snapshot's age
+            // comes from the `Instant` above, the drives and GPUs come from the
+            // telemetry hub with the stamp of their own last successful poll.
+            let snap = tel.snapshot();
             // A poisoned lock is not "no configuration": the derived default
             // used to be an empty channel list, which silently stopped every
             // write from then on. Recover the data the poisoned guard holds.
             let cfg_snap = cfg.lock().unwrap_or_else(|e| e.into_inner()).clone();
-            let ov = ovr.lock().map(|o| *o).unwrap_or(FanOverride::None);
+            let ov = *ovr.lock().unwrap_or_else(|e| e.into_inner());
             let now = Instant::now();
 
             let out = pass.run(
@@ -1008,11 +1080,9 @@ fn control_loop(
                 &cfg_snap,
                 PassInput {
                     temps: &temps,
-                    chip_age_ms: Some(age_ms),
-                    // One poller clock for everything for now; the per-source
-                    // samplers replace this with real per-kind ages.
-                    drives: &nvme.iter().map(|(i, t)| (*i, *t, Some(age_ms))).collect::<Vec<_>>(),
-                    gpus: &gpu_t.map(|t| vec![(0, t, Some(age_ms))]).unwrap_or_default(),
+                    chip_age_ms,
+                    drives: &snap.drives,
+                    gpus: &snap.gpus,
                     overlay: match ov {
                         FanOverride::Full => Some(100.0),
                         FanOverride::Quiet => Some(QUIET_DUTY),
@@ -1032,13 +1102,43 @@ fn control_loop(
         std::thread::sleep(Duration::from_millis(interval_ms));
     }
 }
+
+/// Absolute log path next to the exe (the GUI has no console). Relative paths
+/// depended on whatever working directory the scheduler or a shortcut gave us.
+fn gui_log_path() -> std::path::PathBuf {
+    std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|d| d.join("fan-tune-gui.log")))
+        .unwrap_or_else(|| std::path::PathBuf::from("fan-tune-gui.log"))
+}
+
 /// Append a milestone line to fan-tune-gui.log (the GUI has no console).
+/// Identical consecutive lines within 5 s are dropped (an RGB write failure
+/// used to append a line per tick and bury every other event); the file
+/// rotates at 512 KB like main.rs's daemon log. `[gui] ` stays the prefix the
+/// log-analysis scripts look for.
 fn glog(msg: &str) {
     use std::io::Write;
+    static LAST: Mutex<Option<(String, Instant)>> = Mutex::new(None);
+    {
+        let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((prev, at)) = last.as_ref() {
+            if prev == msg && at.elapsed() < Duration::from_secs(5) {
+                return;
+            }
+        }
+        *last = Some((msg.to_string(), Instant::now()));
+    }
+    let path = gui_log_path();
+    if let Ok(meta) = std::fs::metadata(&path) {
+        if meta.len() > 512 * 1024 {
+            let _ = std::fs::rename(&path, path.with_extension("log.old"));
+        }
+    }
     if let Ok(mut f) = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
-        .open("fan-tune-gui.log")
+        .open(&path)
     {
         let _ = writeln!(f, "[gui] {msg}");
     }
@@ -1070,6 +1170,9 @@ pub fn run(minimized: bool) -> Result<(), String> {
     // `POLL_START`): a monotonic origin cannot be stepped backwards by NTP or
     // by a suspend/resume cycle.
     let _ = POLL_START.set(Instant::now());
+    // Wall-clock instant this process started: a leftover stop sentinel is
+    // recognised as stale by comparing its mtime against this (see A3).
+    let process_start = std::time::SystemTime::now();
     let singleton = match ensure_single_instance() {
         Some(h) => h,
         None => {
@@ -1099,6 +1202,10 @@ pub fn run(minimized: bool) -> Result<(), String> {
         }
     }
     let backend_pref = cfg_loaded.backend;
+    let renderer_pref = cfg_loaded.renderer.clone();
+    // Give a running daemon twice its own control period (at least the old
+    // 8 s) to notice the sentinel and close its device handle cleanly.
+    let graceful_ms = 8000u64.max(cfg_loaded.interval_ms.saturating_mul(2));
     // Pick the palette before anything is drawn. An unknown id in the file
     // (hand-edited, or written by a newer build) falls back to the default
     // rather than failing: cosmetics must never block the hardware bring-up.
@@ -1107,6 +1214,15 @@ pub fn run(minimized: bool) -> Result<(), String> {
     }
     let cfg: Arc<Mutex<AppConfig>> = Arc::new(Mutex::new(cfg_loaded));
     let ovr: Arc<Mutex<FanOverride>> = Arc::new(Mutex::new(FanOverride::None));
+
+    // Hand over BEFORE opening the driver. The daemon only processes the stop
+    // sentinel and releases its own device handle while it still owns the
+    // hardware lock; opening the driver first leaves the GUI spinning on
+    // bring-up retries until it gives up (~8 minutes) because the lock never
+    // comes free.
+    take_over_from_daemon(graceful_ms);
+    glog("pre-open takeover done");
+    eprintln!("[takeover] GUI is now the single fan controller");
 
     // Driver bring-up with patience. Right after logon the SCM, vendor tools
     // and kernel-driver installs can be mid-churn for minutes (observed: a
@@ -1119,10 +1235,19 @@ pub fn run(minimized: bool) -> Result<(), String> {
         let mut warned = false;
         let mut last_err = String::from("unknown");
         for round in 1..=8 {
-            if gui_stop_sentinel_path().exists() {
-                let _ = std::fs::remove_file(gui_stop_sentinel_path());
-                glog("stop request during bring-up — exiting for maintenance");
-                return Ok(());
+            // A stop request only counts when written after this run started;
+            // anything older is a leftover from a previous maintenance session
+            // and must not make a double-click silently exit.
+            let stop_req = gui_stop_sentinel_path();
+            if stop_req.exists() {
+                let fresh = stop_sentinel_is_fresh(&stop_req, process_start);
+                let _ = std::fs::remove_file(&stop_req);
+                if fresh {
+                    glog("stop request during bring-up — exiting for maintenance");
+                    release_singleton(singleton);
+                    return Ok(());
+                }
+                glog("ignoring stale stop sentinel left by a previous run");
             }
             match crate::driver::Driver::install_and_open(backend_pref) {
                 Ok(d) => {
@@ -1174,18 +1299,20 @@ pub fn run(minimized: bool) -> Result<(), String> {
                     // lock forever (observed for real).
                     msg_box(&msg, "风扇调校 · 启动失败");
                 }
+                release_singleton(singleton);
                 return Err(format!("driver open failed after all retry rounds: {last_err}"));
             }
         }
     };
+    // Fallback after the handle is ours: a daemon that re-appeared (or refused
+    // to stop during the pre-open handover) must not share the board.
+    if daemon_alive() {
+        glog("daemon still alive after driver open — forcing");
+        if !force_kill_daemon() {
+            glog("warning: daemon still alive after force attempts");
+        }
+    }
     glog("driver open");
-
-    // Takeover AFTER the driver handle is ours: the predecessor keeps its own
-    // handle open until it exits, and that overlap is what stops the kernel
-    // driver from unloading (and hanging for minutes) between owners.
-    take_over_from_daemon();
-    glog("takeover done");
-    eprintln!("[takeover] GUI is now the single fan controller");
 
     let nct: Arc<Nct<crate::driver::Driver>> = match Nct::detect(driver) {
         Ok(n) => Arc::new(n),
@@ -1197,18 +1324,51 @@ pub fn run(minimized: bool) -> Result<(), String> {
                     "风扇调校 · 硬件错误",
                 );
             }
+            // Never leave the fans on the last duty with nobody controlling
+            // them: hand the hardware to the headless daemon. Exit 0 when that
+            // worked so the scheduled task does not loop the GUI back up.
+            release_singleton(singleton);
+            if start_successor("daemon", &[]) {
+                glog("chip detection failed — headless daemon takes the fans");
+                return Ok(());
+            }
             return Err(e);
         }
     };
     glog("nct detected");
+
+    // The producers that do not need the SuperIO chip (GPU, drives, CPU power)
+    // run on their own threads inside the hub, each reading stamped with its
+    // own take time. The sensor thread below stays chip-only so a slow
+    // smartctl/nvidia-smi sweep can no longer delay the chip reading.
+    let tel_log: Arc<dyn Fn(&str) + Send + Sync> = Arc::new(|m: &str| glog(m));
+    let tel = Telemetry::spawn(nct.driver(), true, tel_log);
+    {
+        // One diagnostic line once the pollers have settled: which GPU and
+        // drive backends actually came up, plus the CPU model and package
+        // power. One-shot (not per frame) so a missing sensor cannot spam.
+        let tel = tel.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_secs(8));
+            let snap = tel.snapshot();
+            let power = match snap.cpu_power.package_w {
+                Some(w) => format!("{w:.1} W"),
+                None => "—".to_string(),
+            };
+            glog(&format!(
+                "telemetry: gpu={:?} storage={} cpu={} package={} age={:?}",
+                snap.gpu_source,
+                snap.storage_summary,
+                snap.cpu_name,
+                power,
+                snap.cpu_power_at.map(|t| t.elapsed().as_millis())
+            ));
+        });
+    }
+
     let shared = Arc::new(Mutex::new(Shared {
         reading: NctReading::default(),
-        nvme: vec![],
-        nvme_model: vec![],
-        nvme_ext: vec![],
         core_temps: vec![],
-        gpu: None,
-        gpu_ext: vec![],
         sys: SysInfo::default(),
         chip: format!(
             "{} · {} 通道 · 端口 0x{:04X}",
@@ -1228,7 +1388,7 @@ pub fn run(minimized: bool) -> Result<(), String> {
     // it latched in software mode at an arbitrary duty, and the persisted
     // originals file lets us hand it back even after a restart.
     {
-        let cfg_now = cfg.lock().map(|c| c.clone()).unwrap_or_default();
+        let cfg_now = cfg.lock().unwrap_or_else(|e| e.into_inner()).clone();
         let mut healed = 0;
         for (i, c) in cfg_now.channels.iter().enumerate().take(nct.fan_count()) {
             if matches!(c.mode, FanMode::Auto) && nct.restore_auto(i) {
@@ -1243,106 +1403,37 @@ pub fn run(minimized: bool) -> Result<(), String> {
     {
         let nct = nct.clone();
         let shared = shared.clone();
-        std::thread::spawn(move || loop {
-            // A panic here used to kill the only temperature producer: the
-            // control loop would then follow a frozen reading for ever (the
-            // staleness check now catches it, but not dying is better).
-            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            // Refresh slot, computed before the chip read so the slow blocks
-            // (voltages, smartctl, nvidia-smi) share one schedule: a full chip
-            // read every second, the slow parts once per 10s.
-            //
-            // Measured from a monotonic clock captured once at startup. This
-            // used to be `SystemTime`, which NTP and suspend/resume can move
-            // backwards; a backward step changes the slot number and fires a
-            // full smartctl sweep (3 drives x ~230 ms) on a tick that was
-            // supposed to be cheap — and the `unwrap_or(0)` fallback made a
-            // clock failure do the same.
-            let cycle = (POLL_START.get_or_init(Instant::now).elapsed().as_secs() / 10) as u32;
-            let slow = LAST.with(|c| c.borrow().cycle != cycle);
-            let r = nct.read_all(slow);
-            // one full smartctl pass per drive per 10s slot, reused in between
-            // (temps, model names and extended fields together, no extra thread)
-            #[derive(Default)]
-            struct NvmeSnap {
-                cycle: u32,
-                ran: bool,
-                temps: Vec<(usize, f32)>,
-                models: Vec<(usize, String)>,
-                ext: Vec<(usize, Vec<(String, String)>)>,
-                gpu: Option<(f32, f32)>,
-                gpu_ext: Vec<(String, String)>,
+        std::thread::spawn(move || {
+            // The voltage block is display-only and a third of the port
+            // traffic, so it still refreshes on a slow 10 s slot measured from
+            // a monotonic origin (NTP/suspend cannot step it backwards).
+            let mut last_cycle = u32::MAX;
+            loop {
+                // A panic here used to kill the only temperature producer: the
+                // control loop would then follow a frozen reading for ever (the
+                // staleness check now catches it, but not dying is better).
+                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    let cycle = (POLL_START.get_or_init(Instant::now).elapsed().as_secs() / 10) as u32;
+                    let slow = cycle != last_cycle;
+                    last_cycle = cycle;
+                    let r = nct.read_all(slow);
+                    if let Ok(mut s) = shared.lock() {
+                        s.reading = r;
+                        s.last_update = Instant::now();
+                        s.has_reading = true;
+                    }
+                }));
+                std::thread::sleep(Duration::from_millis(1000));
             }
-            thread_local! {
-                static LAST: std::cell::RefCell<NvmeSnap> =
-                    std::cell::RefCell::new(NvmeSnap::default());
-            }
-            // (cycle was computed above; smartctl costs ~230 ms of process work
-            // per drive, so 10 s is plenty for a temperature that moves with the
-            // case's thermal mass)
-            let (nvme, nvme_model, nvme_ext, gpu, gpu_ext) = LAST.with(|c| {
-                let mut cell = c.borrow_mut();
-                // `ran` (not "result non-empty") gates the refresh: an empty
-                // result must not re-trigger the smartctl sweep every tick
-                if cell.cycle != cycle || !cell.ran {
-                    let full = nvme::read_smart_full();
-                    cell.temps = full.iter().map(|(i, t, _, _)| (*i, *t)).collect();
-                    cell.models = full.iter().map(|(i, _, m, _)| (*i, m.clone())).collect();
-                    cell.ext = full.into_iter().map(|(i, _, _, f)| (i, f)).collect();
-                    // One nvidia-smi spawn per 5s slot, and this is the only
-                    // place that spawns one at all: it used to run once a second
-                    // here plus once per 2s in the sys poller, which was the
-                    // single biggest waste in the program.
-                    let g = read_gpu_ext();
-                    cell.gpu = g.temp.map(|t| (t, g.util.unwrap_or(0.0)));
-                    let mut v = Vec::new();
-                    if let Some(t) = g.mem_temp {
-                        v.push(("显存温度".into(), format!("{t:.0} °C")));
-                    }
-                    if let Some(u) = g.util {
-                        v.push(("GPU 占用".into(), format!("{u:.0} %")));
-                    }
-                    if let (Some(u), Some(t)) = (g.mem_used, g.mem_total) {
-                        v.push(("显存".into(), format!("{u:.0} / {t:.0} MB")));
-                    }
-                    if let Some(p) = g.power {
-                        v.push(("GPU 功耗".into(), format!("{p:.1} W")));
-                    }
-                    if let Some(f) = g.fan {
-                        v.push(("GPU 风扇".into(), format!("{f:.0} %")));
-                    }
-                    cell.gpu_ext = v;
-                    cell.cycle = cycle;
-                    cell.ran = true;
-                }
-                (
-                    cell.temps.clone(),
-                    cell.models.clone(),
-                    cell.ext.clone(),
-                    cell.gpu,
-                    cell.gpu_ext.clone(),
-                )
-            });
-            if let Ok(mut s) = shared.lock() {
-                s.reading = r;
-                s.nvme = nvme;
-                s.nvme_model = nvme_model;
-                s.nvme_ext = nvme_ext;
-                s.gpu = gpu;
-                s.gpu_ext = gpu_ext;
-                s.last_update = Instant::now();
-                s.has_reading = true;
-            }
-            }));
-            std::thread::sleep(Duration::from_millis(1000));
         });
     }
 
-    // GPU + CPU load + RAM + per-core temps poller (2s cadence)
+    // CPU load + RAM + per-core temps poller (2s cadence)
     {
         let shared = shared.clone();
         let driver = nct.driver();
-        std::thread::spawn(move || sys_poller(shared, driver));
+        let tel = tel.clone();
+        std::thread::spawn(move || sys_poller(shared, driver, tel));
     }
 
     // the control loop: GUI process is now the daemon
@@ -1355,7 +1446,8 @@ pub fn run(minimized: bool) -> Result<(), String> {
             ovr.clone(),
             pulse.clone(),
         );
-        std::thread::spawn(move || control_loop(nct, shared, cfg, ovr, pulse));
+        let tel = tel.clone();
+        std::thread::spawn(move || control_loop(nct, shared, cfg, ovr, pulse, tel));
     }
 
     // ---- lights: the board's ENE 6k7750 ARGB controller ----
@@ -1399,6 +1491,7 @@ pub fn run(minimized: bool) -> Result<(), String> {
         let shared = shared.clone();
         let cfg = cfg.clone();
         let ovr = ovr.clone();
+        let tel = tel.clone();
         std::thread::spawn(move || loop {
             let interval = {
                 let g = rgb_engine.lock().unwrap_or_else(|e| e.into_inner());
@@ -1408,7 +1501,7 @@ pub fn run(minimized: bool) -> Result<(), String> {
             };
             std::thread::sleep(interval);
             let yielded = rgb_yield_sentinel_path().exists();
-            let inputs = rgb_inputs(&shared, &cfg, &ovr);
+            let inputs = rgb_inputs(&shared, &cfg, &ovr, &tel);
             let mut g = rgb_engine.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(eng) = g.as_mut() {
                 if yielded {
@@ -1434,7 +1527,7 @@ pub fn run(minimized: bool) -> Result<(), String> {
         });
     }
 
-    // the Arc is moved into the eframe closure below; keep one for the exit path
+    // the Arc is moved into the App shell; keep one for the exit path
     let rgb_exit = rgb_engine.clone();
     let cfg_exit = cfg.clone();
     // hidden state drives the repaint cadence; shared with the tray thread
@@ -1448,97 +1541,155 @@ pub fn run(minimized: bool) -> Result<(), String> {
     let user_quit = Arc::new(AtomicBool::new(false));
     // profile switch requests routed from the tray thread into the UI frame
     let profile_req = Arc::new(AtomicU8::new(255));
-    glog("threads spawned, entering eframe");
-    let result = eframe::run_native(
-        "fan-tune",
-        eframe::NativeOptions {
-            viewport: egui::ViewportBuilder::default()
-                .with_inner_size([1180.0, 780.0])
-                .with_min_inner_size([960.0, 640.0])
-                .with_title("fan-tune · 风扇调校")
-                // autostart ("tray" mode): no window, tray icon only
-                .with_visible(!minimized),
-            ..Default::default()
-        },
-        Box::new(move |cc| {
-            setup_fonts(&cc.egui_ctx);
-            setup_style(&cc.egui_ctx);
-            apply_ui_scale(
-                &cc.egui_ctx,
-                cfg.lock().unwrap_or_else(|e| e.into_inner()).ui_scale,
-            );
-            let _tray_ok = match create_tray(
-                cc.egui_ctx.clone(),
-                nct.clone(),
-                cfg.clone(),
-                ovr.clone(),
-                hidden.clone(),
-                user_quit.clone(),
-                profile_req.clone(),
-            ) {
-                Ok(()) => {
-                    glog("tray icon created");
-                    true
-                }
-                Err(e) => {
-                    glog(&format!("tray unavailable: {e}"));
-                    eprintln!("[tray] unavailable: {e}");
-                    false
-                }
-            };
-            // Maintenance-sentinel watcher. The check inside update() only
-            // runs while frames render — and a hidden or minimized window
-            // gets no redraw events from winit, so the request file used to
-            // sit there ignored (a stuck exe blocks every rebuild). This
-            // thread owns the exit: it wakes the window first (frames flow
-            // again, which also lets pending viewport commands apply), then
-            // closes through the normal path.
-            {
-                let ctx_watch = cc.egui_ctx.clone();
-                let maint_flag = maintenance_exit.clone();
-                std::thread::spawn(move || loop {
-                    std::thread::sleep(Duration::from_millis(600));
-                    let p = gui_stop_sentinel_path();
-                    if !p.exists() {
-                        continue;
-                    }
-                    let _ = std::fs::remove_file(&p);
-                    maint_flag.store(true, Ordering::Relaxed);
-                    glog("stop request (watcher) — waking the window for a graceful exit");
-                    loop {
-                        wake_own_window();
-                        ctx_watch.send_viewport_cmd(egui::ViewportCommand::Close);
-                        std::thread::sleep(Duration::from_millis(1200));
-                    }
-                });
+
+    // Latest egui context of the currently running render attempt. Threads
+    // started once for the process lifetime (tray, sentinel watcher) look it
+    // up on every event instead of capturing one attempt's context — a render
+    // fallback replaces the context and the old clone would address a dead
+    // event loop.
+    let ctx_slot: Arc<Mutex<Option<egui::Context>>> = Arc::new(Mutex::new(None));
+
+    // Tray icon and its menu/click pumps are long-lived: created once, before
+    // the renderer attempts, so a failed backend cannot duplicate them.
+    match create_tray(
+        ctx_slot.clone(),
+        nct.clone(),
+        cfg.clone(),
+        ovr.clone(),
+        hidden.clone(),
+        user_quit.clone(),
+        profile_req.clone(),
+    ) {
+        Ok(()) => glog("tray icon created"),
+        Err(e) => {
+            glog(&format!("tray unavailable: {e}"));
+            eprintln!("[tray] unavailable: {e}");
+        }
+    }
+
+    // Maintenance-sentinel watcher, also process-lifetime. The check inside
+    // update() only runs while frames render — and a hidden or minimized
+    // window gets no redraw events from winit, so the request file used to sit
+    // there ignored (a stuck exe blocks every rebuild). This thread owns the
+    // exit: it wakes the window first (frames flow again, which also lets
+    // pending viewport commands apply), then closes through the normal path.
+    {
+        let ctx_watch = ctx_slot.clone();
+        let maint_flag = maintenance_exit.clone();
+        std::thread::spawn(move || loop {
+            std::thread::sleep(Duration::from_millis(600));
+            let p = gui_stop_sentinel_path();
+            if !p.exists() {
+                continue;
             }
-            Ok(Box::new(App {
-                cfg,
-                ovr,
-                shared,
-                nct,
-                selected_fan: 0,
-                curve_edit: None,
-                view: View::Channels,
-                scan_at: None,
-                grain: None,
-                toast: None,
-                chan_stats: vec![ChanSample::default(); 7],
-                rename: None,
-                hidden,
-                maintenance_exit: maintenance_exit.clone(),
-                user_quit: user_quit.clone(),
-                profile_req,
-                pulse,
-                spin_phase: 0.0,
-                boot_start: Instant::now(),
-                duty_hist: vec![std::collections::VecDeque::new(); 7],
-                rgb: rgb_engine.clone(),
-                rgb_note,
-            }))
-        }),
-    )
-    .map_err(|e| e.to_string());
+            let _ = std::fs::remove_file(&p);
+            maint_flag.store(true, Ordering::Relaxed);
+            glog("stop request (watcher) — waking the window for a graceful exit");
+            loop {
+                wake_own_window();
+                let ctx = ctx_watch.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                if let Some(ctx) = ctx {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+                std::thread::sleep(Duration::from_millis(1200));
+            }
+        });
+    }
+
+    let seed = AppSeed {
+        cfg: cfg.clone(),
+        ovr: ovr.clone(),
+        shared: shared.clone(),
+        nct: nct.clone(),
+        tel: tel.clone(),
+        hidden,
+        maintenance_exit,
+        user_quit,
+        profile_req,
+        pulse,
+        rgb: rgb_engine.clone(),
+        rgb_note,
+        ctx_slot,
+        boot_start: Instant::now(),
+    };
+
+    glog("threads spawned, entering eframe");
+    let auto_renderer = renderer_pref.is_empty();
+    let order = renderer_order(&renderer_pref);
+    let mut result: Result<(), String> = Err("no renderer attempted".into());
+    let mut chosen: Option<eframe::Renderer> = None;
+    for (idx, renderer) in order.iter().enumerate() {
+        let label = renderer_name(*renderer);
+        glog(&format!(
+            "renderer: {label}{}",
+            match *renderer {
+                eframe::Renderer::Wgpu => " (DirectX/Vulkan)",
+                eframe::Renderer::Glow => " (OpenGL)",
+            }
+        ));
+        // A fresh App shell per attempt: the hardware session and every
+        // long-lived thread live outside and are shared through `seed`.
+        let seed = seed.clone();
+        let attempt = eframe::run_native(
+            "fan-tune",
+            eframe::NativeOptions {
+                viewport: egui::ViewportBuilder::default()
+                    .with_inner_size([1180.0, 780.0])
+                    .with_min_inner_size([960.0, 640.0])
+                    .with_title("fan-tune · 风扇调校")
+                    // autostart ("tray" mode): no window, tray icon only
+                    .with_visible(!minimized),
+                renderer: *renderer,
+                ..Default::default()
+            },
+            Box::new(move |cc| {
+                setup_fonts(&cc.egui_ctx);
+                setup_style(&cc.egui_ctx);
+                apply_ui_scale(
+                    &cc.egui_ctx,
+                    seed.cfg.lock().unwrap_or_else(|e| e.into_inner()).ui_scale,
+                );
+                *seed.ctx_slot.lock().unwrap_or_else(|e| e.into_inner()) =
+                    Some(cc.egui_ctx.clone());
+                Ok(Box::new(App::from_seed(seed)))
+            }),
+        )
+        .map_err(|e| e.to_string());
+        match attempt {
+            Ok(()) => {
+                result = Ok(());
+                chosen = Some(*renderer);
+                break;
+            }
+            Err(e) => {
+                if let Some(next) = order.get(idx + 1) {
+                    glog(&format!(
+                        "renderer {label} failed: {e} — trying {}",
+                        renderer_name(*next)
+                    ));
+                } else {
+                    glog(&format!("renderer {label} failed: {e}"));
+                }
+                result = Err(e);
+            }
+        }
+    }
+    // Remember the backend that actually came up when the config said "auto"
+    // (""), so the next launch goes straight there. An explicit "glow"/"wgpu"
+    // is the user's choice and is never rewritten, even if it fell back.
+    if auto_renderer {
+        if let Some(r) = chosen {
+            let label = renderer_name(r);
+            let mut c = cfg.lock().unwrap_or_else(|e| e.into_inner());
+            if c.renderer != label {
+                c.renderer = label.to_string();
+                match c.save() {
+                    Ok(()) => glog(&format!("renderer choice saved: {label}")),
+                    Err(e) => glog(&format!("could not persist renderer choice: {e}")),
+                }
+            }
+        }
+    }
 
     // ---- handover: persist state, let the successor carry on ----
     // Lights first: the profile decides whether they keep their colours (the
@@ -1592,7 +1743,32 @@ pub fn run(minimized: bool) -> Result<(), String> {
         // would spawn three more GUI rounds that each fling the fans again.
         std::process::exit(0);
     }
+    if !maint && !successor {
+        // Neither the direct spawn nor the scheduled task could start a
+        // successor: report failure so RestartOnFailure gets its chance.
+        glog("no successor could be launched — exiting with failure");
+        return Err(result
+            .err()
+            .unwrap_or_else(|| "no successor could be launched on exit".to_string()));
+    }
     result
+}
+
+/// Renderer attempt order from the config preference: `"glow"` → Glow then
+/// Wgpu; `""` (auto) and `"wgpu"` → Wgpu then Glow.
+fn renderer_order(pref: &str) -> [eframe::Renderer; 2] {
+    if pref == "glow" {
+        [eframe::Renderer::Glow, eframe::Renderer::Wgpu]
+    } else {
+        [eframe::Renderer::Wgpu, eframe::Renderer::Glow]
+    }
+}
+
+fn renderer_name(r: eframe::Renderer) -> &'static str {
+    match r {
+        eframe::Renderer::Wgpu => "wgpu",
+        eframe::Renderer::Glow => "glow",
+    }
 }
 
 fn setup_fonts(ctx: &egui::Context) {
@@ -1658,7 +1834,7 @@ fn tray_icon_rgba(size: usize) -> Vec<u8> {
 }
 
 fn create_tray(
-    ctx: egui::Context,
+    ctx_slot: Arc<Mutex<Option<egui::Context>>>,
     nct: Arc<Nct>,
     cfg: Arc<Mutex<AppConfig>>,
     ovr: Arc<Mutex<FanOverride>>,
@@ -1727,9 +1903,18 @@ fn create_tray(
     // (hidden) message window; polling with try_recv() misses them — the tray
     // then looks dead (click → nothing happens, and with the window hidden
     // there is no way back to the panel). Block on each receiver on its own
-    // thread instead. `egui::Context` is a cheap clone that wakes the UI
-    // event loop from any thread.
-    let ctx_icon = ctx.clone();
+    // thread instead. The egui context is looked up from `ctx_slot` per event:
+    // a renderer fallback replaces it and a captured clone would address a
+    // dead event loop.
+    let send_show = |slot: &Arc<Mutex<Option<egui::Context>>>| {
+        let ctx = slot.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        if let Some(ctx) = ctx {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+            ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+        }
+    };
+    let ctx_icon = ctx_slot.clone();
     let hidden_icon = hidden.clone();
     std::thread::spawn(move || loop {
         match tray_icon::TrayIconEvent::receiver().recv() {
@@ -1749,28 +1934,28 @@ fn create_tray(
                     // (no frames run), so the OS-level show is what actually
                     // brings the panel back
                     wake_own_window();
-                    ctx_icon.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
-                    ctx_icon.send_viewport_cmd(egui::ViewportCommand::Visible(true));
-                    ctx_icon.send_viewport_cmd(egui::ViewportCommand::Focus);
+                    send_show(&ctx_icon);
                 }
             }
             Err(_) => break,
         }
     });
-    let ctx_menu = ctx.clone();
+    let ctx_menu = ctx_slot.clone();
+    let ctx_quit = ctx_slot.clone();
+    let show_window = move || {
+        hidden.store(false, Ordering::Relaxed);
+        wake_own_window();
+        send_show(&ctx_menu);
+    };
     std::thread::spawn(move || {
-        let show_window = || {
-            hidden.store(false, Ordering::Relaxed);
-            wake_own_window();
-            ctx_menu.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
-            ctx_menu.send_viewport_cmd(egui::ViewportCommand::Visible(true));
-            ctx_menu.send_viewport_cmd(egui::ViewportCommand::Focus);
-        };
         let set_all = |duty: f32| {
             let skip: Vec<bool> = cfg
                 .lock()
-                .map(|c| c.channels.iter().map(|ch| ch.hands_off()).collect())
-                .unwrap_or_default();
+                .unwrap_or_else(|e| e.into_inner())
+                .channels
+                .iter()
+                .map(|ch| ch.hands_off())
+                .collect();
             for i in 0..nct.fan_count() {
                 if skip.get(i).copied().unwrap_or(false) {
                     continue; // pump / enabled:false is not a one-click target
@@ -1813,7 +1998,13 @@ fn create_tray(
                     "quit" => {
                         glog("tray quit — exiting, daemon takes over");
                         user_quit.store(true, Ordering::Relaxed);
-                        ctx_menu.send_viewport_cmd(egui::ViewportCommand::Close);
+                        // A hidden/minimized window runs no frames, so a queued
+                        // Close alone would sit unapplied forever; wake it first.
+                        wake_own_window();
+                        let ctx = ctx_quit.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                        if let Some(ctx) = ctx {
+                            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                        }
                     }
                     _ => {}
                 },
@@ -1953,11 +2144,37 @@ fn clock_strings() -> (String, String) {
     )
 }
 
+/// Process-lifetime state shared with every render-attempt App shell. All
+/// fields are cheap handles (Arcs, a Telemetry clone, a String), so a renderer
+/// fallback rebuilds only the UI-local scratch state and never the hardware
+/// session or its threads.
+#[derive(Clone)]
+struct AppSeed {
+    cfg: Arc<Mutex<AppConfig>>,
+    ovr: Arc<Mutex<FanOverride>>,
+    shared: Arc<Mutex<Shared>>,
+    nct: Arc<Nct>,
+    tel: Telemetry,
+    hidden: Arc<AtomicBool>,
+    maintenance_exit: Arc<AtomicBool>,
+    user_quit: Arc<AtomicBool>,
+    profile_req: Arc<AtomicU8>,
+    pulse: Arc<Mutex<Option<(usize, Instant)>>>,
+    rgb: Arc<Mutex<Option<RgbEngine>>>,
+    rgb_note: String,
+    ctx_slot: Arc<Mutex<Option<egui::Context>>>,
+    boot_start: Instant,
+}
+
 pub struct App {
     cfg: Arc<Mutex<AppConfig>>,
     ovr: Arc<Mutex<FanOverride>>,
     shared: Arc<Mutex<Shared>>,
     nct: Arc<Nct>,
+    /// Telemetry hub (GPU / drives / CPU power pollers), read per frame
+    tel: Telemetry,
+    /// Where long-lived helper threads find this render attempt's egui context
+    ctx_slot: Arc<Mutex<Option<egui::Context>>>,
     selected_fan: usize,
     curve_edit: Option<(usize, usize)>,
     /// which stage the centre panel is showing
@@ -2011,9 +2228,39 @@ pub struct App {
 }
 
 impl App {
+    fn from_seed(seed: AppSeed) -> App {
+        App {
+            cfg: seed.cfg,
+            ovr: seed.ovr,
+            shared: seed.shared,
+            nct: seed.nct,
+            tel: seed.tel,
+            ctx_slot: seed.ctx_slot,
+            selected_fan: 0,
+            curve_edit: None,
+            view: View::Channels,
+            scan_at: None,
+            grain: None,
+            toast: None,
+            chan_stats: vec![ChanSample::default(); 7],
+            rename: None,
+            hidden: seed.hidden,
+            maintenance_exit: seed.maintenance_exit,
+            user_quit: seed.user_quit,
+            profile_req: seed.profile_req,
+            pulse: seed.pulse,
+            spin_phase: 0.0,
+            boot_start: seed.boot_start,
+            duty_hist: vec![std::collections::VecDeque::new(); 7],
+            rgb: seed.rgb,
+            rgb_note: seed.rgb_note,
+        }
+    }
+
     fn resolve_source(&self, key: &str) -> Option<f32> {
-        let s = self.shared.lock().ok()?;
-        resolve_key(key, &s.reading.temps, &s.nvme, s.gpu.map(|(t, _)| t))
+        let s = self.shared.lock().unwrap_or_else(|e| e.into_inner());
+        let snap = self.tel.snapshot();
+        resolve_key(key, &s.reading.temps, &snap)
     }
 
     /// Effective temperature of a channel: multi-source list with Max/Avg, or
@@ -2102,14 +2349,15 @@ impl App {
     /// curves use, so the panel offers one consistent list.
     fn rgb_sensor_keys(&self) -> Vec<String> {
         let mut keys = Vec::new();
+        let snap = self.tel.snapshot();
         if let Ok(s) = self.shared.lock() {
             keys.extend(s.reading.temps.iter().map(|(n, _)| n.clone()));
-            if s.gpu.is_some() {
-                keys.push("gpu:0".to_string());
-            }
-            for (i, _) in &s.nvme {
-                keys.push(format!("nvme:{i}"));
-            }
+        }
+        for g in &snap.gpu_samples {
+            keys.push(format!("gpu:{}", g.index));
+        }
+        for d in &snap.drive_infos {
+            keys.push(format!("nvme:{}", d.index));
         }
         keys
     }
@@ -2767,6 +3015,9 @@ if !prof.calibrated {
 
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        // Publish this attempt's context for the tray / sentinel threads, so a
+        // renderer fallback is picked up without restarting those threads.
+        *self.ctx_slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(ctx.clone());
         // graceful maintenance stop: exit through the normal path (daemon
         // takes over) so the driver is released cleanly; the config file is
         // deliberately left as-is on disk during a maintenance exit
@@ -2799,16 +3050,11 @@ impl eframe::App for App {
         }
         let mut ovr: FanOverride = *self.ovr.lock().unwrap_or_else(|e| e.into_inner());
 
-        let (reading, nvme, nvme_model, nvme_ext, core_temps, gpu, gpu_ext, sys, chip, fans, age, last_update, targets, hist) = {
+        let (reading, core_temps, sys, chip, fans, age, last_update, targets, hist) = {
             let s = self.shared.lock().unwrap_or_else(|e| e.into_inner());
             (
                 s.reading.clone(),
-                s.nvme.clone(),
-                s.nvme_model.clone(),
-                s.nvme_ext.clone(),
                 s.core_temps.clone(),
-                s.gpu,
-                s.gpu_ext.clone(),
                 s.sys,
                 s.chip.clone(),
                 s.fans,
@@ -2818,6 +3064,14 @@ impl eframe::App for App {
                 s.hist.clone(),
             )
         };
+        // GPU / drive / CPU-power producers all come from the telemetry hub,
+        // stamped with the time each reading was actually taken.
+        let snap = self.tel.snapshot();
+        let drive_temps: Vec<(usize, f32)> = snap
+            .drives
+            .iter()
+            .map(|(i, t, _)| (*i, *t))
+            .collect();
 
         // The animation clock runs only while someone can actually see it:
         // visible AND focused. Everything else repaints at 1 fps with the icons
@@ -2894,10 +3148,17 @@ impl eframe::App for App {
         }
 
         // temperature source keys offered by the UI (curve editor + algo settings)
-        let mut all_sources: Vec<String> = vec!["gpu:0".to_string()];
+        let mut all_sources: Vec<String> = Vec::new();
+        if snap.gpu_samples.is_empty() {
+            all_sources.push("gpu:0".to_string());
+        } else {
+            for g in &snap.gpu_samples {
+                all_sources.push(format!("gpu:{}", g.index));
+            }
+        }
         all_sources.extend(reading.temps.iter().map(|(n, _)| format!("nct:{n}")));
-        for (i, _) in &nvme {
-            all_sources.push(format!("nvme:{i}"));
+        for d in &snap.drive_infos {
+            all_sources.push(format!("nvme:{}", d.index));
         }
         for c in &cfg.channels {
             if !c.source.is_empty() && !all_sources.contains(&c.source) {
@@ -2906,7 +3167,7 @@ impl eframe::App for App {
         }
 
         // high-temp alert banner
-        let alerts = build_alerts(&reading.temps, &nvme);
+        let alerts = build_alerts(&reading.temps, &drive_temps);
 
         // Boot self-test log, built from the *real* machine state (drawn as an
         // overlay at the very end of update, after cfg is published back).
@@ -2923,8 +3184,8 @@ impl eframe::App for App {
                 format!(
                     "温度源 ······················ NCT {} · NVME {} · GPU {}",
                     reading.temps.len(),
-                    nvme.len(),
-                    if gpu.is_some() { "在线" } else { "无" }
+                    snap.drives.len(),
+                    if snap.gpus.is_empty() { "无" } else { "在线" }
                 ),
                 format!(
                     "控制档位 ···················· {}",
@@ -3137,7 +3398,7 @@ impl eframe::App for App {
                     .iter()
                     .find(|(n, _)| n.contains("PECI"))
                     .map(|(_, t)| *t);
-                let hottest_nvme = nvme.iter().max_by(|a, b| a.1.total_cmp(&b.1));
+                let hottest_nvme = snap.drives.iter().max_by(|a, b| a.1.total_cmp(&b.1));
                 let pump_rpm = reading.fans_rpm[5];
                 let max_duty = reading
                     .controls_pct
@@ -3145,10 +3406,12 @@ impl eframe::App for App {
                     .filter_map(|x| *x)
                     .fold(0.0f32, f32::max);
 
-                let gpu_label = match gpu {
-                    Some((_, u)) => format!("GPU TEMP · LOAD {u:.0}%"),
+                let gpu_now = snap.gpu_samples.first();
+                let gpu_label = match gpu_now.and_then(|g| g.util_pct) {
+                    Some(u) => format!("GPU TEMP · LOAD {u:.0}%"),
                     None => "GPU TEMP".to_string(),
                 };
+                let gpu_temp = gpu_now.and_then(|g| g.temp_c);
                 let instruments: Vec<(String, String, &'static str, egui::Color32)> = vec![
                     (
                         "CPU TEMP · PECI".to_string(),
@@ -3158,18 +3421,18 @@ impl eframe::App for App {
                     ),
                     (
                         gpu_label,
-                        gpu.map(|(t, _)| format!("{t:.1}")).unwrap_or_else(|| "—".into()),
+                        gpu_temp.map(|t| format!("{t:.1}")).unwrap_or_else(|| "—".into()),
                         "°C",
-                        gpu.map(|(t, _)| temp_color(t)).unwrap_or(text_dim()),
+                        gpu_temp.map(temp_color).unwrap_or(text_dim()),
                     ),
                     (
                         "HOTTEST NVME".to_string(),
                         hottest_nvme
-                            .map(|(_, t)| format!("{t:.1}"))
+                            .map(|(_, t, _)| format!("{t:.1}"))
                             .unwrap_or_else(|| "—".into()),
                         "°C",
                         hottest_nvme
-                            .map(|(_, t)| temp_color(*t))
+                            .map(|(_, t, _)| temp_color(*t))
                             .unwrap_or(text_dim()),
                     ),
                     (
@@ -3443,109 +3706,132 @@ impl eframe::App for App {
                     // the reactor as the rail's headline spectrum)
                     ui.add_space(theme::space::HALF);
                     // drives: temp row + remaining-life bar + SMART footnote
-                    for (i, t) in &nvme {
-                        let color = temp_color(*t);
-                        let full_model = nvme_model
-                            .iter()
-                            .find(|(idx, _)| idx == i)
-                            .map(|(_, m)| m.clone())
-                            .unwrap_or_default();
-                        let name = drive_display_name(*i, &nvme_model);
+                    for d in &snap.drive_infos {
+                        let Some(t) = d.temp_c else { continue; };
+                        let color = temp_color(t);
+                        let name = drive_display_name(d.index, &d.model);
                         let value = format!("{t:.1} °C");
                         let resp = sensor_row(ui, &name, &value, color, RowIcon::Drive(tk.mark));
-                        if !full_model.is_empty() {
-                            resp.on_hover_text(&full_model);
-                        }
-                        if let Some((_, fields)) = nvme_ext.iter().find(|(idx, _)| idx == i) {
-                            if !fields.is_empty() {
-                                let life = fields.iter().find(|(k, _)| k == "寿命").and_then(|(_, v)| {
-                                    v.trim_end_matches('%').trim().parse::<f32>().ok()
-                                });
-                                let smart = fields
-                                    .iter()
-                                    .filter(|(k, _)| k != "寿命")
-                                    .map(|(k, v)| format!("{k} {v}"))
-                                    .collect::<Vec<_>>()
-                                    .join(" · ");
-                                ui.horizontal(|ui| {
-                                    ui.add_space(16.0);
-                                    let bar_w = if life.is_some() { 92.0 } else { 0.0 };
-                                    if let Some(life) = life {
-                                        // remaining life: quiet ink while healthy,
-                                        // the state colours only as it runs out
-                                        let fill = if life < 15.0 {
-                                            hot()
-                                        } else if life < 30.0 {
-                                            warn()
-                                        } else {
-                                            tk.fg_soft
-                                        };
-                                        let (bar, _) = ui.allocate_exact_size(
-                                            egui::vec2(bar_w, 3.0),
-                                            egui::Sense::hover(),
-                                        );
-                                        theme::bar_at(ui.painter(), bar, life, fill);
-                                        ui.add_space(theme::space::HALF);
-                                        ui.label(theme::micro(&format!("余量 {life:.0}%"), tk.line_dim));
-                                    }
-                                    if !smart.is_empty() {
-                                        // never let a long SMART string widen the
-                                        // row (and with it the whole panel + the
-                                        // centre stage): truncate, full text on
-                                        // hover
-                                        ui.add(
-                                            egui::Label::new(theme::micro(&smart, tk.line_dim))
-                                                .wrap_mode(egui::TextWrapMode::Truncate),
-                                        )
-                                        .on_hover_text(&smart);
-                                    }
-                                });
+                        let mut hover = d.model.clone();
+                        if !d.serial_masked.is_empty() {
+                            if !hover.is_empty() {
+                                hover.push_str(" · ");
                             }
+                            hover.push_str(&format!("S/N …{}", d.serial_masked));
+                        }
+                        if !hover.is_empty() {
+                            resp.on_hover_text(&hover);
+                        }
+                        // extra sensors (composite + per-sensor for NVMe drives)
+                        if d.sensors_c.len() > 1 {
+                            let sensors = d
+                                .sensors_c
+                                .iter()
+                                .enumerate()
+                                .map(|(k, v)| format!("S{k} {v:.0}°"))
+                                .collect::<Vec<_>>()
+                                .join(" · ");
+                            ui.horizontal(|ui| {
+                                ui.add_space(16.0);
+                                ui.add(
+                                    egui::Label::new(theme::micro(
+                                        &format!("传感器 {sensors}"),
+                                        tk.line_dim,
+                                    ))
+                                    .wrap_mode(egui::TextWrapMode::Truncate),
+                                )
+                                .on_hover_text(sensors);
+                            });
+                        }
+                        if !d.ext.is_empty() {
+                            let fields = &d.ext;
+                            let life = fields.iter().find(|(k, _)| k == "寿命").and_then(|(_, v)| {
+                                v.trim_end_matches('%').trim().parse::<f32>().ok()
+                            });
+                            let smart = fields
+                                .iter()
+                                .filter(|(k, _)| k != "寿命")
+                                .map(|(k, v)| format!("{k} {v}"))
+                                .collect::<Vec<_>>()
+                                .join(" · ");
+                            ui.horizontal(|ui| {
+                                ui.add_space(16.0);
+                                let bar_w = if life.is_some() { 92.0 } else { 0.0 };
+                                if let Some(life) = life {
+                                    // remaining life: quiet ink while healthy,
+                                    // the state colours only as it runs out
+                                    let fill = if life < 15.0 {
+                                        hot()
+                                    } else if life < 30.0 {
+                                        warn()
+                                    } else {
+                                        tk.fg_soft
+                                    };
+                                    let (bar, _) = ui.allocate_exact_size(
+                                        egui::vec2(bar_w, 3.0),
+                                        egui::Sense::hover(),
+                                    );
+                                    theme::bar_at(ui.painter(), bar, life, fill);
+                                    ui.add_space(theme::space::HALF);
+                                    ui.label(theme::micro(&format!("余量 {life:.0}%"), tk.line_dim));
+                                }
+                                if !smart.is_empty() {
+                                    // never let a long SMART string widen the
+                                    // row (and with it the whole panel + the
+                                    // centre stage): truncate, full text on
+                                    // hover
+                                    ui.add(
+                                        egui::Label::new(theme::micro(&smart, tk.line_dim))
+                                            .wrap_mode(egui::TextWrapMode::Truncate),
+                                    )
+                                    .on_hover_text(&smart);
+                                }
+                            });
                         }
                     }
                     ui.add_space(theme::space::HALF);
                     // GPU: temp row + load/VRAM bars + power footnote
-                    if let Some((t, u)) = gpu {
-                        let color = temp_color(t);
-                        sensor_row(
-                            ui,
-                            "显卡",
-                            &format!("{t:.1} °C · {u:.0}%"),
-                            color,
-                            RowIcon::Chip(tk.mark),
-                        );
-                        // structured stats live in gpu_ext strings (built by the
-                        // sensor thread); pull numbers back out for the bars —
-                        // a miss degrades to the plain row, never to a panic
-                        let parse_pct = |v: &str| -> Option<f32> {
-                            v.trim().trim_end_matches('%').trim().parse::<f32>().ok()
+                    for g in &snap.gpu_samples {
+                        let label = if snap.gpu_samples.len() > 1 {
+                            format!("显卡 {}", g.index)
+                        } else {
+                            "显卡".to_string()
                         };
-                        let parse_vram = |v: &str| -> Option<f32> {
-                            let mut it = v.split('/');
-                            let used: f32 = it.next()?.trim().parse().ok()?;
-                            let total: f32 = it
-                                .next()?
-                                .trim()
-                                .trim_end_matches("MB")
-                                .trim()
-                                .parse()
-                                .ok()?;
-                            (total > 0.0).then(|| used / total * 100.0)
-                        };
-                        let find = |key: &str| -> Option<String> {
-                            gpu_ext
-                                .iter()
-                                .find(|(k, _)| k == key)
-                                .map(|(_, v)| v.clone())
-                        };
-                        for (key, pct, cap) in [
-                            ("GPU 占用", Some(u), "负载"),
-                            ("显存", None, "显存"),
-                        ] {
-                            let pct = pct.or_else(|| find(key).as_deref().and_then(|v| {
-                                if key == "显存" { parse_vram(v) } else { parse_pct(v) }
-                            }));
-                            if let Some(pct) = pct {
+                        let temp = g.temp_c;
+                        let util = g.util_pct;
+                        if temp.is_some() || util.is_some() {
+                            let mut right = String::new();
+                            if let Some(t) = temp {
+                                right.push_str(&format!("{t:.1} °C"));
+                            }
+                            if let Some(u) = util {
+                                if !right.is_empty() {
+                                    right.push_str(" · ");
+                                }
+                                right.push_str(&format!("{u:.0}%"));
+                            }
+                            sensor_row(
+                                ui,
+                                &label,
+                                &right,
+                                temp.map(temp_color).unwrap_or(text_dim()),
+                                RowIcon::Chip(tk.mark),
+                            );
+                        }
+                        if let Some(u) = util {
+                            ui.horizontal(|ui| {
+                                ui.add_space(16.0);
+                                let (bar, _) = ui.allocate_exact_size(
+                                    egui::vec2(ui.available_width() - 16.0, 3.0),
+                                    egui::Sense::hover(),
+                                );
+                                theme::bar_at(ui.painter(), bar, u, tk.load_color(u));
+                            });
+                            ui.label(theme::micro(&format!("负载 {u:.0}%"), tk.line_dim));
+                        }
+                        if let (Some(used), Some(total)) = (g.vram_used_mb, g.vram_total_mb) {
+                            if total > 0.0 {
+                                let pct = (used / total * 100.0).clamp(0.0, 100.0) as f32;
                                 ui.horizontal(|ui| {
                                     ui.add_space(16.0);
                                     let (bar, _) = ui.allocate_exact_size(
@@ -3555,10 +3841,35 @@ impl eframe::App for App {
                                     theme::bar_at(ui.painter(), bar, pct, tk.load_color(pct));
                                 });
                                 ui.label(theme::micro(
-                                    &format!("{cap} {pct:.0}%"),
+                                    &format!("显存 {pct:.0}% · {used:.0} / {total:.0} MB"),
                                     tk.line_dim,
                                 ));
                             }
+                        }
+                        if let Some(t) = g.mem_temp_c {
+                            sensor_row(
+                                ui,
+                                "显存温度",
+                                &format!("{t:.1} °C"),
+                                temp_color(t),
+                                RowIcon::None,
+                            );
+                        }
+                        if let Some(p) = g.power_w {
+                            let value = match g.power_limit_w {
+                                Some(limit) if limit > 0.0 => format!("{p:.1} / {limit:.0} W"),
+                                _ => format!("{p:.1} W"),
+                            };
+                            sensor_row(ui, "GPU 功耗", &value, tk.line_dim, RowIcon::None);
+                        }
+                        if let Some(f) = g.fan_pct {
+                            sensor_row(
+                                ui,
+                                "GPU 风扇",
+                                &format!("{f:.0} %"),
+                                tk.line_dim,
+                                RowIcon::None,
+                            );
                         }
                     }
                     ui.add_space(theme::space::HALF);
@@ -3596,13 +3907,6 @@ impl eframe::App for App {
                         );
                         theme::bar_at(ui.painter(), bar, sys.ram_load, ram_color);
                     });
-                    // extended GPU stats that have no bar of their own
-                    for (k, v) in &gpu_ext {
-                        if k == "GPU 占用" || k == "显存" {
-                            continue; // already shown as bars above
-                        }
-                        sensor_row(ui, k, v, tk.line_dim, RowIcon::None);
-                    }
                     ui.add_space(theme::space::UNIT);
                     theme::section(ui, "风扇", Some(&format!("{:02}", reading.fans_rpm.len())));
                     for (i, rpm) in reading.fans_rpm.iter().enumerate() {
@@ -4352,7 +4656,7 @@ egui::CollapsingHeader::new(theme::tracked_fitted(
                             self.nct.restore_auto(i);
                         }
                     }
-                    apply_all_channels(&self.nct, &cfg, &reading.temps, &nvme, gpu.map(|(t, _)| t))
+                    apply_all_channels(&self.nct, &cfg, &reading.temps, &snap)
                 }
             }
         }
@@ -4536,5 +4840,75 @@ mod tests {
     fn no_peci_reading_means_no_cpu_alert() {
         let temps = vec![("SYSTIN".to_string(), 95.0), ("CPUTIN".to_string(), 90.0)];
         assert!(build_alerts(&temps, &[]).is_empty());
+    }
+
+    /// Only the first argument after the exe path may be `daemon`. A directory
+    /// called "daemon" (or a case variant) must never make a tray/GUI process
+    /// look like the daemon — the old case-insensitive substring match did.
+    #[test]
+    fn daemon_cmdline_matches_only_the_daemon_argument() {
+        assert!(is_daemon_cmdline(r#""C:\Program Files\fan-tune\fan-tune.exe" daemon"#));
+        assert!(is_daemon_cmdline(r#""C:\Users\daemon\fan-tune.exe" daemon"#));
+        assert!(is_daemon_cmdline(r"C:\fan-tune\fan-tune.exe daemon"));
+        assert!(is_daemon_cmdline("  fan-tune.exe  daemon --extra"));
+        assert!(is_daemon_cmdline("fan-tune.exe\tdaemon"));
+
+        assert!(!is_daemon_cmdline(r#""C:\Users\daemon\fan-tune.exe" tray"#));
+        assert!(!is_daemon_cmdline(r"C:\daemon\fan-tune.exe"));
+        assert!(!is_daemon_cmdline("fan-tune.exe DAEMON"));
+        assert!(!is_daemon_cmdline("fan-tune.exe --mode daemon"));
+        assert!(!is_daemon_cmdline("fan-tune.exe daemonize"));
+        assert!(!is_daemon_cmdline("fan-tune.exedaemon"));
+        assert!(!is_daemon_cmdline(r#""C:\x\fan-tune.exe"daemon"#));
+        assert!(!is_daemon_cmdline(r#""C:\x\fan-tune.exe"#));
+        assert!(!is_daemon_cmdline(""));
+    }
+
+    /// A stop sentinel left over from an earlier run must not swallow a fresh
+    /// launch; only a file written after this process started counts.
+    #[test]
+    fn stale_stop_sentinel_is_ignored_and_a_fresh_one_is_honoured() {
+        let path = std::env::temp_dir().join(format!(
+            "fan-tune-test-stop-{}.req",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&path);
+        std::fs::write(&path, "stop").unwrap();
+        let now = std::time::SystemTime::now();
+        assert!(
+            stop_sentinel_is_fresh(&path, now - Duration::from_secs(10)),
+            "a request written well after launch is honoured"
+        );
+        assert!(
+            !stop_sentinel_is_fresh(&path, now + Duration::from_secs(10)),
+            "a file predating the process is a leftover"
+        );
+        assert!(
+            !stop_sentinel_is_fresh(&path, now - Duration::from_millis(300)),
+            "within the 2 s timestamp tolerance still counts as old"
+        );
+        let _ = std::fs::remove_file(&path);
+        assert!(
+            !stop_sentinel_is_fresh(&path, now - Duration::from_secs(10)),
+            "a missing sentinel is not a request"
+        );
+    }
+
+    #[test]
+    fn renderer_order_follows_the_config_preference() {
+        assert_eq!(
+            renderer_order(""),
+            [eframe::Renderer::Wgpu, eframe::Renderer::Glow]
+        );
+        assert_eq!(
+            renderer_order("wgpu"),
+            [eframe::Renderer::Wgpu, eframe::Renderer::Glow]
+        );
+        assert_eq!(
+            renderer_order("glow"),
+            [eframe::Renderer::Glow, eframe::Renderer::Wgpu]
+        );
+        assert_eq!(renderer_name(eframe::Renderer::Wgpu), "wgpu");
+        assert_eq!(renderer_name(eframe::Renderer::Glow), "glow");
     }
 }
