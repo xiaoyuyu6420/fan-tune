@@ -3,15 +3,19 @@ mod config;
 mod control;
 mod cpu;
 mod driver;
+mod gpu;
 mod nct;
 mod nvme;
+mod power;
+mod smbios;
+mod telemetry;
 mod ui;
 
 use control::{ControlPass, PassInput};
 use config::AppConfig;
 use driver::Driver;
 use nct::Nct;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 // requireAdministrator manifest, built by build.rs into libapp_resource.a.
@@ -28,12 +32,27 @@ fn main() {
     match cmd {
         "read" => cmd_read(),
         "set" => {
-            let ch: usize = args[2].parse().expect("channel");
-            let pct: f32 = args[3].parse().expect("pct");
+            // Bad arguments used to be a panic with a backtrace; they are a
+            // usage error.
+            let (Some(ch), Some(pct)) = (
+                args.get(2).and_then(|a| a.parse::<usize>().ok()),
+                args.get(3).and_then(|a| a.parse::<f32>().ok()),
+            ) else {
+                eprintln!("usage: fan-tune set <channel> <duty %>");
+                std::process::exit(2);
+            };
             cmd_set(ch, pct);
+        }
+        "doctor" => cmd_doctor(),
+        "uninstall-driver" => {
+            driver::uninstall_service();
+            println!("[+] our WinRing0 kernel services were stopped and removed (PawnIO is a system driver and is left alone)");
         }
         "gui" | "tray" => {
             let minimized = cmd == "tray";
+            // Before anything can reach the hardware: on a laptop the fans
+            // stay the EC's unless the user opted in.
+            config::apply_laptop_lockout(&AppConfig::load().0);
             // leftover from a rename-based in-place update (the running build
             // renamed itself aside so a rebuild could replace the exe)
             if let Ok(p) = std::env::current_exe() {
@@ -55,7 +74,45 @@ fn main() {
                     }
                 }));
             }
-            let res = ui::run(minimized);
+            // `ui::run` owns the control threads from the moment the hardware
+            // is open. If it unwinds, they keep running on their own threads
+            // and keep the hardware lock until the process dies — so the only
+            // clean hand-over is a successor started *before* that, exactly
+            // like a normal exit.
+            let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| ui::run(minimized)));
+            let res = match res {
+                Ok(r) => r,
+                Err(payload) => {
+                    let msg = payload
+                        .downcast_ref::<&str>()
+                        .map(|s| s.to_string())
+                        .or_else(|| payload.downcast_ref::<String>().cloned())
+                        .unwrap_or_else(|| "unknown panic".into());
+                    if let Some(path) = &log_file {
+                        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+                            let _ = writeln!(f, "[{}] PANIC unwound out of ui::run: {msg}", chrono_now());
+                        }
+                    }
+                    // One retry of the GUI (a one-off panic should not cost
+                    // the user their panel), then the headless daemon: a
+                    // deterministic panic would otherwise loop tray → panic
+                    // → tray, each round toggling who drives the fans.
+                    let already_retried = std::env::var_os("FANTUNE_PANIC_RETRY").is_some();
+                    let (mode, env): (&str, &[(&str, &str)]) = if already_retried {
+                        ("daemon", &[])
+                    } else {
+                        ("tray", &[("FANTUNE_PANIC_RETRY", "1")])
+                    };
+                    let successor = ui::start_successor(mode, env);
+                    if successor {
+                        // the successor is waiting for the lock we still hold
+                        std::thread::sleep(Duration::from_secs(8));
+                        std::process::exit(0);
+                    }
+                    eprintln!("GUI panicked and no successor could be started: {msg}");
+                    std::process::exit(101);
+                }
+            };
             if let Err(e) = &res {
                 if let Some(path) = &log_file {
                     if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
@@ -73,9 +130,12 @@ fn main() {
         "uninstall" => cmd_uninstall_task(),
         "help" | _ => {
             println!(
-                "fan-tune — NCT6796DR fan controller\n\
+                "fan-tune — fan controller and hardware monitor\n\
+                 \x20                      (fan control: Nuvoton NCT6779D..6799D)\n\
                  \x20 read                 print all sensors\n\
                  \x20 set <ch> <pct>       set fan channel duty %\n\
+                 \x20 doctor               print a diagnostic report (for bug reports)\n\
+                 \x20 uninstall-driver     remove our own WinRing0 kernel service\n\
                  \x20 gui                  graphical interface — owns the fan hardware\n\
                  \x20                      while open; stops the daemon on start and\n\
                  \x20                      hands control back to it on exit\n\
@@ -93,8 +153,8 @@ fn open_nct() -> Nct<Driver> {
     // CLI paths honour the same backend preference as the GUI/daemon
     let pref = config::AppConfig::load().0.backend;
     let driver = driver::Driver::install_and_open(pref).expect("driver open failed (admin required)");
-    eprintln!("[+] WinRing0 driver loaded");
-    let nct = Nct::detect(driver).expect("NCT6796DR detect failed");
+    eprintln!("[+] ring-0 driver loaded");
+    let nct = Nct::detect(driver).expect("no supported SuperIO chip found");
     eprintln!("[+] {} @ 0x{:04X}", nct.chip_name(), nct.base_port());
     nct
 }
@@ -151,6 +211,12 @@ fn cmd_read() {
 }
 
 fn cmd_set(channel: usize, pct: f32) {
+    let cfg = AppConfig::load().0;
+    config::apply_laptop_lockout(&cfg);
+    if config::fan_control_locked() {
+        eprintln!("fan control is locked on this machine (portable chassis, not opted in)");
+        std::process::exit(1);
+    }
     let nct = open_nct();
     println!("[+] setting Fan #{channel} -> {pct:.0}%");
     nct.set_duty_pct(channel, pct).expect("set failed");
@@ -284,95 +350,51 @@ fn cmd_daemon() {
     if let Some(w) = cfg_warn {
         log.err(&w);
     }
+    config::apply_laptop_lockout(&cfg);
 
     // ---- hardware access with retry (driver may not be ready yet at boot) ----
-    let nct = {
+    let (nct, driver) = {
         let mut attempt = 0u32;
         loop {
             attempt += 1;
-            match driver::Driver::install_and_open(cfg.backend)
-                .and_then(|d| Nct::detect(d))
-            {
-                Ok(n) => {
-                    log.info(&format!("NCT6796DR detected (attempt {attempt})"));
-                    break n;
-                }
-                Err(e) => {
-                    log.err(&format!("detect failed (attempt {attempt}): {e}"));
-                    if attempt >= 30 {
-                        log.err("giving up after 30 attempts");
-                        std::process::exit(1);
+            // The driver handle is kept beside the chip: the telemetry
+            // pollers need it, and a clone is a cheap copy of the same handle.
+            match driver::Driver::install_and_open(cfg.backend) {
+                Ok(d) => match Nct::detect(d.clone()) {
+                    Ok(n) => {
+                        log.info(&format!("{} detected (attempt {attempt})", n.chip_name()));
+                        break (n, d);
                     }
-                    std::thread::sleep(Duration::from_secs(3));
+                    Err(e) => log.err(&format!("detect failed (attempt {attempt}): {e}")),
+                },
+                Err(e) => log.err(&format!("driver open failed (attempt {attempt}): {e}")),
+            }
+            {
+                if attempt >= 30 {
+                    log.err("giving up after 30 attempts");
+                    std::process::exit(1);
                 }
+                std::thread::sleep(Duration::from_secs(3));
             }
         }
     };
 
-    // ---- nvme cache thread (smartctl is slow; keep it off the control loop) ----
-    // The caches carry the instant they were last *successfully* filled: a
-    // reader thread wedged inside smartctl leaves the previous values in
-    // place, and without a stamp the control loop cannot tell a fresh cache
-    // from a frozen one.
-    let nvme_cache: Arc<Mutex<Vec<(usize, f32)>>> = Arc::new(Mutex::new(Vec::new()));
-    let nvme_stamp: Arc<Mutex<Instant>> = Arc::new(Mutex::new(Instant::now()));
-    {
-        let cache = nvme_cache.clone();
-        let stamp = nvme_stamp.clone();
-        std::thread::spawn(move || loop {
-            let v = nvme::read_smart_drives();
-            if let Ok(mut c) = cache.lock() {
-                *c = v;
-                if let Ok(mut s) = stamp.lock() {
-                    *s = Instant::now();
-                }
+    // ---- producers that do not need the chip: GPUs and drives ----
+    // Polled on their own threads, each reading stamped with when it was
+    // taken. The daemon needs temperature sources only, so no power poller.
+    let tel_log = Log::new("fan-tune.log");
+    let tel = telemetry::Telemetry::spawn(
+        driver,
+        false,
+        Arc::new(move |m: &str| {
+            if m.contains("panicked") {
+                tel_log.err(m);
+            } else {
+                tel_log.info(m);
             }
-            std::thread::sleep(Duration::from_secs(10));
-        });
-    }
+        }),
+    );
 
-    // ---- gpu temp cache thread (nvidia-smi) — needed by "gpu:0" sources ----
-    let gpu_cache: Arc<Mutex<Option<f32>>> = Arc::new(Mutex::new(None));
-    let gpu_stamp: Arc<Mutex<Instant>> = Arc::new(Mutex::new(Instant::now()));
-    {
-        let cache = gpu_cache.clone();
-        let stamp = gpu_stamp.clone();
-        std::thread::spawn(move || loop {
-            let t = nvme::read_gpu().map(|(t, _)| t);
-            if let Ok(mut c) = cache.lock() {
-                *c = t;
-                if let Ok(mut s) = stamp.lock() {
-                    *s = Instant::now();
-                }
-            }
-            std::thread::sleep(Duration::from_secs(5));
-        });
-    }
-
-    /// Age of the newest temperature input, in milliseconds — the daemon has
-    /// no poller to borrow a clock from, so it takes the oldest of the three
-    /// producers (chip, smartctl, nvidia-smi): if any of them has stopped
-    /// delivering, the combined reading is no longer trustworthy.
-    fn data_age_ms(chip: Instant, nvme: &Mutex<Instant>, gpu: &Mutex<Instant>) -> u128 {
-        let mut age = chip.elapsed().as_millis();
-        for s in [nvme, gpu] {
-            if let Ok(t) = s.lock() {
-                age = age.max(t.elapsed().as_millis());
-            }
-        }
-        age
-    }
-
-    log.info(&format!(
-        "control loop started, {} channels, interval {}ms, safe_duty={}%",
-        cfg.channels.len(),
-        cfg.interval_ms,
-        algo::SAFE_DUTY
-    ));
-
-    // Stamp of the last successful chip read — the daemon reads the chip
-    // inline, so it is updated in the loop below.
-    let chip_stamp: Arc<Mutex<Instant>> = Arc::new(Mutex::new(Instant::now()));
     let mut pass = ControlPass::new(cfg.channels.len());
     let logf = |msg: &str| log.info(msg);
 
@@ -390,22 +412,16 @@ fn cmd_daemon() {
             // temperatures only: the control loop needs nothing else, and this
             // skips most of the chip's register traffic every tick
             let temps = nct.read_temps();
-            if let Ok(mut s) = chip_stamp.lock() { *s = Instant::now(); }
-            let nvme_temps = nvme_cache.lock().map(|c| c.clone()).unwrap_or_default();
-            let gpu_t = gpu_cache.lock().ok().and_then(|c| *c);
-            // The chip read is the only producer with a clock of its own here;
-            // the two caches are stamped by their threads (see above), and the
-            // oldest producer decides whether the reading is still fresh.
-            let age = data_age_ms(chip_stamp.lock().ok().map(|s| *s).unwrap_or_else(Instant::now), &nvme_stamp, &gpu_stamp);
             let now = Instant::now();
+            let snap = tel.snapshot();
             pass.run(
                 &nct,
                 &cfg,
                 PassInput {
                     temps: &temps,
-                    nvme: &nvme_temps,
-                    gpu: gpu_t,
-                    data_age_ms: Some(age),
+                    chip_age_ms: Some(now.elapsed().as_millis()),
+                    drives: &snap.drives,
+                    gpus: &snap.gpus,
                     overlay: None,
                     pulse: None,
                     has_data: true,
@@ -421,6 +437,7 @@ fn cmd_daemon() {
                 cfg_mtime = Some(m);
                 let (c, warn) = AppConfig::load();
                 cfg = c;
+                config::apply_laptop_lockout(&cfg);
                 log.info("config reloaded (file changed)");
                 if let Some(w) = warn {
                     log.err(&w);
@@ -431,9 +448,84 @@ fn cmd_daemon() {
         std::thread::sleep(Duration::from_millis(cfg.interval_ms.max(500)));
     }
 }
+/// The current user's SID, straight from the access token. `whoami /user`
+/// used to be parsed instead; its output is localized, the parse happened to
+/// work on one Chinese Windows, and an empty result silently produced an
+/// invalid task XML that `schtasks` then rejected.
+fn current_user_sid() -> Option<String> {
+    #[repr(C)]
+    struct SidAndAttributes {
+        sid: *mut core::ffi::c_void,
+        attributes: u32,
+    }
+    #[repr(C)]
+    struct TokenUser {
+        user: SidAndAttributes,
+    }
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetCurrentProcess() -> *mut core::ffi::c_void;
+        fn CloseHandle(handle: *mut core::ffi::c_void) -> i32;
+        fn LocalFree(handle: *mut core::ffi::c_void) -> *mut core::ffi::c_void;
+    }
+    #[link(name = "advapi32")]
+    extern "system" {
+        fn OpenProcessToken(process: *mut core::ffi::c_void, access: u32, token: *mut *mut core::ffi::c_void) -> i32;
+        fn GetTokenInformation(
+            token: *mut core::ffi::c_void,
+            class: u32,
+            info: *mut core::ffi::c_void,
+            len: u32,
+            returned: *mut u32,
+        ) -> i32;
+        fn ConvertSidToStringSidW(sid: *mut core::ffi::c_void, text: *mut *mut u16) -> i32;
+    }
+    const TOKEN_QUERY: u32 = 0x0008;
+    const TOKEN_USER_CLASS: u32 = 1;
+    unsafe {
+        let mut token = std::ptr::null_mut();
+        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) == 0 {
+            return None;
+        }
+        let mut needed = 0u32;
+        GetTokenInformation(token, TOKEN_USER_CLASS, std::ptr::null_mut(), 0, &mut needed);
+        if needed == 0 {
+            CloseHandle(token);
+            return None;
+        }
+        let mut buf = vec![0u8; needed as usize];
+        let ok = GetTokenInformation(token, TOKEN_USER_CLASS, buf.as_mut_ptr().cast(), needed, &mut needed);
+        CloseHandle(token);
+        if ok == 0 {
+            return None;
+        }
+        let user = &*(buf.as_ptr() as *const TokenUser);
+        let mut text = std::ptr::null_mut();
+        if ConvertSidToStringSidW(user.user.sid, &mut text) == 0 || text.is_null() {
+            return None;
+        }
+        let mut len = 0usize;
+        while *text.add(len) != 0 {
+            len += 1;
+        }
+        let sid = String::from_utf16_lossy(std::slice::from_raw_parts(text, len));
+        LocalFree(text.cast());
+        Some(sid)
+    }
+}
+
 fn cmd_install_task() {
-    let exe = std::env::current_exe().unwrap();
-    let workdir = exe.parent().unwrap().to_path_buf();
+    let exe = match std::env::current_exe() {
+        Ok(e) => e,
+        Err(e) => {
+            eprintln!("cannot locate the executable: {e}");
+            std::process::exit(1);
+        }
+    };
+    let Some(workdir) = exe.parent().map(|p| p.to_path_buf()) else {
+        eprintln!("the executable has no parent directory: {}", exe.display());
+        std::process::exit(1);
+    };
     let exe_str = exe.display().to_string();
 
     // XML task: at logon, highest privileges, restart on failure x3, no time limit
@@ -471,15 +563,12 @@ fn cmd_install_task() {
     </Exec>
   </Actions>
 </Task>"#,
-        sid = {
-            // current user SID via whoami /user
-            let out = std::process::Command::new("whoami").arg("/user").output().ok();
-            let s = out.map(|o| String::from_utf8_lossy(&o.stdout).to_string()).unwrap_or_default();
-            s.lines()
-                .filter(|l| l.contains('\\'))
-                .last()
-                .and_then(|l| l.split_whitespace().last().map(|x| x.to_string()))
-                .unwrap_or_default()
+        sid = match current_user_sid() {
+            Some(s) => s,
+            None => {
+                eprintln!("cannot determine the current user's SID; the autostart task was not registered");
+                std::process::exit(1);
+            }
         },
         exe_str = xml_escape(&exe_str),
         workdir = xml_escape(&workdir.display().to_string()),
@@ -538,4 +627,227 @@ fn wide_utf16(s: &str) -> Vec<u8> {
     let mut v: Vec<u8> = s.encode_utf16().flat_map(|c| c.to_le_bytes()).collect();
     v.splice(0..0, [0xFF, 0xFE]); // BOM
     v
+}
+
+// ---------- doctor ----------
+
+fn opt(v: Option<String>) -> String {
+    v.unwrap_or_else(|| "—".into())
+}
+
+fn opt_f(v: Option<f32>, digits: usize) -> String {
+    opt(v.map(|x| format!("{x:.digits$}")))
+}
+
+/// Whether this process runs with an administrator token. The exe asks for
+/// one in its manifest, so "no" here means the manifest is missing — which is
+/// exactly what `doctor` exists to catch.
+fn is_elevated() -> bool {
+    #[repr(C)]
+    struct TokenElevation {
+        token_is_elevated: u32,
+    }
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetCurrentProcess() -> *mut core::ffi::c_void;
+        fn CloseHandle(handle: *mut core::ffi::c_void) -> i32;
+    }
+    #[link(name = "advapi32")]
+    extern "system" {
+        fn OpenProcessToken(process: *mut core::ffi::c_void, access: u32, token: *mut *mut core::ffi::c_void) -> i32;
+        fn GetTokenInformation(
+            token: *mut core::ffi::c_void,
+            class: u32,
+            info: *mut core::ffi::c_void,
+            len: u32,
+            returned: *mut u32,
+        ) -> i32;
+    }
+    const TOKEN_QUERY: u32 = 0x0008;
+    const TOKEN_ELEVATION_CLASS: u32 = 20;
+    unsafe {
+        let mut token = std::ptr::null_mut();
+        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) == 0 {
+            return false;
+        }
+        let mut elevation = TokenElevation { token_is_elevated: 0 };
+        let mut returned = 0u32;
+        let ok = GetTokenInformation(
+            token,
+            TOKEN_ELEVATION_CLASS,
+            &mut elevation as *mut TokenElevation as *mut core::ffi::c_void,
+            std::mem::size_of::<TokenElevation>() as u32,
+            &mut returned,
+        );
+        CloseHandle(token);
+        ok != 0 && elevation.token_is_elevated != 0
+    }
+}
+
+/// Print what this machine looks like to fan-tune — the report to attach to
+/// a bug report or a "please support my board" issue.
+///
+/// Everything a porting effort needs before touching a board: which chip
+/// answered, what the ring-0 path is, who produces each temperature and power
+/// reading, and whether the runtime files are where they should be. Read-only
+/// apart from opening the driver the way the GUI does — it waits for the
+/// hardware lock like any controller, so it should be run with the GUI
+/// stopped. The output is English on purpose: it is meant to be pasted.
+fn cmd_doctor() {
+    let exe_dir = std::env::current_exe().ok().and_then(|e| e.parent().map(|d| d.to_path_buf()));
+    println!("fan-tune {} — doctor", env!("CARGO_PKG_VERSION"));
+    println!();
+
+    let facts = smbios::read();
+    println!("== machine ==");
+    println!("  system   : {} {}  (board {} {})", facts.manufacturer, facts.product, facts.board_manufacturer, facts.board_product);
+    println!("  bios     : {}  ({})", facts.bios_version, facts.bios_date);
+    println!(
+        "  chassis  : {:?}{}  ·  {} DIMM(s), {:.0} GB",
+        facts.chassis,
+        if facts.is_portable() { " (portable: fan control stays off unless allowed)" } else { "" },
+        facts.dimm_count,
+        facts.installed_ram_gb
+    );
+    println!("  elevated : {}", if is_elevated() { "yes" } else { "NO (the exe lost its requireAdministrator manifest)" });
+    println!("  cpu      : {}", power::CpuPowerSampler::new().cpu_name());
+
+    let (cfg, warn) = AppConfig::load();
+    config::apply_laptop_lockout(&cfg);
+    println!();
+    println!("== configuration ==");
+    println!("  file     : {}", config::config_path().display());
+    if let Some(w) = warn {
+        println!("  warning  : {}", w.lines().next().unwrap_or(""));
+    }
+    println!("  backend  : {:?}  ·  profile {:?}  ·  interval {} ms", cfg.backend, cfg.profile, cfg.interval_ms);
+    if config::fan_control_locked() {
+        println!("  fan write: LOCKED (portable machine, not opted in)");
+    }
+    for (i, c) in cfg.channels.iter().enumerate() {
+        let sources = if c.sources.is_empty() { c.source.clone() } else { c.sources.join(" + ") };
+        println!(
+            "  ch {i}     : {}  ·  {}  ·  {:?}  ·  {}{}",
+            c.name,
+            if c.enabled { "enabled" } else { "disabled" },
+            c.mode,
+            sources,
+            if c.protected { "  ·  protected" } else { "" }
+        );
+    }
+
+    println!();
+    println!("== ring-0 ==");
+    println!("  PawnIO   : {}", if driver::pawnio_available() { "installed" } else { "not found" });
+    if let Some(h) = driver::environment_hint() {
+        for line in h.lines().filter(|l| !l.trim().is_empty()) {
+            println!("  note     : {line}");
+        }
+    }
+    for f in ["LpcIO.bin", "IntelMSR.bin", "AMDFamily17.bin", "WinRing0x64.sys"] {
+        let state = match &exe_dir {
+            Some(d) if d.join(f).exists() => "present".to_string(),
+            Some(d) => format!("MISSING (looked next to the exe: {})", d.display()),
+            None => "cannot locate the exe".to_string(),
+        };
+        println!("  asset    : {f:<16} {state}");
+    }
+
+    println!();
+    println!("== gpus ==");
+    let mut gpu_reader = gpu::GpuReader::new();
+    println!("  source   : {:?}", gpu_reader.source());
+    let gpus = gpu_reader.poll();
+    if gpus.is_empty() {
+        println!("  (none detected)");
+    }
+    for g in &gpus {
+        println!(
+            "  gpu {}    : {}  [{:?}]  {} °C  ·  {} W (limit {} W)  ·  util {} %  ·  fan {} %  ·  vram {}/{} MB",
+            g.index,
+            g.name,
+            g.vendor,
+            opt_f(g.temp_c, 0),
+            opt_f(g.power_w, 1),
+            opt_f(g.power_limit_w, 0),
+            opt_f(g.util_pct, 0),
+            opt_f(g.fan_pct, 0),
+            opt(g.vram_used_mb.map(|v| format!("{v:.0}"))),
+            opt(g.vram_total_mb.map(|v| format!("{v:.0}")))
+        );
+    }
+
+    println!();
+    println!("== drives ==");
+    let mut storage = nvme::StorageReader::new();
+    let drives = storage.poll();
+    println!("  source   : {}", storage.summary());
+    if drives.is_empty() {
+        println!("  (none detected)");
+    }
+    for d in &drives {
+        println!(
+            "  drive {}  : {}  (S/N …{}, {})  ·  {} °C via {:?}  ·  rated ≤ {}",
+            d.index,
+            d.model,
+            d.serial_masked,
+            d.bus,
+            opt_f(d.temp_c, 0),
+            d.temp_source,
+            opt(d.rated_max_power_w.map(|v| format!("{v:.1} W")))
+        );
+    }
+
+    println!();
+    println!("== super i/o ==");
+    let driver = match driver::Driver::install_and_open(cfg.backend) {
+        Ok(d) => d,
+        Err(e) => {
+            println!("  driver   : FAILED — {e}");
+            println!("  (stop the running fan-tune instance so doctor can probe the hardware)");
+            return;
+        }
+    };
+    let nct = match Nct::detect(driver.clone()) {
+        Ok(n) => n,
+        Err(e) => {
+            println!("  chip     : not detected — {e}");
+            return;
+        }
+    };
+    println!("  chip     : {}  ·  {} fan channel(s)  ·  port 0x{:04X}", nct.chip_name(), nct.fan_count(), nct.base_port());
+    let r = nct.read_all(true);
+    for i in 0..nct.fan_count() {
+        println!(
+            "  fan {i}    : {:>6} rpm  ·  {:>3} %",
+            opt(r.fans_rpm.get(i).copied().flatten().map(|v| format!("{v:.0}"))),
+            opt_f(r.controls_pct.get(i).copied().flatten(), 0)
+        );
+    }
+    for (name, t) in &r.temps {
+        println!("  temp     : {name:<24} {t:.1} °C");
+    }
+    for (name, v) in &r.voltages {
+        println!("  volt     : {name:<10} {v:.3} V");
+    }
+
+    // Two samples a second apart: the energy counters are differenced.
+    let mut sampler = power::CpuPowerSampler::new();
+    sampler.sample(&driver, Instant::now());
+    std::thread::sleep(Duration::from_millis(1100));
+    let p = sampler.sample(&driver, Instant::now());
+    println!(
+        "  cpu power: package {} W  ·  cores {} W  ·  dram {} W  ·  tdp {} W  ·  pl1 {} W  ·  pl2 {} W  ({:?})",
+        opt_f(p.package_w, 1),
+        opt_f(p.cores_w, 1),
+        opt_f(p.dram_w, 1),
+        opt_f(p.tdp_w, 0),
+        opt_f(p.pl1_w, 0),
+        opt_f(p.pl2_w, 0),
+        p.source
+    );
+    let cores = cpu::read_core_temps(&driver);
+    println!("  cpu temps: {}", if cores.is_empty() { "none".to_string() } else {
+        cores.iter().map(|(n, t)| format!("{n} {t:.0}")).collect::<Vec<_>>().join(", ")
+    });
 }

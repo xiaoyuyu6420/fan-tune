@@ -168,8 +168,10 @@ impl Default for Style {
 /// What the strategies are allowed to read.
 #[derive(Clone, Debug, Default)]
 pub struct Inputs {
-    /// Resolved sensors by key: the app passes its own names through
-    /// (`nct:PECI_0 (CPU)`, `nvme:0`, `gpu:0`, ...).
+    /// Resolved sensors by key: the app passes its own names through —
+    /// bare nct names for the board sensors (`PECI_0 (CPU)`, `SYSTIN`, ...)
+    /// plus `gpu:0` and `nvme:i`. This is the canonical key space:
+    /// `rgb-tool apply` and the profile's `source` fields must use it.
     pub temps: Vec<(String, f32)>,
     pub duty: [Option<f32>; 7],
     /// 0 = standard, 1 = gaming, 2 = server.

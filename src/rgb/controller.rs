@@ -15,7 +15,7 @@
 //!   what makes a static or slow-changing effect free (the change detection
 //!   lives in [`super::RgbEngine`]).
 
-use super::transport::Device;
+use super::transport::{Device, OpenError};
 
 /// One controllable output on the controller.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -94,7 +94,7 @@ pub struct Controller {
 }
 
 impl Controller {
-    pub fn open() -> Result<Controller, String> {
+    pub fn open() -> Result<Controller, OpenError> {
         Ok(Controller { dev: Device::open()?, ready: false, writes: 0, reads: 0 })
     }
 
@@ -182,11 +182,21 @@ impl Controller {
 
     /// Hand the lights back to the controller's own effect: leave direct mode.
     ///
-    /// The reference plugin never does this (it just stops updating); writing
-    /// `0x00` to the mode registers is the documented-by-omission counterpart
-    /// of the `0x01` that enters direct mode. Harmless either way — if the
-    /// controller ignores it, the last written colours simply stay.
+    /// Two steps, in this order:
+    ///
+    /// 1. every output gets one all-black frame written and committed — the
+    ///    known-safe part, and what the user actually sees: the chain is dark
+    ///    after this regardless of what follows;
+    /// 2. the mode registers get `0x00`, the counterpart of the `0x01` that
+    ///    enters direct mode. **This write is untested**: the reference plugin
+    ///    never sends it (it just stops updating), so nothing proves the chip
+    ///    accepts it. If the chip ignores it, step 1 already delivered the
+    ///    visual handover and the chain simply stays black.
     pub fn release(&mut self) -> Result<(), u32> {
+        for out in OUTPUTS {
+            let n = if out.single_color { 1 } else { out.leds };
+            self.write_leds(&out, &vec![[0, 0, 0]; n])?;
+        }
         for out in OUTPUTS {
             self.dev.write(out.mode, &[0x00])?;
         }

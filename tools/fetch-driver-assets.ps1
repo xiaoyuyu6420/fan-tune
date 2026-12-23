@@ -10,11 +10,19 @@
 # What each is for:
 #   LpcIO.bin / IntelMSR.bin  PawnIO modules (raw port I/O + MSR reads).
 #                             Required. PawnIO is the preferred backend.
+#   AMDFamily17.bin           PawnIO module for AMD CPUs (MSR reads via the
+#                             AMD allowlist + SMN reads, which is how Zen
+#                             temperature is obtained). Loaded instead of
+#                             IntelMSR.bin when the CPU is AMD family 17h+;
+#                             optional — without it fan control still works,
+#                             only the CPU temperature is lost.
 #   WinRing0x64.sys           OpenLibSys 1.2.0 driver. Only needed for the
 #                             WinRing0 fallback backend, which Windows may
 #                             blocklist (HVCI / Smart App Control).
 #
-# Hashes are recorded so a fetch is verifiable, not just convenient, and the\n# URLs pin the v0.9.5 tag: master has since rebuilt these modules, and a\n# silent swap is exactly the kind of change that should be a deliberate commit.
+# Hashes are recorded so a fetch is verifiable, not just convenient, and the
+# URLs pin the v0.9.5 tag: master has since rebuilt these modules, and a
+# silent swap is exactly the kind of change that should be a deliberate commit.
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
 $dest = Join-Path $root 'driver'
@@ -32,6 +40,12 @@ $assets = @(
         Url  = 'https://raw.githubusercontent.com/LibreHardwareMonitor/LibreHardwareMonitor/v0.9.5/LibreHardwareMonitorLib/Resources/PawnIo/IntelMSR.bin'
         Sha  = 'f3ab69f0a2686813de2f47efcda6271e176c4ee50fab5f107254f7d6a4e77361'
         Required = $true
+    }
+    @{
+        Name = 'AMDFamily17.bin'
+        Url  = 'https://raw.githubusercontent.com/LibreHardwareMonitor/LibreHardwareMonitor/v0.9.5/LibreHardwareMonitorLib/Resources/PawnIo/AMDFamily17.bin'
+        Sha  = 'cd59598344b54a23178ccf9223239f60a3111bd86ff2c7bea2c9d1cef89e095b'
+        Required = $false
     }
 )
 

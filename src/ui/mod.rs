@@ -735,12 +735,16 @@ fn take_over_from_daemon() {
 /// OpenGL 2.0+ unavailable on the display adapter): a headless successor
 /// keeps the fans under control instead of respawning a GUI that would die
 /// the same way in a loop. Returns whether a successor was launched; the
-/// caller then waits briefly for the handle overlap.
-fn start_successor(mode: &str) -> bool {
+/// caller then waits briefly for the handle overlap. `env` is handed to the
+/// successor — the panic-retry marker in `main` rides on it.
+pub(crate) fn start_successor(mode: &str, env: &[(&str, &str)]) -> bool {
     use std::os::windows::process::CommandExt;
     if let Ok(exe) = std::env::current_exe() {
         let mut cmd = std::process::Command::new(&exe);
         cmd.arg(mode).creation_flags(DETACHED_PROCESS | CREATE_NO_WINDOW);
+        for (k, v) in env {
+            cmd.env(k, v);
+        }
         if let Some(dir) = exe.parent() {
             cmd.current_dir(dir);
         }
@@ -992,7 +996,10 @@ fn control_loop(
                 // poisoned lock: treat it as a dead source, not as "fine"
                 Err(_) => (vec![], vec![], None, true, u128::from(u32::MAX)),
             };
-            let cfg_snap = cfg.lock().map(|c| c.clone()).unwrap_or_default();
+            // A poisoned lock is not "no configuration": the derived default
+            // used to be an empty channel list, which silently stopped every
+            // write from then on. Recover the data the poisoned guard holds.
+            let cfg_snap = cfg.lock().unwrap_or_else(|e| e.into_inner()).clone();
             let ov = ovr.lock().map(|o| *o).unwrap_or(FanOverride::None);
             let now = Instant::now();
 
@@ -1001,9 +1008,11 @@ fn control_loop(
                 &cfg_snap,
                 PassInput {
                     temps: &temps,
-                    nvme: &nvme,
-                    gpu: gpu_t,
-                    data_age_ms: Some(age_ms),
+                    chip_age_ms: Some(age_ms),
+                    // One poller clock for everything for now; the per-source
+                    // samplers replace this with real per-kind ages.
+                    drives: &nvme.iter().map(|(i, t)| (*i, *t, Some(age_ms))).collect::<Vec<_>>(),
+                    gpus: &gpu_t.map(|t| vec![(0, t, Some(age_ms))]).unwrap_or_default(),
                     overlay: match ov {
                         FanOverride::Full => Some(100.0),
                         FanOverride::Quiet => Some(QUIET_DUTY),
@@ -1569,9 +1578,9 @@ pub fn run(minimized: bool) -> Result<(), String> {
                 "GUI backend unavailable ({e}) — headless daemon takes the fans"
             ));
         }
-        start_successor("daemon")
+        start_successor("daemon", &[])
     } else {
-        start_successor("tray")
+        start_successor("tray", &[])
     };
     if successor {
         glog("successor launched — holding the device 8s for a clean overlap");

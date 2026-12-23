@@ -127,14 +127,26 @@ impl RgbProfile {
     /// Atomic save (temp file + rename, previous revision as `.bak`), same
     /// discipline as the fan config.
     pub fn save(&self) -> Result<(), String> {
-        let path = RgbProfile::path();
+        self.save_to(&RgbProfile::path())
+    }
+
+    /// `save` against an explicit path: the real one lives next to the exe,
+    /// so tests point this at a scratch directory instead.
+    fn save_to(&self, path: &std::path::Path) -> Result<(), String> {
         let text = serde_json::to_string_pretty(self).map_err(|e| e.to_string())?;
         let tmp = path.with_extension("json.new");
-        std::fs::write(&tmp, text).map_err(|e| format!("写入 {} 失败：{e}", tmp.display()))?;
-        if path.exists() {
-            let _ = std::fs::copy(&path, path.with_extension("json.bak"));
+        let bak = path.with_extension("json.bak");
+        std::fs::write(&tmp, &text).map_err(|e| format!("写入 {} 失败：{e}", tmp.display()))?;
+        // Refresh the backup *before* the rename. After a corrupt-file recovery
+        // the main file can be missing (it was renamed away) or the `.bak` can
+        // be gone / a revision behind; either way a plain "copy main to bak"
+        // would silently skip, so fall back to writing the in-memory state.
+        if !path.exists() || !bak.exists() {
+            let _ = std::fs::write(&bak, &text);
+        } else {
+            let _ = std::fs::copy(path, &bak);
         }
-        std::fs::rename(&tmp, &path).map_err(|e| format!("替换 {} 失败：{e}", path.display()))
+        std::fs::rename(&tmp, path).map_err(|e| format!("替换 {} 失败：{e}", path.display()))
     }
 
     pub fn max_fps(&self) -> f32 {
@@ -196,5 +208,79 @@ mod tests {
         assert_eq!(p.max_fps(), MAX_FPS_LIMIT);
         p.max_fps = 0.0;
         assert_eq!(p.max_fps(), 0.5);
+    }
+
+    /// A per-test scratch dir: `save`'s real path hangs off `current_exe`,
+    /// which tests must not write next to.
+    fn scratch_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "fantune-rgb-test-{}-{tag}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("scratch dir");
+        dir
+    }
+
+    #[test]
+    fn save_rewrites_a_missing_or_stale_backup() {
+        // after a corrupt-file recovery the main file is missing (it was
+        // renamed away) and only the .bak is left: the first save must refresh
+        // the backup instead of skipping it, or it would fall a revision behind
+        let dir = scratch_dir("bak-stale");
+        let main = dir.join("fantune-rgb.json");
+        let bak = dir.join("fantune-rgb.json.bak");
+        std::fs::write(&bak, "stale").expect("seed bak");
+
+        RgbProfile::uncalibrated_identify().save_to(&main).expect("save");
+
+        let saved = std::fs::read_to_string(&main).expect("main");
+        let refreshed = std::fs::read_to_string(&bak).expect("bak");
+        assert_eq!(saved, refreshed, "bak must be refreshed to the new revision");
+    }
+
+    #[test]
+    fn save_keeps_the_previous_revision_as_backup() {
+        let dir = scratch_dir("bak-prev");
+        let main = dir.join("fantune-rgb.json");
+        std::fs::write(&main, "{\"old\": true}").expect("seed main");
+        let bak = dir.join("fantune-rgb.json.bak");
+        std::fs::write(&bak, "{\"older\": true}").expect("seed bak");
+
+        RgbProfile::uncalibrated_identify().save_to(&main).expect("save");
+
+        // both files present: backup holds the *previous* revision, the new
+        // one lives in the main file only
+        assert_eq!(std::fs::read_to_string(&bak).expect("bak"), "{\"old\": true}");
+        assert!(std::fs::read_to_string(&main).expect("main").contains("\"enabled\""));
+    }
+
+    #[test]
+    fn save_backfills_a_missing_backup_with_the_current_state() {
+        // main file present but .bak gone (user deleted it, older install):
+        // the save backfills the backup from the in-memory state so a future
+        // corruption always has a fallback — the task spec's "bak 不存在或主
+        // 文件不存在" branch
+        let dir = scratch_dir("bak-backfill");
+        let main = dir.join("fantune-rgb.json");
+        std::fs::write(&main, "{\"old\": true}").expect("seed main");
+        let bak = dir.join("fantune-rgb.json.bak");
+
+        RgbProfile::uncalibrated_identify().save_to(&main).expect("save");
+
+        assert!(bak.exists());
+        assert_eq!(
+            std::fs::read_to_string(&bak).expect("bak"),
+            std::fs::read_to_string(&main).expect("main")
+        );
+    }
+
+    #[test]
+    fn save_from_scratch_creates_main_and_backup() {
+        let dir = scratch_dir("bak-fresh");
+        let main = dir.join("fantune-rgb.json");
+        RgbProfile::uncalibrated_identify().save_to(&main).expect("save");
+        assert!(main.exists());
+        assert!(dir.join("fantune-rgb.json.bak").exists());
     }
 }

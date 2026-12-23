@@ -23,8 +23,23 @@ fn arg(args: &[String], name: &str) -> Option<String> {
     args.iter().position(|a| a == name).and_then(|i| args.get(i + 1)).cloned()
 }
 
+/// Pure argument resolution: `None` = flag absent (caller uses its default),
+/// `Some(Err)` = value present but unparseable. Kept pure so the "explicitly
+/// given garbage must be reported, never silently defaulted" rule is
+/// testable — `arg_num` turns `Some(Err)` into an exit.
+fn arg_or<T: std::str::FromStr>(args: &[String], name: &str) -> Option<Result<T, String>> {
+    arg(args, name).map(|v| v.parse::<T>().map_err(|_| v))
+}
+
 fn arg_num<T: std::str::FromStr>(args: &[String], name: &str, default: T) -> T {
-    arg(args, name).and_then(|v| v.parse().ok()).unwrap_or(default)
+    match arg_or::<T>(args, name) {
+        None => default,
+        Some(Ok(v)) => v,
+        Some(Err(bad)) => {
+            eprintln!("[err] {name} 需要一个数值，得到的是 {bad:?}");
+            std::process::exit(2);
+        }
+    }
 }
 
 fn parse_color(s: &str) -> Option<[u8; 3]> {
@@ -32,11 +47,25 @@ fn parse_color(s: &str) -> Option<[u8; 3]> {
     if s.len() != 6 {
         return None;
     }
+    // `get` returns None when the byte range is not a char boundary, so a
+    // 6-byte string holding multi-byte UTF-8 yields None instead of panicking
+    // the way `&s[0..2]` would.
     Some([
-        u8::from_str_radix(&s[0..2], 16).ok()?,
-        u8::from_str_radix(&s[2..4], 16).ok()?,
-        u8::from_str_radix(&s[4..6], 16).ok()?,
+        u8::from_str_radix(s.get(0..2)?, 16).ok()?,
+        u8::from_str_radix(s.get(2..4)?, 16).ok()?,
+        u8::from_str_radix(s.get(4..6)?, 16).ok()?,
     ])
+}
+
+/// The palette for `blocks`: parsed from `--colors` (comma-separated), or the
+/// default triple when the flag is missing *or* nothing in it parsed — a
+/// palette that fails to parse entirely must not reach the
+/// `block % colors.len()` modulo with an empty vec.
+fn blocks_palette(spec: Option<&str>) -> Vec<[u8; 3]> {
+    match spec.map(|v| v.split(',').filter_map(parse_color).collect::<Vec<_>>()) {
+        Some(v) if !v.is_empty() => v,
+        _ => vec![[255, 0, 0], [0, 255, 0], [0, 0, 255]],
+    }
 }
 
 fn solid(n: usize, c: [u8; 3]) -> Vec<[u8; 3]> {
@@ -66,6 +95,11 @@ fn gui_running() -> bool {
     }
 }
 
+/// Shared hint for "the GUI is holding the single WinUSB handle". Detection
+/// goes through `OpenError::is_busy` (Win32 5 / 32), never message text,
+/// which only matches on a Chinese-locale Windows.
+const BUSY_HINT: &str = "提示：主程序正握着灯光控制器——在面板里勾「让给校准」后重试";
+
 fn open_engine(force: bool) -> Result<RgbEngine, String> {
     let (prof, warn) = RgbProfile::load();
     if let Some(w) = &warn {
@@ -89,11 +123,28 @@ fn open_engine(force: bool) -> Result<RgbEngine, String> {
     }
     match RgbEngine::open(prof) {
         Ok(e) => Ok(e),
-        Err(e) if e.contains("拒绝访问") => Err(format!(
-            "{e}
-       提示：主程序正握着灯光控制器——在面板里勾「让给校准」后重试"
-        )),
-        Err(e) => Err(e),
+        Err(e) => Err(if e.is_busy() {
+            format!("{e}\n       {BUSY_HINT}")
+        } else {
+            e.to_string()
+        }),
+    }
+}
+
+/// Open the controller for the write-it-now modes. Every open failure is one
+/// friendly message + exit code 3 (same contract as set/blocks/read/apply) —
+/// the `.expect()` these modes used to have turned "device busy" into a
+/// panic with exit code 101.
+fn open_ctrl_or_exit() -> controller::Controller {
+    match controller::Controller::open() {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("[err] {e}");
+            if e.is_busy() {
+                eprintln!("       {BUSY_HINT}");
+            }
+            std::process::exit(3);
+        }
     }
 }
 
@@ -123,7 +174,10 @@ fn main() {
                          \n       确认哪组灯在哪条链上、每链多少灯珠之后，再改成分段+形状+相位，才能上温度类效果"
                     );
                 }
-                Err(e) => eprintln!("[err] {e}"),
+                Err(e) => {
+                    eprintln!("[err] {e}");
+                    std::process::exit(3);
+                }
             }
         }
         "read" => {
@@ -178,25 +232,17 @@ fn main() {
                      \n       要校准请先在面板里点「让给校准」（放开句柄），或用 --force 忽略这条提示。"
                 );
             }
-            let mut ctrl = match controller::Controller::open() {
-                Ok(c) => c,
-                Err(e) => {
-                    eprintln!("[err] {e}");
-                    // WinUSB grants one handle per interface, so "access denied"
-                    // here almost always means the GUI is holding the device.
-                    if e.contains("拒绝访问") {
-                        eprintln!("       提示：主程序正握着灯光控制器——在面板里勾「让给校准」后重试");
-                    }
-                    std::process::exit(3);
-                }
-            };
+            let mut ctrl = open_ctrl_or_exit();
             let leds = arg_num(&args, "--leds", 128usize);
             let mut touched = false;
             for (flag, idx) in [("--ch1", 0usize), ("--ch2", 1), ("--twelvev", 2)] {
                 if let Some(c) = arg(&args, flag).as_deref().and_then(parse_color) {
                     let out = controller::OUTPUTS[idx];
                     let n = if out.single_color { 1 } else { leds.min(out.leds) };
-                    ctrl.write_leds(&out, &solid(n, c)).expect("write");
+                    if let Err(e) = ctrl.write_leds(&out, &solid(n, c)) {
+                        eprintln!("[err] 写入 {} 失败（Win32 {e}）", out.name);
+                        std::process::exit(3);
+                    }
                     let back = ctrl.read_leds(&out, n.min(4)).unwrap_or_default();
                     let ok = back.len() == n.min(4) && back.iter().all(|l| *l == c);
                     println!(
@@ -226,20 +272,9 @@ fn main() {
                 std::process::exit(2);
             }
             let size: usize = arg_num(&args, "--size", 12usize);
-            let colors: Vec<[u8; 3]> = arg(&args, "--colors")
-                .map(|v| v.split(',').filter_map(parse_color).collect())
-                .unwrap_or_else(|| vec![[255, 0, 0], [0, 255, 0], [0, 0, 255]]);
+            let colors = blocks_palette(arg(&args, "--colors").as_deref());
             let dim: u8 = arg_num(&args, "--dim", 0u8);
-            let mut ctrl = match controller::Controller::open() {
-                Ok(c) => c,
-                Err(e) => {
-                    eprintln!("[err] {e}");
-                    if e.contains("拒绝访问") {
-                        eprintln!("       提示：主程序正握着灯光控制器——建立 fan-tune-rgb-yield.req 或勾「让给校准」");
-                    }
-                    std::process::exit(3);
-                }
-            };
+            let mut ctrl = open_ctrl_or_exit();
             let out = controller::OUTPUTS[ch - 1];
             let n = out.leds;
             let mut buf = vec![[0u8, 0, 0]; n];
@@ -251,7 +286,10 @@ fn main() {
                 }
                 *led = c;
             }
-            ctrl.write_leds(&out, &buf).expect("write");
+            if let Err(e) = ctrl.write_leds(&out, &buf) {
+                eprintln!("[err] 写入 {} 失败（Win32 {e}）", out.name);
+                std::process::exit(3);
+            }
             let back = ctrl.read_leds(&out, 4).unwrap_or_default();
             println!(
                 "[blocks] {} 每 {size} 颗一段，颜色 {}，已写入（读回前 4 颗 {:?}）",
@@ -272,7 +310,7 @@ fn main() {
                 std::process::exit(2);
             }
             let idx = ch - 1;
-            let mut ctrl = controller::Controller::open().expect("controller");
+            let mut ctrl = open_ctrl_or_exit();
             let out = controller::OUTPUTS[idx];
             if count == 0 || from >= out.leds || count > out.leds - from {
                 eprintln!(
@@ -292,7 +330,10 @@ fn main() {
             for lit in from..from + count {
                 let mut buf = vec![[0u8, 0, 0]; out.leds];
                 buf[lit] = color;
-                ctrl.write_leds(&out, &buf).expect("write");
+                if let Err(e) = ctrl.write_leds(&out, &buf) {
+                    eprintln!("[err] 写入 {} 失败（Win32 {e}）", out.name);
+                    std::process::exit(3);
+                }
                 std::thread::sleep(Duration::from_millis(step));
             }
             println!("[done] 走完了：如果光点走到某颗就不再前进，那颗就是链条的末尾");
@@ -300,7 +341,7 @@ fn main() {
         "sweep" => {
             let secs: f32 = arg_num(&args, "--secs", 12.0f32);
             let fps: f32 = arg_num(&args, "--fps", 20.0f32);
-            let mut ctrl = controller::Controller::open().expect("controller");
+            let mut ctrl = open_ctrl_or_exit();
             let period = Duration::from_micros((1_000_000.0 / fps.max(1.0)) as u64);
             println!("[sweep] {secs} 秒 @ {fps} fps —— 盯着灯看是否顺滑");
             let start = Instant::now();
@@ -325,14 +366,22 @@ fn main() {
         "bench" => {
             let frames: u32 = arg_num(&args, "--frames", 50u32);
             let leds: usize = arg_num(&args, "--leds", 128usize);
-            let mut ctrl = controller::Controller::open().expect("controller");
+            // 0 frames would print 0/0 as NaN — reject before touching hardware
+            if frames == 0 {
+                eprintln!("[err] --frames 至少为 1");
+                std::process::exit(2);
+            }
+            let mut ctrl = open_ctrl_or_exit();
             let payload = solid(leds, [0x10, 0x20, 0x30]);
             ctrl.write_leds(&controller::ARGB1, &payload).ok(); // warm up
 
             let mut per_write = Vec::new();
             for _ in 0..frames {
                 let t = Instant::now();
-                ctrl.write_leds(&controller::ARGB1, &payload).expect("write");
+                if let Err(e) = ctrl.write_leds(&controller::ARGB1, &payload) {
+                    eprintln!("[err] 写入失败（Win32 {e}）");
+                    std::process::exit(3);
+                }
                 per_write.push(t.elapsed().as_secs_f32());
             }
             let avg = per_write.iter().sum::<f32>() / per_write.len() as f32;
@@ -360,7 +409,10 @@ fn main() {
                 }
             };
             let mut inputs = effects::Inputs::default();
-            for (flag, key) in [("--cpu", "nct:PECI_0 (CPU)"), ("--gpu", "gpu:0"), ("--disk", "nvme:0")] {
+            // keys must match the app's own key space: bare nct names for the
+            // board sensors (see `Inputs::temps` doc), `gpu:0` / `nvme:i` for
+            // the rest — an "nct:"-prefixed key never resolves to a sensor.
+            for (flag, key) in [("--cpu", "PECI_0 (CPU)"), ("--gpu", "gpu:0"), ("--disk", "nvme:0")] {
                 if let Some(v) = arg(&args, flag).and_then(|v| v.parse::<f32>().ok()) {
                     inputs.temps.push((key.to_string(), v));
                 }
@@ -400,16 +452,22 @@ fn main() {
                         }
                     }
                 }
-                Err(e) => eprintln!("[err] {e}"),
+                Err(e) => {
+                    eprintln!("[err] {e}");
+                    std::process::exit(3);
+                }
             }
         }
         "release" | "exit-direct" => {
-            let mut ctrl = controller::Controller::open().expect("controller");
+            let mut ctrl = open_ctrl_or_exit();
             match ctrl.release() {
                 Ok(()) => println!(
-                    "[release] 已把灯还回主板（模式寄存器写 0）；若灯没变化，重启一次即可"
+                    "[release] 已把灯还回主板（先写全黑帧，再试模式寄存器写 0）；若灯没变化，重启一次即可"
                 ),
-                Err(e) => eprintln!("[err] 还灯失败（Win32 {e}）"),
+                Err(e) => {
+                    eprintln!("[err] 还灯失败（Win32 {e}）");
+                    std::process::exit(3);
+                }
             }
         }
         "help" | "-h" | "--help" => {
@@ -426,5 +484,73 @@ fn main() {
             eprintln!("[err] 未知模式 {other}（试试 help）");
             std::process::exit(2);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn args(list: &[&str]) -> Vec<String> {
+        list.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn parse_color_accepts_hex_with_or_without_hash() {
+        assert_eq!(parse_color("FF8000"), Some([255, 128, 0]));
+        assert_eq!(parse_color("#ff8000"), Some([255, 128, 0]));
+        assert_eq!(parse_color("#000000"), Some([0, 0, 0]));
+    }
+
+    #[test]
+    fn parse_color_rejects_wrong_length_and_bad_hex() {
+        assert_eq!(parse_color("ff"), None);
+        assert_eq!(parse_color("fffffff"), None);
+        assert_eq!(parse_color("zz8000"), None);
+    }
+
+    #[test]
+    fn parse_color_rejects_multibyte_input_without_panicking() {
+        // six bytes total, but the slices 0..2 / 2..4 land inside a
+        // multi-byte char: `get` must yield None, the old `&s[0..2]` panicked
+        assert_eq!(parse_color("abc中"), None); // bytes: 1+1+1+3 = 6
+        assert_eq!(parse_color("中中"), None); // bytes: 3+3 = 6
+        assert_eq!(parse_color("f中00"), None); // byte 1 starts the char
+    }
+
+    #[test]
+    fn arg_or_is_none_when_the_flag_is_absent() {
+        assert!(arg_or::<u32>(&args(&["set", "--leds", "8"]), "--frames").is_none());
+    }
+
+    #[test]
+    fn arg_or_parses_the_value_when_valid() {
+        assert_eq!(arg_or::<u32>(&args(&["--frames", "12"]), "--frames"), Some(Ok(12)));
+        assert_eq!(arg_or::<f32>(&args(&["--fps", "20.5"]), "--fps"), Some(Ok(20.5)));
+    }
+
+    #[test]
+    fn arg_or_reports_garbage_instead_of_defaulting() {
+        // `--frames abc` must surface as an error, not fall back to 50
+        assert!(matches!(
+            arg_or::<u32>(&args(&["--frames", "abc"]), "--frames"),
+            Some(Err(_))
+        ));
+        assert!(matches!(arg_or::<f32>(&args(&["--fps", "12x"]), "--fps"), Some(Err(_))));
+    }
+
+    #[test]
+    fn blocks_palette_falls_back_when_nothing_parses() {
+        // the old code kept an empty vec here and panicked on `block % 0`
+        assert_eq!(blocks_palette(Some("xyz")), vec![[255, 0, 0], [0, 255, 0], [0, 0, 255]]);
+        assert_eq!(blocks_palette(None), vec![[255, 0, 0], [0, 255, 0], [0, 0, 255]]);
+        assert_eq!(blocks_palette(Some("")), vec![[255, 0, 0], [0, 255, 0], [0, 0, 255]]);
+    }
+
+    #[test]
+    fn blocks_palette_uses_whatever_parsed() {
+        assert_eq!(blocks_palette(Some("FF0000")), vec![[255, 0, 0]]);
+        // partially valid: keep the valid entries, they are enough to divide by
+        assert_eq!(blocks_palette(Some("FF0000,xyz,00FF00")), vec![[255, 0, 0], [0, 255, 0]]);
     }
 }

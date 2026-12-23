@@ -84,22 +84,77 @@ fn default_ema_alpha() -> f32 {
     1.0
 }
 
+/// `v` when it is finite and inside `lo..=hi`, the nearest bound when it is
+/// only out of range, and `fallback` when it is NaN or infinite (which is
+/// also "out of range" for every use here, but clamping a NaN yields a NaN).
+fn clamp_finite(v: f32, lo: f32, hi: f32, fallback: f32) -> f32 {
+    if v.is_finite() {
+        v.clamp(lo, hi)
+    } else {
+        fallback
+    }
+}
+
 /// Which ring-0 backend to drive the chip with.
 ///
 /// WinRing0 is roughly three times cheaper per port operation (a native IOCTL
 /// against PawnIO's interpreted module), but it is the driver Windows
 /// blocklists and Defender flags — and it needs a kernel service of ours.
-/// PawnIO is the durable path. `Auto` picks by what the machine allows.
+/// PawnIO is the durable path. `Auto` picks by what is installed.
 #[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Debug, Default)]
 #[serde(rename_all = "lowercase")]
 pub enum DriverBackend {
-    /// WinRing0 when Windows would let it load, else PawnIO.
+    /// PawnIO when it is installed and its modules load, else WinRing0.
+    ///
+    /// It used to be the other way round whenever Windows was not *forcing*
+    /// the blocklist, and on the machine this was written on that meant a
+    /// hundred-odd failed `StartService` calls per session before every start
+    /// landed on PawnIO anyway. A blocklist that is off today is not a
+    /// promise, and Defender flags the driver either way.
     #[default]
     Auto,
     /// Force WinRing0 first (falls back to PawnIO if it will not load).
     Winring0,
     /// Force PawnIO first (falls back to WinRing0 if it is not installed).
     Pawnio,
+}
+
+/// Process-wide lock on every fan write. Set once at start-up when the machine
+/// is a laptop and the user has not opted in (see
+/// [`AppConfig::allow_laptop_fan_control`]).
+///
+/// On a laptop the fan is usually the embedded controller's job — one or two
+/// fans for CPU and GPU alike, on a vendor-specific curve — and a wrong PWM
+/// register is a cooked CPU with no second fan to cover for it. `enabled` is
+/// already the one contract every write path honours, so the lock borrows it
+/// ([`FanChannelConfig::managed`]) instead of adding a second gate that a new
+/// write path could forget to consult.
+static FAN_CONTROL_LOCKED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Lock or unlock every fan write; see [`FAN_CONTROL_LOCKED`].
+pub fn set_fan_control_lockout(locked: bool) {
+    FAN_CONTROL_LOCKED.store(locked, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Apply the laptop rule for this process: lock every fan write when the
+/// machine is portable and the config has not opted in. Call after every
+/// load — the daemon reloads its config while it runs. The chassis does not
+/// change while the process lives, so the SMBIOS read happens once.
+pub fn apply_laptop_lockout(cfg: &AppConfig) {
+    static PORTABLE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let portable = *PORTABLE.get_or_init(|| crate::smbios::read().is_portable());
+    set_fan_control_lockout(portable && !cfg.allow_laptop_fan_control);
+}
+
+/// Whether fan writes are currently locked out; see [`FAN_CONTROL_LOCKED`].
+pub fn fan_control_locked() -> bool {
+    FAN_CONTROL_LOCKED.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// `managed()` as a pure function of its two inputs, so the rule can be
+/// tested without flipping the process-wide flag under other tests' feet.
+pub(crate) fn managed_if(enabled: bool, locked: bool) -> bool {
+    enabled && !locked
 }
 
 #[derive(Clone, Serialize, Deserialize, Debug)]
@@ -156,9 +211,10 @@ pub struct FanChannelConfig {
 impl FanChannelConfig {
     /// May the controller write this channel at all? `enabled: false` means the
     /// channel is left entirely to the BIOS — no curve, no manual duty, no
-    /// override.
+    /// override. The laptop lock-out ([`FAN_CONTROL_LOCKED`]) reads as "not
+    /// enabled" on every channel at once.
     pub fn managed(&self) -> bool {
-        self.enabled
+        managed_if(self.enabled, fan_control_locked())
     }
 
     /// Must the one-click overrides and the safe-duty fallback leave it alone?
@@ -190,12 +246,17 @@ impl Default for FanChannelConfig {
     }
 }
 
-#[derive(Clone, Serialize, Deserialize, Debug, Default)]
+/// serde default for the on/off switches that start out on.
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Clone, Serialize, Deserialize, Debug)]
 pub struct AppConfig {
     pub channels: Vec<FanChannelConfig>,
-    /// daemon loop interval seconds
+    /// daemon loop interval in milliseconds
     pub interval_ms: u64,
-    /// ring-0 backend preference; `auto` asks the machine (see [`DriverBackend`])
+    /// ring-0 backend preference; `auto` picks what is installed (see [`DriverBackend`])
     #[serde(default)]
     pub backend: DriverBackend,
     /// active control profile (standard / gaming / server)
@@ -217,6 +278,36 @@ pub struct AppConfig {
     /// zoom). Purely cosmetic and clamped at the application site.
     #[serde(default = "default_ui_scale")]
     pub ui_scale: f32,
+    /// UI language: `""` follows the system UI language, `"zh"` / `"en"` force
+    /// one. Like the palette, an unknown value means "use the default".
+    #[serde(default)]
+    pub language: String,
+    /// Rendering backend for the window: `""` tries them in order and keeps
+    /// the first that comes up, `"wgpu"` (DirectX / Vulkan) and `"glow"`
+    /// (OpenGL) force one. An OpenGL 2.0 context is not available on every
+    /// display stack — remote desktop sessions, old integrated graphics,
+    /// virtual machines — and that used to be the only renderer.
+    #[serde(default)]
+    pub renderer: String,
+    /// Show the *estimated* half of the power readout (RAM, drives, board).
+    /// What is measured — CPU package, GPU — is always shown.
+    #[serde(default = "default_true")]
+    pub show_power_estimates: bool,
+    /// Drive the fans on a laptop. Off by default: see [`FAN_CONTROL_LOCKED`].
+    #[serde(default)]
+    pub allow_laptop_fan_control: bool,
+    /// false until the user dismissed the first-run capability report.
+    #[serde(default)]
+    pub first_run_done: bool,
+}
+
+impl Default for AppConfig {
+    /// The machine-neutral seven-channel layout — never an empty channel
+    /// list, which a derived default produced and which panicked the curve
+    /// editor the first time a poisoned lock made a caller fall back to it.
+    fn default() -> Self {
+        AppConfig::default_with_7()
+    }
 }
 
 impl AppConfig {
@@ -235,24 +326,35 @@ impl AppConfig {
             // renamed it away and no save has rebuilt it since, the last good
             // backup must keep being used: a silent revert to defaults would
             // drop curves that cannot be re-derived.
-            Err(_) => {
+            Err(e) => {
                 let bak = path.with_extension("json.bak");
                 if let Ok(s) = std::fs::read_to_string(&bak) {
                     if let Ok(cfg) = serde_json::from_str::<AppConfig>(&s) {
                         return (
-                            cfg,
+                            cfg.sanitized(),
                             Some(format!(
                                 "主配置文件缺失\n\n已改用上一版备份：{}\n请尽快保存一次配置以重建主文件",
                                 bak.display()
                             )),
                         );
                     }
+                    // The backup is no good either: say so. A silent revert to
+                    // defaults would look exactly like a healthy first run, and
+                    // the next save would then overwrite the only copy of the
+                    // user's curves with the defaults.
+                    return (
+                        AppConfig::default_with_7(),
+                        Some(format!(
+                            "主配置文件缺失，且备份 {} 也无法使用（{e:?}）\n\n本次使用默认配置；退出时会用它覆盖主文件，如需找回旧曲线请先备份该文件",
+                            bak.display()
+                        )),
+                    );
                 }
                 return (AppConfig::default_with_7(), None);
             }
         };
         match serde_json::from_str::<AppConfig>(&text) {
-            Ok(cfg) => (cfg, None),
+            Ok(cfg) => (cfg.sanitized(), None),
             Err(e) => {
                 let corrupt = path.with_extension("json.corrupt");
                 let _ = std::fs::rename(&path, &corrupt);
@@ -260,7 +362,7 @@ impl AppConfig {
                 if let Ok(s) = std::fs::read_to_string(&bak) {
                     if let Ok(cfg) = serde_json::from_str::<AppConfig>(&s) {
                         return (
-                            cfg,
+                            cfg.sanitized(),
                             Some(format!(
                                 "配置文件解析失败（{e}）\n\n已改用上一版备份：{}\n损坏的文件保留为：{}",
                                 bak.display(),
@@ -280,9 +382,62 @@ impl AppConfig {
         }
     }
 
+    /// [`Self::sanitize`] as a free-standing transform, for `load`.
+    fn sanitized(mut self) -> AppConfig {
+        self.sanitize();
+        self
+    }
+
+    /// Clamp everything a hand edit can break, in place.
+    ///
+    /// A config that parses can still be unusable: `"channels": []`, a duty of
+    /// `NaN` (JSON has no NaN, but a `1e39` parses to infinity), a curve whose
+    /// points are out of order. The curve editor indexed straight into an
+    /// empty channel list and panicked; the engine followed a `NaN` source to
+    /// a standstill. The file is left alone — the fix lives in memory until
+    /// the next save.
+    pub fn sanitize(&mut self) {
+        while self.channels.len() < crate::nct::FAN_COUNT {
+            let mut c = FanChannelConfig::default();
+            c.name = format!("Fan #{}", self.channels.len());
+            c.enabled = false;
+            self.channels.push(c);
+        }
+        self.channels.truncate(crate::nct::FAN_COUNT);
+        self.interval_ms = self.interval_ms.clamp(500, 10_000);
+        self.gaming_temp_offset = clamp_finite(self.gaming_temp_offset, 0.0, 20.0, default_gaming_offset());
+        self.server_guard_c = clamp_finite(self.server_guard_c, 0.0, 110.0, default_server_guard());
+        self.ui_scale = clamp_finite(self.ui_scale, 0.6, 2.5, default_ui_scale());
+        for c in &mut self.channels {
+            c.manual_duty = clamp_finite(c.manual_duty, 0.0, 100.0, 50.0);
+            c.budget_c = clamp_finite(c.budget_c, 0.0, 110.0, 0.0);
+            c.hysteresis_c = clamp_finite(c.hysteresis_c, 0.0, 20.0, 0.0);
+            c.ramp_up_pct_s = clamp_finite(c.ramp_up_pct_s, 0.0, 1000.0, 0.0);
+            c.ramp_down_pct_s = clamp_finite(c.ramp_down_pct_s, 0.0, 1000.0, 0.0);
+            c.ema_alpha = clamp_finite(c.ema_alpha, 0.01, 1.0, default_ema_alpha());
+            // Curves: drop what does not evaluate, sort by temperature, and
+            // where two points share a temperature keep the earlier one.
+            let mut pts: Vec<[f32; 2]> = Vec::with_capacity(c.points.len());
+            for mut p in std::mem::take(&mut c.points) {
+                if !p[0].is_finite() || !p[1].is_finite() {
+                    continue;
+                }
+                p[0] = p[0].clamp(-20.0, 150.0);
+                p[1] = p[1].clamp(0.0, 100.0);
+                pts.push(p);
+            }
+            pts.sort_by(|a, b| a[0].total_cmp(&b[0]));
+            pts.dedup_by(|b, a| (a[0] - b[0]).abs() < 0.01);
+            if pts.len() < 2 {
+                pts = vec![[40.0, 40.0], [70.0, 100.0]];
+            }
+            c.points = pts;
+        }
+    }
+
     pub fn default_with_7() -> AppConfig {
         let mut channels = Vec::new();
-        for i in 0..7 {
+        for i in 0..crate::nct::FAN_COUNT {
             let mut c = FanChannelConfig::default();
             c.name = format!("Fan #{i}");
             // A fresh install must be able to switch a channel to Curve/Manual
@@ -300,6 +455,11 @@ impl AppConfig {
             server_guard_c: default_server_guard(),
             ui_theme: String::new(),
             ui_scale: default_ui_scale(),
+            language: String::new(),
+            renderer: String::new(),
+            show_power_estimates: true,
+            allow_laptop_fan_control: false,
+            first_run_done: false,
         }
     }
 
@@ -460,5 +620,74 @@ mod tests {
         assert_eq!(ex_cfg.channels[1].label, "280冷排");
         assert_eq!(ex_cfg.channels[5].label, "水泵");
         assert!(ex_cfg.channels[2].label.is_empty());
+    }
+
+    /// The laptop lock-out is "every channel is `enabled: false`" — expressed
+    /// through the one flag every write path already honours.
+    #[test]
+    fn the_lockout_reads_as_not_enabled() {
+        assert!(managed_if(true, false), "an enabled channel is driven");
+        assert!(!managed_if(true, true), "…until the lock is set");
+        assert!(!managed_if(false, false), "…and never when disabled");
+        assert!(!managed_if(false, true));
+    }
+
+    /// A config that parses can still be unusable. `sanitize` repairs it in
+    /// memory and leaves the file alone.
+    #[test]
+    fn sanitize_repairs_a_hand_edited_config() {
+        let raw = r#"{
+            "interval_ms": 10,
+            "ui_scale": 1e39,
+            "channels": [
+              { "enabled": true, "name": "Fan #0", "mode": "Curve", "manual_duty": 1e39,
+                "source": "nct:PECI_0 (CPU)",
+                "points": [[70.0, 100.0], [1e39, 10.0], [40.0, 45.0], [40.001, 48.0]] },
+              { "enabled": true, "name": "Fan #1", "mode": "Manual", "manual_duty": 250.0,
+                "source": "nct:PECI_0 (CPU)", "points": [[30.0, 0.0]], "ema_alpha": 0.0 }
+            ]
+        }"#;
+        let mut cfg: AppConfig = serde_json::from_str(raw).expect("parses");
+        cfg.sanitize();
+        assert_eq!(cfg.channels.len(), 7, "the layout is always seven channels");
+        assert!(!cfg.channels[2..].iter().any(|c| c.enabled), "padded channels drive nothing");
+        assert_eq!(cfg.interval_ms, 500);
+        assert!((cfg.ui_scale - default_ui_scale()).abs() < 1e-6, "an infinite zoom falls back");
+        let c0 = &cfg.channels[0];
+        assert!((c0.manual_duty - 50.0).abs() < 1e-6, "an infinite duty falls back");
+        assert_eq!(
+            c0.points,
+            vec![[40.0, 45.0], [70.0, 100.0]],
+            "sorted, the non-finite point dropped, the near-duplicate collapsed onto its earlier neighbour"
+        );
+        let c1 = &cfg.channels[1];
+        assert_eq!(c1.manual_duty, 100.0);
+        assert_eq!(c1.points, vec![[40.0, 40.0], [70.0, 100.0]], "a one-point curve cannot be evaluated");
+        assert!((c1.ema_alpha - 0.01).abs() < 1e-6, "a zero alpha would freeze the smoothing");
+    }
+
+    /// `"channels": []` is the shortest config that crashed the curve editor.
+    #[test]
+    fn an_empty_channel_list_is_filled() {
+        let mut cfg: AppConfig =
+            serde_json::from_str(r#"{ "channels": [], "interval_ms": 2000 }"#).expect("parses");
+        cfg.sanitize();
+        assert_eq!(cfg.channels.len(), 7);
+        assert_eq!(AppConfig::default().channels.len(), 7, "Default is never empty either");
+    }
+
+    /// Fields added after a config was written must not make it unloadable —
+    /// the GUI saves on exit, so a failed load would overwrite the file.
+    #[test]
+    fn the_new_fields_have_defaults() {
+        let cfg: AppConfig = serde_json::from_str(
+            r#"{ "channels": [{ "enabled": false, "name": "x", "mode": "Auto", "manual_duty": 50.0, "source": "nct:PECI_0 (CPU)", "points": [[40.0, 40.0], [70.0, 100.0]] }], "interval_ms": 2000 }"#,
+        )
+        .expect("parses");
+        assert_eq!(cfg.language, "");
+        assert_eq!(cfg.renderer, "");
+        assert!(cfg.show_power_estimates);
+        assert!(!cfg.allow_laptop_fan_control);
+        assert!(!cfg.first_run_done);
     }
 }

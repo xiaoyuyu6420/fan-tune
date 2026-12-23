@@ -45,6 +45,14 @@ const PROBE_STABLE_S: f32 = 180.0;
 const PROBE_STEP: f32 = 2.0;
 const PROBE_COOLDOWN_MIN_S: f32 = 300.0;
 const PROBE_COOLDOWN_MAX_S: f32 = 1800.0;
+/// How long a learned floor suppresses probing below it. A failed probe says
+/// "this level was insufficient *when it was tried*" — dust cleaning, a cooler
+/// season or a changed workload can invalidate that fact, so after this TTL
+/// the loop is allowed to step below the floor again. A fresh failure simply
+/// re-learns it with a new timestamp; without the expiry, one failed probe
+/// would freeze the duty forever (and re-run the descent/overshoot/return
+/// cycle every cooldown until then).
+const LEARNED_FLOOR_TTL_S: f32 = 6.0 * 3600.0;
 
 /// Budget-mode decision layer: where the curve maps temperature to an absolute
 /// duty, this holds the temperature inside `[budget_c - band, budget_c]`.
@@ -120,6 +128,7 @@ fn budget_probe(
             // off exponentially.
             st.probe_from = None;
             st.learned_floor = Some(from);
+            st.learned_floor_at = Some(now);
             let interval = st.probe_interval_s.max(PROBE_COOLDOWN_MIN_S);
             st.probe_interval_s = (interval * 2.0).min(PROBE_COOLDOWN_MAX_S);
             st.next_probe_at = Some(now + Duration::from_secs_f32(st.probe_interval_s));
@@ -145,6 +154,23 @@ fn budget_probe(
     // No probe running: start one once the temperature sits inside the band,
     // the duty has been steady for a while, and the cooldown has passed.
     if inside && st.last_duty > PROBE_STEP {
+        // A floor past its TTL no longer describes the machine (dust, season,
+        // workload may have moved it) — forget it so probing can resume.
+        if let Some(at) = st.learned_floor_at {
+            if now.saturating_duration_since(at).as_secs_f32() >= LEARNED_FLOOR_TTL_S {
+                st.learned_floor = None;
+                st.learned_floor_at = None;
+            }
+        }
+        // A still-valid floor says the step below `last_duty` already failed
+        // once. Starting the same probe again would only re-run the
+        // descent -> overshoot -> climb-back cycle every cooldown, so the
+        // descent is gated above the floor instead.
+        if let Some(floor) = st.learned_floor {
+            if st.last_duty - PROBE_STEP < floor {
+                return base;
+            }
+        }
         let steady = st
             .last_change_at
             .map(|t| now.saturating_duration_since(t).as_secs_f32() >= PROBE_STABLE_S)
@@ -218,8 +244,14 @@ pub struct ChannelState {
     pub probe_from: Option<f32>,
     /// Budget mode: the last duty a failed probe fell back from — the level
     /// known to hold the band (the "learned floor", design §8). Memory-only,
-    /// like the rest of the probe state: a reboot re-learns.
+    /// like the rest of the probe state: a reboot re-learns. Suppressed
+    /// against re-probing below it for [`LEARNED_FLOOR_TTL_S`] (see
+    /// `budget_probe`), invalidated early by an external write below it
+    /// (see `note_write`) and by a `budget_c` change (see `resync`).
     pub learned_floor: Option<f32>,
+    /// When [`ChannelState::learned_floor`] was learned — the floor's expiry
+    /// clock for [`LEARNED_FLOOR_TTL_S`].
+    pub learned_floor_at: Option<Instant>,
     /// Budget mode: emergency backstop latch (design §4). Trips past
     /// `budget_c + EMERGENCY_MARGIN_C`, holds until the reading falls to
     /// `budget_c + EMERGENCY_RELEASE_C`.
@@ -241,15 +273,46 @@ pub struct ChannelState {
     pub last_tick: Option<Instant>,
 }
 
+/// What identifies a channel across a config reload (see [`Engine::resync`]).
+/// Any change — including reordering, which shifts every slot — means the
+/// accumulated state belongs to a different channel.
+#[derive(Clone, Debug, PartialEq)]
+struct ChannelSig {
+    name: String,
+    mode: FanMode,
+    source: String,
+    sources: Vec<String>,
+    /// `budget_c` bit-compared: a bit-identical float means the same config
+    /// value, and NaN (which never equals itself) would otherwise reset the
+    /// channel on every reload.
+    budget_bits: u32,
+}
+
+impl ChannelSig {
+    fn of(c: &FanChannelConfig) -> Self {
+        ChannelSig {
+            name: c.name.clone(),
+            mode: c.mode,
+            source: c.source.clone(),
+            sources: c.sources.clone(),
+            budget_bits: c.budget_c.to_bits(),
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct Engine {
     pub states: Vec<ChannelState>,
+    /// Last-seen per-channel signatures (`None` = never seen), maintained by
+    /// [`Engine::resync`].
+    sigs: Vec<Option<ChannelSig>>,
 }
 
 impl Engine {
     pub fn new(n: usize) -> Self {
         Engine {
             states: (0..n).map(|_| ChannelState::default()).collect(),
+            sigs: Vec::new(),
         }
     }
 
@@ -269,11 +332,24 @@ impl Engine {
         if self.states.len() < cfg.channels.len() {
             self.states.resize_with(cfg.channels.len(), ChannelState::default);
         }
-        cfg.channels
-            .iter()
-            .enumerate()
-            .map(|(i, c)| self.channel_target(i, c, cfg, resolve, now))
-            .collect()
+        let mut out = Vec::with_capacity(cfg.channels.len());
+        for (i, c) in cfg.channels.iter().enumerate() {
+            if !matches!(c.mode, FanMode::Budget) {
+                // Leaving Budget retires the closed-loop state wholesale: a
+                // probe left half-descended or an emergency latch from the
+                // last Budget stretch must not leak into the next one.
+                // (`probe_interval_s` keeps its cooldown — harmless either
+                // way — but a live probe/floor/latch is genuinely stale.)
+                let st = &mut self.states[i];
+                st.probe_from = None;
+                st.learned_floor = None;
+                st.learned_floor_at = None;
+                st.emergency_latched = false;
+                st.next_probe_at = None;
+            }
+            out.push(self.channel_target(i, c, cfg, resolve, now));
+        }
+        out
     }
 
     /// Record a duty written outside the engine (overlay, safe mode) so
@@ -289,8 +365,65 @@ impl Engine {
         // externally written duty until the temperature falls `hysteresis_c`
         // below the stale anchor, ignoring the curve for that whole time.
         state.anchor_temp = None;
-        state.last_duty = duty.clamp(0.0, 100.0);
+        let duty = duty.clamp(0.0, 100.0);
+        // A duty that actually changed also restarts the probe stability
+        // clock: `last_change_at` means "when the output last moved", no
+        // matter who moved it — otherwise a probe could fire on a level the
+        // loop itself never settled on.
+        if (duty - state.last_duty).abs() > 0.01 {
+            state.last_change_at = Some(now);
+        }
+        // An external write below the learned floor disproves it — someone
+        // else already got the machine quieter than the loop believed
+        // possible, so the floor must not gate further descents.
+        if let Some(floor) = state.learned_floor {
+            if duty < floor {
+                state.learned_floor = None;
+                state.learned_floor_at = None;
+            }
+        }
+        state.last_duty = duty;
         state.last_tick = Some(now);
+    }
+
+    /// Re-align engine state with a freshly loaded config.
+    ///
+    /// State is indexed by channel *position*, but it describes a channel's
+    /// *identity* — name, mode, sources, budget. A config reload that
+    /// reorders, renames or re-modes channels would otherwise hand the old
+    /// channel's duty/EMA/probe/emergency state to the new one (e.g. an
+    /// emergency latch from channel 2 pinning channel 5 at 100 % forever).
+    /// Call this once after swapping in a new `AppConfig`; channels whose
+    /// signature did not change keep their accumulated state, changed ones
+    /// start fresh. Grown configs adopt the new channels; shrunk configs
+    /// drop the surplus state.
+    ///
+    /// The engine records signatures only through this call, so the FIRST
+    /// `resync` of an engine that already ticked cannot know which channels
+    /// the accumulated state belonged to and adopts it. Call `resync(&cfg)`
+    /// once right after creating the engine to establish the baseline.
+    pub fn resync(&mut self, cfg: &AppConfig) {
+        if self.states.len() < cfg.channels.len() {
+            self.states.resize_with(cfg.channels.len(), ChannelState::default);
+        }
+        self.states.truncate(cfg.channels.len());
+        for (i, c) in cfg.channels.iter().enumerate() {
+            let sig = ChannelSig::of(c);
+            match self.sigs.get(i) {
+                Some(prev) => {
+                    if prev.as_ref() != Some(&sig) {
+                        // the slot is claimed by a different channel now
+                        self.states[i] = ChannelState::default();
+                        self.sigs[i] = Some(sig);
+                    }
+                }
+                None => {
+                    // the engine grew: fresh state is already in place
+                    self.sigs.push(Some(sig));
+                }
+            }
+        }
+        self.sigs.truncate(cfg.channels.len());
     }
 
     fn channel_target(
@@ -1095,5 +1228,254 @@ mod tests {
         // 54 is below the band; the curve hysteresis would hold until 57 - 5
         // = 52, the budget's own deadband must release at once.
         assert!(duty_ok(e.targets(&cfg, &one(54.0), t0 + SEC * 2)[0], 0.0));
+    }
+
+    /// C1: after a failed probe, the learned floor must gate the next descent.
+    /// Without the gate the loop re-ran the same failing probe after every
+    /// cooldown: descend, overshoot, climb back — every 10-30 minutes.
+    #[test]
+    fn learned_floor_gates_the_next_descent() {
+        let mut c = budget_chan(60.0, 5.0);
+        c.ramp_down_pct_s = 100.0;
+        let cfg = app(c);
+        let mut e = Engine::new(1);
+        let t0 = Instant::now();
+        assert!(duty_ok(e.targets(&cfg, &one(65.0), t0)[0], 100.0)); // climb
+        assert!(duty_ok(e.targets(&cfg, &one(57.0), t0 + SEC * 200)[0], 98.0)); // probe -> 98
+        assert!(duty_ok(e.targets(&cfg, &one(57.0), t0 + SEC * 201)[0], 98.0));
+        assert!(duty_ok(e.targets(&cfg, &one(57.0), t0 + SEC * 600)[0], 96.0)); // probe 2 -> 96
+        assert!(duty_ok(e.targets(&cfg, &one(63.0), t0 + SEC * 601)[0], 98.0)); // failed
+        assert_eq!(e.states[0].learned_floor, Some(98.0));
+        assert_eq!(e.states[0].probe_interval_s, PROBE_COOLDOWN_MIN_S * 2.0);
+        // cooldown passed and the level is steady — but the next step (96) is
+        // below the floor (98) that failed one step above it, so no probe.
+        assert!(duty_ok(e.targets(&cfg, &one(57.0), t0 + SEC * 1210)[0], 98.0));
+        assert!(e.states[0].probe_from.is_none(), "must not re-run a known-failing probe");
+        assert_eq!(e.states[0].learned_floor, Some(98.0), "floor kept for later ticks");
+    }
+
+    /// C1: the floor is a measurement, not a law — after the TTL the loop is
+    /// allowed one step below it again (conditions may have changed), and a
+    /// fresh failure simply re-learns it with a new timestamp.
+    #[test]
+    fn learned_floor_expires_and_probing_resumes() {
+        let mut c = budget_chan(60.0, 5.0);
+        c.ramp_down_pct_s = 100.0;
+        let cfg = app(c);
+        let mut e = Engine::new(1);
+        let t0 = Instant::now();
+        assert!(duty_ok(e.targets(&cfg, &one(65.0), t0)[0], 100.0));
+        assert!(duty_ok(e.targets(&cfg, &one(57.0), t0 + SEC * 200)[0], 98.0));
+        assert!(duty_ok(e.targets(&cfg, &one(57.0), t0 + SEC * 201)[0], 98.0));
+        assert!(duty_ok(e.targets(&cfg, &one(57.0), t0 + SEC * 600)[0], 96.0));
+        assert!(duty_ok(e.targets(&cfg, &one(63.0), t0 + SEC * 601)[0], 98.0)); // floor 98 @ t=601
+        // still gated well within the TTL
+        assert!(duty_ok(e.targets(&cfg, &one(57.0), t0 + SEC * 5000)[0], 98.0));
+        assert!(e.states[0].probe_from.is_none());
+        // past LEARNED_FLOOR_TTL_S (6 h) after the failure: one step down is
+        // allowed again (steady and cooled long since)
+        assert!(duty_ok(e.targets(&cfg, &one(57.0), t0 + SEC * 22400)[0], 96.0));
+        assert!(e.states[0].probe_from.is_some());
+    }
+
+    /// C1: an external write below the learned floor disproves it — the level
+    /// the floor claimed was insufficient is demonstrably sufficient. A write
+    /// at or above the floor leaves the claim alone.
+    #[test]
+    fn note_write_below_the_floor_disproves_it() {
+        let mut c = budget_chan(60.0, 5.0);
+        c.ramp_down_pct_s = 100.0;
+        let cfg = app(c);
+        let mut e = Engine::new(1);
+        let t0 = Instant::now();
+        assert!(duty_ok(e.targets(&cfg, &one(65.0), t0)[0], 100.0)); // climb
+        assert!(duty_ok(e.targets(&cfg, &one(57.0), t0 + SEC * 200)[0], 98.0)); // probe -> 98
+        assert!(duty_ok(e.targets(&cfg, &one(57.0), t0 + SEC * 201)[0], 98.0)); // survived
+        assert!(duty_ok(e.targets(&cfg, &one(57.0), t0 + SEC * 600)[0], 96.0)); // probe 2 -> 96
+        assert!(duty_ok(e.targets(&cfg, &one(63.0), t0 + SEC * 601)[0], 98.0)); // failed: floor 98
+        // an overlay parks the fan at 50 %: below the floor, so the floor dies
+        e.note_write(0, 50.0, t0 + SEC * 700);
+        assert_eq!(e.states[0].learned_floor, None);
+        assert_eq!(e.states[0].learned_floor_at, None);
+        // fresh failure can re-learn (cooldown from 601 + 600 s, steady since
+        // the write): the step below 50 is allowed because the floor is gone
+        assert!(duty_ok(e.targets(&cfg, &one(57.0), t0 + SEC * 1301)[0], 48.0));
+        assert!(duty_ok(e.targets(&cfg, &one(63.0), t0 + SEC * 1302)[0], 50.0)); // failed
+        assert_eq!(e.states[0].learned_floor, Some(50.0));
+        // a write at or above the floor leaves the claim standing ...
+        e.note_write(0, 99.0, t0 + SEC * 1400);
+        assert_eq!(e.states[0].learned_floor, Some(50.0));
+        // ... and one below it kills it again
+        e.note_write(0, 40.0, t0 + SEC * 1401);
+        assert_eq!(e.states[0].learned_floor, None);
+    }
+
+    /// C2: leaving Budget (Curve or otherwise) must retire the closed-loop
+    /// state — a half-finished probe or a latched emergency must not leak
+    /// into a later Budget stretch.
+    #[test]
+    fn leaving_budget_retires_the_probe_and_latch_state() {
+        let mut c = budget_chan(60.0, 5.0);
+        c.ramp_down_pct_s = 100.0;
+        let channel_name = c.name.clone();
+        let cfg = app(c);
+        let mut e = Engine::new(1);
+        let t0 = Instant::now();
+        // trip the emergency latch
+        assert!(duty_ok(e.targets(&cfg, &one(69.0), t0)[0], 100.0));
+        assert!(e.states[0].emergency_latched);
+        // start a probe (steady in band past the stability window)
+        assert!(duty_ok(e.targets(&cfg, &one(57.0), t0 + SEC * 200)[0], 98.0));
+        assert!(e.states[0].probe_from.is_some());
+        // switch to Curve: the budget state must be wiped on the next pass
+        let mut curve_cfg = app(chan(linear()));
+        curve_cfg.channels[0].name = channel_name;
+        assert!(duty_ok(e.targets(&curve_cfg, &one(50.0), t0 + SEC * 210)[0], 50.0));
+        assert!(e.states[0].probe_from.is_none());
+        assert!(!e.states[0].emergency_latched);
+        // and back to Budget: fresh, no latch carried over. The reading sits
+        // inside the new band (well under the new emergency line), so the
+        // loop holds the level it inherited instead of pinning 100 %.
+        let mut back = budget_chan(30.0, 5.0);
+        back.ramp_down_pct_s = 100.0;
+        let back_cfg = app(back);
+        assert!(duty_ok(e.targets(&back_cfg, &one(29.0), t0 + SEC * 220)[0], 50.0));
+        assert!(!e.states[0].emergency_latched, "no stale latch across a mode round trip");
+    }
+
+    /// C3: an external write that changes the duty restarts the probe
+    /// stability clock — the clock means "when the output last moved",
+    /// whoever moved it.
+    #[test]
+    fn note_write_resets_the_probe_stability_clock() {
+        let mut c = budget_chan(60.0, 5.0);
+        c.ramp_down_pct_s = 100.0;
+        let cfg = app(c);
+        let mut e = Engine::new(1);
+        let t0 = Instant::now();
+        assert!(duty_ok(e.targets(&cfg, &one(65.0), t0)[0], 100.0)); // last_change = t0
+        // external write 50 s in: 100 -> 70
+        e.note_write(0, 70.0, t0 + SEC * 50);
+        // at t0+181 the level has only been stable for 131 s (since the
+        // write) — a probe must not fire even though t0 itself is long past
+        assert!(duty_ok(e.targets(&cfg, &one(57.0), t0 + SEC * 181)[0], 70.0));
+        assert!(e.states[0].probe_from.is_none());
+        // at t0+231 the 180 s window since the write has passed: probe fires
+        assert!(duty_ok(e.targets(&cfg, &one(57.0), t0 + SEC * 231)[0], 68.0));
+        assert!(e.states[0].probe_from.is_some());
+    }
+
+    /// C3's other half: an external write of the *same* duty must not restart
+    /// the clock — the output did not move.
+    #[test]
+    fn note_write_with_unchanged_duty_keeps_the_clock() {
+        let mut c = budget_chan(60.0, 5.0);
+        c.ramp_down_pct_s = 100.0;
+        let cfg = app(c);
+        let mut e = Engine::new(1);
+        let t0 = Instant::now();
+        assert!(duty_ok(e.targets(&cfg, &one(65.0), t0)[0], 100.0)); // last_change = t0
+        e.note_write(0, 100.0, t0 + SEC * 10); // same level: clock untouched
+        assert!(duty_ok(e.targets(&cfg, &one(57.0), t0 + SEC * 181)[0], 98.0));
+        assert!(e.states[0].probe_from.is_some(), "steady since t0: probe fires");
+    }
+
+    /// C4: a config reload that changes a channel's identity must reset that
+    /// channel's state, and only that channel's — the neighbours are the same
+    /// channels they always were.
+    #[test]
+    fn resync_resets_only_the_channels_that_changed() {
+        let mut a = chan(linear());
+        a.name = "cpu".into();
+        let mut b = chan(linear());
+        b.name = "gpu".into();
+        let mut c = chan(linear());
+        c.name = "case".into();
+        let cfg = AppConfig {
+            channels: vec![a.clone(), b.clone(), c.clone()],
+            interval_ms: 2000,
+            ..Default::default()
+        };
+        let mut e = Engine::new(3);
+        e.resync(&cfg); // establish the baseline the reload will be diffed against
+        let t0 = Instant::now();
+        assert!(duty_ok(e.targets(&cfg, &one(50.0), t0)[0], 50.0));
+        assert!(duty_ok(e.targets(&cfg, &one(50.0), t0 + MS)[1], 50.0));
+        assert!(duty_ok(e.targets(&cfg, &one(50.0), t0 + MS * 2)[2], 50.0));
+
+        // reload: gpu renamed and case's budget changed; cpu untouched
+        let mut b2 = b.clone();
+        b2.name = "gpu2".into();
+        let mut c2 = c.clone();
+        c2.budget_c = 70.0;
+        c2.mode = FanMode::Budget;
+        let cfg2 = AppConfig {
+            channels: vec![a.clone(), b2, c2],
+            interval_ms: 2000,
+            ..Default::default()
+        };
+        e.resync(&cfg2);
+        assert_eq!(e.states[0].last_duty, 50.0, "unchanged channel keeps its state");
+        assert_eq!(e.states[1].last_duty, 0.0, "renamed channel starts fresh");
+        assert_eq!(e.states[2].last_duty, 0.0, "re-moded channel starts fresh");
+    }
+
+    /// C4: reordering channels swaps slots, and a swap means *both* slots
+    /// changed identity — keeping either would hand one channel's EMA/probe
+    /// state to the other.
+    #[test]
+    fn resync_resets_reordered_channels() {
+        let mut a = chan(linear());
+        a.name = "cpu".into();
+        let mut b = chan(linear());
+        b.name = "gpu".into();
+        let cfg = AppConfig {
+            channels: vec![a.clone(), b.clone()],
+            interval_ms: 2000,
+            ..Default::default()
+        };
+        let mut e = Engine::new(2);
+        e.resync(&cfg); // baseline
+        let t0 = Instant::now();
+        assert!(duty_ok(e.targets(&cfg, &one(50.0), t0)[0], 50.0));
+        assert!(duty_ok(e.targets(&cfg, &one(50.0), t0 + MS)[1], 50.0));
+        let cfg_swapped = AppConfig {
+            channels: vec![b.clone(), a.clone()],
+            interval_ms: 2000,
+            ..Default::default()
+        };
+        e.resync(&cfg_swapped);
+        assert_eq!(e.states[0].last_duty, 0.0);
+        assert_eq!(e.states[1].last_duty, 0.0);
+    }
+
+    /// C4: growing and shrinking. New channels adopt fresh state without
+    /// touching the survivors; a shrunk config drops the surplus.
+    #[test]
+    fn resync_grows_and_shrinks() {
+        let mut a = chan(linear());
+        a.name = "cpu".into();
+        let cfg1 = app(a.clone());
+        let mut e = Engine::new(1);
+        e.resync(&cfg1); // baseline
+        let t0 = Instant::now();
+        assert!(duty_ok(e.targets(&cfg1, &one(50.0), t0)[0], 50.0));
+
+        let mut b = chan(linear());
+        b.name = "gpu".into();
+        let cfg2 = AppConfig {
+            channels: vec![a.clone(), b],
+            interval_ms: 2000,
+            ..Default::default()
+        };
+        e.resync(&cfg2);
+        assert_eq!(e.states.len(), 2);
+        assert_eq!(e.states[0].last_duty, 50.0, "survivor untouched");
+        let out = e.targets(&cfg2, &one(50.0), t0 + MS);
+        assert!(duty_ok(out[1], 50.0));
+
+        e.resync(&cfg1);
+        assert_eq!(e.states.len(), 1);
+        assert_eq!(e.states[0].last_duty, 50.0, "shrinking keeps the survivors");
     }
 }

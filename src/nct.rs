@@ -228,6 +228,12 @@ fn source_name(v: u8) -> Option<&'static str> {
     })
 }
 
+/// Probes mounted on the CPU side of the socket. Their readings have a hard
+/// physical floor at 0 °C — see `read_temp_block` for the provenance.
+fn is_cpu_probe(name: &str) -> bool {
+    name.starts_with("PECI") || name == "CPUTIN" || name == "PCH_CPU"
+}
+
 /// Raw ISA port access — the only thing `Nct` needs from ring 0.
 ///
 /// `driver::Driver` implements this on real hardware (through WinRing0 or
@@ -235,16 +241,23 @@ fn source_name(v: u8) -> Option<&'static str> {
 /// finally makes the register logic testable: before this, `Nct` held a
 /// concrete `Driver`, so nothing below `detect()` could be exercised without
 /// a kernel driver and administrator rights.
+///
+/// Write failures are `Result` because this is the bottom of the duty-write
+/// chain: a refused write must surface in `set_duty_pct`, not vanish. Reads
+/// go through `read_io_port_checked` (`None` on failure), so the temperature
+/// path can tell a dead transaction from a genuine 0x00. The chip probe in
+/// `detect()` uses the driver's plain `read_io_port` directly, where
+/// 0-on-failure is fine.
 pub trait PortIo {
-    fn read_io_port(&self, port: u16) -> u8;
-    fn write_io_port(&self, port: u16, value: u8);
+    fn read_io_port_checked(&self, port: u16) -> Option<u8>;
+    fn write_io_port(&self, port: u16, value: u8) -> Result<(), String>;
 }
 
 impl PortIo for Driver {
-    fn read_io_port(&self, port: u16) -> u8 {
-        Driver::read_io_port(self, port)
+    fn read_io_port_checked(&self, port: u16) -> Option<u8> {
+        Driver::read_io_port_checked(self, port)
     }
-    fn write_io_port(&self, port: u16, value: u8) {
+    fn write_io_port(&self, port: u16, value: u8) -> Result<(), String> {
         Driver::write_io_port(self, port, value)
     }
 }
@@ -257,6 +270,11 @@ pub struct Nct<D: PortIo + Clone = Driver> {
     /// Original (mode, pwm duty) per channel, captured before first override —
     /// used to hand control back to the BIOS.
     initial: std::sync::Mutex<[Option<(u8, u8)>; FAN_COUNT]>,
+    /// The sidecar (`originals_path()`) is read exactly once per instance:
+    /// after the first `load_originals` the in-memory `initial` is the source
+    /// of truth, and re-reading the file on every duty write would put a disk
+    /// hit inside the io lock hundreds of times a minute.
+    originals_loaded: std::sync::Once,
     /// Serializes whole register transactions: reads and writes both switch
     /// EC banks, so the poller thread and the control loop must not interleave.
     io: std::sync::Arc<std::sync::Mutex<()>>,
@@ -321,22 +339,22 @@ impl Nct<Driver> {
             // so it belongs before this port's config-mode entry.
             driver.pawnio_select_slot(if reg_port == 0x2E { 0 } else { 1 });
             // enter configuration mode (Winbond/Nuvoton 0x87 x2)
-            driver.write_io_port(reg_port, 0x87);
-            driver.write_io_port(reg_port, 0x87);
+            let _ = driver.write_io_port(reg_port, 0x87);
+            let _ = driver.write_io_port(reg_port, 0x87);
 
             // read chip id + revision from config space (LDN-independent)
-            driver.write_io_port(reg_port, 0x20);
+            let _ = driver.write_io_port(reg_port, 0x20);
             let id = driver.read_io_port(val_port);
-            driver.write_io_port(reg_port, 0x21);
+            let _ = driver.write_io_port(reg_port, 0x21);
             let rev = driver.read_io_port(val_port);
 
             let Some(spec) = lookup_chip(id, rev) else {
-                driver.write_io_port(reg_port, 0xAA); // exit
+                let _ = driver.write_io_port(reg_port, 0xAA); // exit config mode
                 seen.push(format!("id 0x{id:02X} rev 0x{rev:02X}"));
                 continue;
             };
             if !spec.usable {
-                driver.write_io_port(reg_port, 0xAA);
+                let _ = driver.write_io_port(reg_port, 0xAA);
                 return Err(format!(
                     "检测到 {}（id 0x{id:02X} rev 0x{rev:02X}），但本程序不能驱动它：\n{}",
                     spec.name, spec.note
@@ -348,44 +366,44 @@ impl Nct<Driver> {
             // window we are about to use (no-op on the WinRing0 backend).
             driver.pawnio_find_bars();
             // select logical device 0x0B (environment controller)
-            driver.write_io_port(reg_port, 0x07);
-            driver.write_io_port(val_port, 0x0B);
+            let _ = driver.write_io_port(reg_port, 0x07);
+            let _ = driver.write_io_port(val_port, 0x0B);
             // activate the logical device (register 0x30 bit0 = 1)
-            driver.write_io_port(reg_port, 0x30);
+            let _ = driver.write_io_port(reg_port, 0x30);
             let activate = driver.read_io_port(val_port);
             if activate & 1 == 0 {
-                driver.write_io_port(val_port, activate | 0x01);
+                let _ = driver.write_io_port(val_port, activate | 0x01);
             }
             // read base address (BAR) twice and compare
-            driver.write_io_port(reg_port, 0x60);
+            let _ = driver.write_io_port(reg_port, 0x60);
             let _ = driver.read_io_port(val_port);
-            driver.write_io_port(reg_port, 0x61);
+            let _ = driver.write_io_port(reg_port, 0x61);
             let _ = driver.read_io_port(val_port);
             // also try alternate BAR registers 0x62/0x63
-            driver.write_io_port(reg_port, 0x62);
+            let _ = driver.write_io_port(reg_port, 0x62);
             let bar2_lo = driver.read_io_port(val_port);
-            driver.write_io_port(reg_port, 0x63);
+            let _ = driver.write_io_port(reg_port, 0x63);
             let bar2_hi = driver.read_io_port(val_port);
             let bar2 = ((bar2_hi as u16) << 8) | bar2_lo as u16;
-            driver.write_io_port(reg_port, 0x60);
+            let _ = driver.write_io_port(reg_port, 0x60);
             let bar_lo = driver.read_io_port(val_port);
-            driver.write_io_port(reg_port, 0x61);
+            let _ = driver.write_io_port(reg_port, 0x61);
             let bar_hi = driver.read_io_port(val_port);
             let bar = ((bar_hi as u16) << 8) | bar_lo as u16;
             std::thread::sleep(std::time::Duration::from_millis(1));
-            driver.write_io_port(reg_port, 0x60);
+            let _ = driver.write_io_port(reg_port, 0x60);
             let bar_lo2 = driver.read_io_port(val_port);
-            driver.write_io_port(reg_port, 0x61);
+            let _ = driver.write_io_port(reg_port, 0x61);
             let bar_hi2 = driver.read_io_port(val_port);
             let verify = ((bar_hi2 as u16) << 8) | bar_lo2 as u16;
             // disable the IO space lock (register 0x28 bit 4)
-            driver.write_io_port(reg_port, 0x28);
+            let _ = driver.write_io_port(reg_port, 0x28);
             let options = driver.read_io_port(val_port);
             if options & 0x10 != 0 {
-                driver.write_io_port(val_port, options & !0x10);
+                let _ = driver.write_io_port(val_port, options & !0x10);
             }
             // exit configuration mode
-            driver.write_io_port(reg_port, 0xAA);
+            let _ = driver.write_io_port(reg_port, 0xAA);
 
             if bar != verify {
                 return Err(format!(
@@ -393,13 +411,41 @@ impl Nct<Driver> {
                 ));
             }
             let port = if bar & 0x07 == 0x05 { bar & 0xFFF8 } else { bar };
-            let nct = Nct { driver: driver.clone(), port, spec, initial: std::sync::Mutex::new(std::array::from_fn(|_| None)), io: std::sync::Arc::new(std::sync::Mutex::new(())), slow: Default::default(), originals: std::path::PathBuf::new() };
+            let nct = Nct { driver: driver.clone(), port, spec, initial: std::sync::Mutex::new(std::array::from_fn(|_| None)), originals_loaded: std::sync::Once::new(), io: std::sync::Arc::new(std::sync::Mutex::new(())), slow: Default::default(), originals: std::path::PathBuf::new() };
             if nct.vendor_ok() {
                 return Ok(nct);
             }
-            // BAR didn't work — try common Nuvoton EC base addresses
+            // BAR didn't answer with the vendor ID — try the canonical Nuvoton
+            // EC base addresses. This is the only place that writes to ports
+            // the chip has not proven to be ours, so it is gated as tightly as
+            // an index/data interface allows:
+            // 1. It only runs AFTER the BAR passed the read-twice verification
+            //    and then failed the vendor check — the chip already answered
+            //    as a Nuvoton SuperIO whose EC window is somewhere else.
+            // 2. Each candidate is probed read-only first: bare reads of the
+            //    index/data ports address no register of their own, so they
+            //    are side-effect free. A pair floating at 0xFF (nothing
+            //    decoding the address) or failing to read at all is skipped
+            //    before a single byte is written to it.
+            // A fully write-free probe does not exist here — even a register
+            // read needs its index written first — so candidates that decode
+            // reads still get the bank-select + vendor-ID read written to
+            // them. That residual risk is the same one the reference
+            // implementations accept (LHM LpcIO.cs probes fixed base lists
+            // the same way); the list consists of classic SuperIO decode
+            // ranges whose registers are read-mostly monitor registers.
             for try_port in [0x290u16, 0xA00, 0x800, 0x500, 0x250, 0xA20, 0x228, 0xFF00] {
-                let nct2 = Nct { driver: driver.clone(), port: try_port, spec, initial: std::sync::Mutex::new(std::array::from_fn(|_| None)), io: std::sync::Arc::new(std::sync::Mutex::new(())), slow: Default::default(), originals: std::path::PathBuf::new() };
+                let (idx_probe, dat_probe) = (
+                    driver.read_io_port_checked(try_port + 5),
+                    driver.read_io_port_checked(try_port + 6),
+                );
+                if idx_probe.is_none() || dat_probe.is_none() {
+                    continue; // port unreadable: do not write anywhere near it
+                }
+                if idx_probe == Some(0xFF) && dat_probe == Some(0xFF) {
+                    continue; // idle-bus pattern: nothing decodes this address
+                }
+                let nct2 = Nct { driver: driver.clone(), port: try_port, spec, initial: std::sync::Mutex::new(std::array::from_fn(|_| None)), originals_loaded: std::sync::Once::new(), io: std::sync::Arc::new(std::sync::Mutex::new(())), slow: Default::default(), originals: std::path::PathBuf::new() };
                 let vid_hi = nct2.read_reg(VENDOR_ID_HIGH);
                 let vid_lo = nct2.read_reg(VENDOR_ID_LOW);
                 let vid = (vid_hi as u16) << 8 | vid_lo as u16;
@@ -410,7 +456,7 @@ impl Nct<Driver> {
             // try bar2 too
             let port2 = if bar2 & 0x07 == 0x05 { bar2 & 0xFFF8 } else { bar2 };
             if port2 != port && port2 != 0 {
-                let nct3 = Nct { driver, port: port2, spec, initial: std::sync::Mutex::new(std::array::from_fn(|_| None)), io: std::sync::Arc::new(std::sync::Mutex::new(())), slow: Default::default(), originals: std::path::PathBuf::new() };
+                let nct3 = Nct { driver, port: port2, spec, initial: std::sync::Mutex::new(std::array::from_fn(|_| None)), originals_loaded: std::sync::Once::new(), io: std::sync::Arc::new(std::sync::Mutex::new(())), slow: Default::default(), originals: std::path::PathBuf::new() };
                 if nct3.vendor_ok() {
                     return Ok(nct3);
                 }
@@ -434,63 +480,104 @@ impl<D: PortIo + Clone> Nct<D> {    /// Register read with a bank cache.
     /// touch many registers keep a cache and walk their accesses in bank order
     /// (see `read_all`). Single accesses pass `&mut None` and pay the full
     /// price, which is what the old code did for every register.
+    ///
+    /// `None` = the transaction failed (a port write was refused or the data
+    /// read failed). A bank select that fails poisons everything after it, so
+    /// the failure propagates instead of surfacing as a plausible-looking 0.
     #[inline]
-    fn read_reg_cached(&self, addr: u16, bank: &mut Option<u8>) -> u8 {
+    fn read_reg_cached(&self, addr: u16, bank: &mut Option<u8>) -> Option<u8> {
         let idx = self.port + 5;
         let dat = self.port + 6;
         let want = (addr >> 8) as u8;
         if *bank != Some(want) {
-            self.driver.write_io_port(idx, 0x4E);
-            self.driver.write_io_port(dat, want);
+            self.driver.write_io_port(idx, 0x4E).ok()?;
+            self.driver.write_io_port(dat, want).ok()?;
             *bank = Some(want);
         }
-        self.driver.write_io_port(idx, (addr & 0xFF) as u8);
-        self.driver.read_io_port(dat)
+        self.driver.write_io_port(idx, (addr & 0xFF) as u8).ok()?;
+        self.driver.read_io_port_checked(dat)
     }
 
     #[inline]
-    fn write_reg_cached(&self, addr: u16, value: u8, bank: &mut Option<u8>) {
+    fn write_reg_cached(&self, addr: u16, value: u8, bank: &mut Option<u8>) -> Result<(), String> {
         let idx = self.port + 5;
         let dat = self.port + 6;
         let want = (addr >> 8) as u8;
         if *bank != Some(want) {
-            self.driver.write_io_port(idx, 0x4E);
-            self.driver.write_io_port(dat, want);
+            self.driver.write_io_port(idx, 0x4E)?;
+            self.driver.write_io_port(dat, want)?;
             *bank = Some(want);
         }
-        self.driver.write_io_port(idx, (addr & 0xFF) as u8);
-        self.driver.write_io_port(dat, value);
+        self.driver.write_io_port(idx, (addr & 0xFF) as u8)?;
+        self.driver.write_io_port(dat, value)
     }
 
+    /// Unchecked single read — 0 on failure. Only for probe/detection paths
+    /// where "no answer" and "answered 0" are equally unpromising; the
+    /// temperature path uses the checked variant.
     #[inline]
     fn read_reg(&self, addr: u16) -> u8 {
-        self.read_reg_cached(addr, &mut None)
+        self.read_reg_cached(addr, &mut None).unwrap_or(0)
     }
 
     #[inline]
-    fn write_reg(&self, addr: u16, value: u8) {
+    fn write_reg(&self, addr: u16, value: u8) -> Result<(), String> {
         self.write_reg_cached(addr, value, &mut None)
     }
 
     /// Probe behind a temperature slot, cached after the first read: the route
     /// registers are set by the BIOS at boot and never change while we run.
+    ///
+    /// Only *successful* reads are cached — including "routed to an unknown
+    /// source", which is a real answer. A failed transaction used to be cached
+    /// too: a dead read of 0xFF lands on source code 31, permanently branding
+    /// the slot "VIRTUAL" for the whole process even after the bus recovers.
     fn probe_of(&self, slot: usize, src_reg: u16, bank: &mut Option<u8>) -> Option<&'static str> {
         if let Ok(c) = self.slow.lock() {
             if let Some(known) = c.routes.get(slot).copied().flatten() {
                 return known;
             }
         }
-        let resolved = source_name(self.read_reg_cached(src_reg, bank));
-        if let Ok(mut c) = self.slow.lock() {
-            if c.routes.len() <= slot {
-                c.routes.resize(slot + 1, None);
+        match self.read_reg_cached(src_reg, bank) {
+            Some(raw) => {
+                let resolved = source_name(raw);
+                if let Ok(mut c) = self.slow.lock() {
+                    if c.routes.len() <= slot {
+                        c.routes.resize(slot + 1, None);
+                    }
+                    c.routes[slot] = Some(resolved);
+                }
+                resolved
             }
-            c.routes[slot] = Some(resolved);
+            // transaction failed: answer nothing, cache nothing, retry next pass
+            None => None,
         }
-        resolved
     }
 
     /// The temperature block, in bank order so the page changes at most once.
+    ///
+    /// Validity rules — what LibreHardwareMonitor's Nct677X.cs accepts, plus
+    /// the dead-read cases its ring-0 layer never lets it see:
+    /// * a failed port transaction is not a reading at all (LHM's ReadByte
+    ///   cannot fail visibly; ours can, and reporting it as 0 °C made the
+    ///   curve drive the fans to 0 %);
+    /// * out of range: `> 125 or < -55` is discarded (Nct677X.cs Update(),
+    ///   "discarded: Out of range");
+    /// * an all-ones register byte (0xFF) is the idle-bus pattern — the EC
+    ///   wedged or the device gone — and decodes to -1.0/-0.5 °C, which would
+    ///   otherwise pass the range check as a plausible sub-zero ambient;
+    /// * CPU-side probes (PECI_*, CPUTIN, PCH_CPU) carry a physical floor at
+    ///   0 °C: a junction temperature at or below freezing does not occur in
+    ///   a powered system. LHM applies the same "discard `<= 0`" rule to the
+    ///   CPU-side alternate registers (0x490/0x491) in Nct677X.cs, so the
+    ///   floor is consistent with the reference, not invented here.
+    /// Ambient probes (SYSTIN/AUXTIN*) legitimately read 0.0 °C in cold
+    /// environments and keep the LHM range rule unchanged.
+    ///
+    /// Untrusted slots are excluded from the control list and shown as
+    /// floating in the detailed list: the engine then counts the source as
+    /// missing, which trips the safe-duty fallback — "blow, don't cook" —
+    /// instead of quietly steering from a fictional temperature.
     fn read_temp_block(&self, bank: &mut Option<u8>) -> (Vec<(String, f32)>, Vec<TempReading>) {
         let mut temps: Vec<(String, f32)> = Vec::new();
         let mut detailed: Vec<TempReading> = Vec::new();
@@ -505,13 +592,8 @@ impl<D: PortIo + Clone> Nct<D> {    /// Register read with a bank cache.
 
         for slot in order {
             let (reg, half_reg, half_bit, src_reg) = self.spec.temps[slot];
-            let raw = (self.read_reg_cached(reg, bank) as i8 as i32) << 1;
-            let mut value = raw;
-            if half_bit > 0 && half_reg != 0 {
-                value |= ((self.read_reg_cached(half_reg, bank) as i32) >> half_bit) & 1;
-            }
-            let t = 0.5 * value as f32;
-            let in_range = (-55.0..=125.0).contains(&t);
+            // resolve the route first: the display row needs a name even when
+            // the value ends up discarded
             let probe = self.probe_of(slot, src_reg, bank);
             // diagnostic row: name unknown routes explicitly instead of
             // dropping them silently
@@ -519,11 +601,30 @@ impl<D: PortIo + Clone> Nct<D> {    /// Register read with a bank cache.
                 Some(n) => n.to_string(),
                 None => format!("未知路由 #{slot}"),
             };
-            // floating pins (unpopulated AUX/SYS probes on budget boards) read
-            // bogus "legal" values; >90C on an ambient probe is impossible.
-            let floating = probe.is_none()
-                || !in_range
+            let Some(int_byte) = self.read_reg_cached(reg, bank) else {
+                // dead transaction: publish nothing — not a value, not a row.
+                continue;
+            };
+            let half = if half_bit > 0 && half_reg != 0 {
+                // a failed half read only costs the 0.5 resolution; rounding
+                // down beats discarding the whole valid integer part
+                self.read_reg_cached(half_reg, bank)
+                    .map(|h| (h as i32 >> half_bit) & 1)
+                    .unwrap_or(0)
+            } else {
+                0
+            };
+            let t = 0.5 * (((int_byte as i8 as i32) << 1) | half) as f32;
+
+            let cpu_side = matches!(probe, Some(n) if is_cpu_probe(n));
+            let untrusted = int_byte == 0xFF
+                || !(-55.0..=125.0).contains(&t)
+                || (cpu_side && t <= 0.0)
+                // floating pins (unpopulated AUX/SYS probes on budget boards)
+                // read bogus "legal" values; >90C on an ambient probe is
+                // impossible.
                 || matches!(probe, Some(n) if (n.starts_with("AUXTIN") || n == "SYSTIN") && t > 90.0);
+            let floating = probe.is_none() || untrusted;
             if !seen_disp.contains(&name) {
                 seen_disp.push(name.clone());
                 detailed.push(TempReading {
@@ -532,18 +633,12 @@ impl<D: PortIo + Clone> Nct<D> {    /// Register read with a bank cache.
                     floating,
                 });
             }
-            if !in_range {
+            if floating {
                 continue;
             }
-            let name = match probe {
-                Some(n) => n,
-                None => continue, // slot routed to unused/reserved source
-            };
+            let name = probe.expect("non-floating implies a resolved route");
             if seen.contains(&name) {
                 continue; // same probe already taken from an earlier slot
-            }
-            if (name.starts_with("AUXTIN") || name == "SYSTIN") && t > 90.0 {
-                continue;
             }
             seen.push(name);
             temps.push((name.to_string(), t));
@@ -566,9 +661,12 @@ impl<D: PortIo + Clone> Nct<D> {    /// Register read with a bank cache.
         let mut r = NctReading::default();
         let mut bank: Option<u8> = None;
 
-        // bank 0: the PWM mirrors
+        // bank 0: the PWM mirrors — a failed mirror read is reported as "no
+        // reading" rather than 0 %, which would mean "fan forced off"
         for i in 0..self.spec.fans {
-            r.controls_pct[i] = Some(self.read_reg_cached(self.spec.pwm_out[i], &mut bank) as f32 / 2.55);
+            r.controls_pct[i] = self
+                .read_reg_cached(self.spec.pwm_out[i], &mut bank)
+                .map(|v| v as f32 / 2.55);
         }
 
         // temperatures (bank-ordered inside)
@@ -576,12 +674,18 @@ impl<D: PortIo + Clone> Nct<D> {    /// Register read with a bank cache.
         r.temps = temps;
         r.detailed_temps = detailed;
 
-        // bank 4: 13-bit tachometers
+        // bank 4: 13-bit tachometers — a failed read is no tachometer data,
+        // not a stopped fan (0 rpm would panic the spin-up logic)
         for i in 0..self.spec.fans {
             let reg = self.spec.rpm[i];
-            let high = self.read_reg_cached(reg, &mut bank) as u32;
-            let low = self.read_reg_cached(reg + 1, &mut bank) as u32;
-            let count = (high << 5) | (low & 0x1F);
+            let (Some(high), Some(low)) = (
+                self.read_reg_cached(reg, &mut bank),
+                self.read_reg_cached(reg + 1, &mut bank),
+            ) else {
+                r.fans_rpm[i] = None;
+                continue;
+            };
+            let count = ((high as u32) << 5) | (low as u32 & 0x1F);
             r.fans_rpm[i] = if count >= 0x1FFF {
                 Some(0.0)
             } else if count >= 0x15 {
@@ -595,7 +699,7 @@ impl<D: PortIo + Clone> Nct<D> {    /// Register read with a bank cache.
         if slow {
             let mut v = Vec::with_capacity(self.spec.voltages.len());
             for (i, reg) in self.spec.voltages.iter().enumerate() {
-                let volts = 0.008 * self.read_reg_cached(*reg, &mut bank) as f32;
+                let volts = 0.008 * self.read_reg_cached(*reg, &mut bank).unwrap_or(0) as f32;
                 if volts > 0.0 {
                     v.push((format!("Vin #{i}"), volts));
                 }
@@ -641,6 +745,10 @@ impl<D: PortIo + Clone> Nct<D> {    /// Register read with a bank cache.
     /// Switch channel to manual (software) mode and set duty 0-255.
     /// Captures the BIOS's original control registers on first override so
     /// `restore_auto` can hand the channel back exactly as it was.
+    ///
+    /// A refused register write must come out as `Err` — this is the duty
+    /// chain's last stop above the driver, and a write the kernel did not
+    /// perform means the fan is not being controlled.
     pub fn set_control_raw(&self, index: usize, duty: u8) -> Result<(), String> {
         if index >= self.spec.fans {
             // Refusing here is a safety property, not an error path: above the
@@ -650,11 +758,14 @@ impl<D: PortIo + Clone> Nct<D> {    /// Register read with a bank cache.
                 self.spec.name, self.spec.fans
             ));
         }
+        // Sidecar IO happens before the io lock: the file is read exactly
+        // once per process (`originals_loaded`), and even that one read must
+        // not sit inside the lock that serializes every register transaction.
+        self.load_originals();
         let _io = self.io.lock().unwrap_or_else(|e| e.into_inner());
         // Prefer a persisted original from an earlier process: this channel may
         // already be in software mode (previous run, previous build), in which
         // case capturing now would record our own duty as the "BIOS original".
-        self.load_originals();
         {
             let mut g = self.initial.lock().unwrap_or_else(|e| e.into_inner());
             if g[index].is_none() {
@@ -665,24 +776,29 @@ impl<D: PortIo + Clone> Nct<D> {    /// Register read with a bank cache.
                 self.persist_originals(&snapshot);
             }
         }
-        self.write_reg(self.spec.mode[index], 0);
-        self.write_reg(self.spec.pwm_cmd[index], duty);
+        self.write_reg(self.spec.mode[index], 0)?;
+        self.write_reg(self.spec.pwm_cmd[index], duty)?;
         Ok(())
     }
 
     /// Hand the channel back to BIOS control by restoring the registers that
     /// were active before our first override. Returns false if we never
-    /// touched this channel (nothing to restore).
+    /// touched this channel (nothing to restore) or the restore writes failed
+    /// — in which case the captured originals are kept, because the channel
+    /// is still in software mode and a later attempt must try again.
     pub fn restore_auto(&self, index: usize) -> bool {
         if index >= self.spec.fans {
             return false;
         }
-        let _io = self.io.lock().unwrap_or_else(|e| e.into_inner());
         self.load_originals();
+        let _io = self.io.lock().unwrap_or_else(|e| e.into_inner());
         let mut g = self.initial.lock().unwrap_or_else(|e| e.into_inner());
         if let Some((m, p)) = g[index] {
-            self.write_reg(self.spec.mode[index], m);
-            self.write_reg(self.spec.pwm_cmd[index], p);
+            let restored = self.write_reg(self.spec.mode[index], m).is_ok()
+                && self.write_reg(self.spec.pwm_cmd[index], p).is_ok();
+            if !restored {
+                return false;
+            }
             g[index] = None;
             let snapshot = *g;
             // Keep the sidecar in sync, so a later process does not "restore" a
@@ -713,27 +829,35 @@ impl<D: PortIo + Clone> Nct<D> {    /// Register read with a bank cache.
             .unwrap_or_else(|| std::path::PathBuf::from("fan-tune-originals.json"))
     }
 
-    /// Fill cache slots that are still empty from the sidecar. Best effort: a
-    /// missing, unreadable or stale file just means "no originals known yet".
+    /// Fill cache slots that are still empty from the sidecar — exactly once
+    /// per instance. Best effort: a missing, unreadable, stale or corrupt
+    /// file just means "no originals known yet", i.e. the first write captures
+    /// live; afterwards the in-memory `initial` is the only source of truth,
+    /// so neither duty writes nor `restore_auto` pay for file IO again.
     fn load_originals(&self) {
-        let Ok(text) = std::fs::read_to_string(self.originals_path()) else {
-            return;
-        };
-        let Ok(saved) = serde_json::from_str::<OriginalsFile>(&text) else {
-            return;
-        };
-        // Recorded in an earlier boot session: the BIOS has re-initialized the
-        // chip since, so the live registers are a better source than a record
-        // that may have caught our own leftover software mode.
-        if saved.boot != boot_stamp() {
+        if self.originals_loaded.is_completed() {
             return;
         }
-        let Ok(mut g) = self.initial.lock() else { return };
-        for (i, e) in saved.orig.into_iter().enumerate().take(FAN_COUNT) {
-            if g[i].is_none() {
-                g[i] = e;
+        self.originals_loaded.call_once(|| {
+            let Ok(text) = std::fs::read_to_string(self.originals_path()) else {
+                return;
+            };
+            let Ok(saved) = serde_json::from_str::<OriginalsFile>(&text) else {
+                return;
+            };
+            // Recorded in an earlier boot session: the BIOS has re-initialized
+            // the chip since, so the live registers are a better source than a
+            // record that may have caught our own leftover software mode.
+            if saved.boot != boot_stamp() {
+                return;
             }
-        }
+            let Ok(mut g) = self.initial.lock() else { return };
+            for (i, e) in saved.orig.into_iter().enumerate().take(FAN_COUNT) {
+                if g[i].is_none() {
+                    g[i] = e;
+                }
+            }
+        });
     }
 
     fn persist_originals(&self, g: &[Option<(u8, u8)>; FAN_COUNT]) {
@@ -915,7 +1039,7 @@ mod tests {
 mod hw_tests {
     use super::*;
     use std::collections::HashMap;
-    use std::sync::atomic::AtomicUsize;
+    use std::sync::atomic::{AtomicBool, AtomicUsize};
     use std::sync::{Arc, Mutex};
 
     /// A simulated NCT6796D-R EC space: 16 banks of 256 bytes, reached
@@ -923,6 +1047,9 @@ mod hw_tests {
     ///
     /// This is what `PortIo` bought: the bank cache, the BIOS hand-back and
     /// the out-of-range guard can now be exercised without a kernel driver.
+    /// `dead_reads` / `fail_writes` simulate a wedged bus / refused kernel
+    /// transaction, which is what the real `Driver` surfaces as
+    /// `None` / `Err` — the failure modes the register logic has to survive.
     struct FakeEc {
         banks: Arc<Mutex<HashMap<u8, [u8; 256]>>>,
         cur_bank: Arc<Mutex<Option<u8>>>,
@@ -930,6 +1057,10 @@ mod hw_tests {
         /// counts every real port operation, so a cache regression shows up
         /// as a number, not as a guess
         ops: Arc<AtomicUsize>,
+        /// when set, reads fail (checked read = None, plain read = 0)
+        dead_reads: Arc<AtomicBool>,
+        /// when set, writes are refused (Err)
+        fail_writes: Arc<AtomicBool>,
         base: u16,
     }
 
@@ -940,6 +1071,8 @@ mod hw_tests {
                 cur_bank: Arc::new(Mutex::new(None)),
                 idx_reg: Arc::new(Mutex::new(0)),
                 ops: Arc::new(AtomicUsize::new(0)),
+                dead_reads: Arc::new(AtomicBool::new(false)),
+                fail_writes: Arc::new(AtomicBool::new(false)),
                 base,
             }
         }
@@ -962,24 +1095,36 @@ mod hw_tests {
                 cur_bank: self.cur_bank.clone(),
                 idx_reg: self.idx_reg.clone(),
                 ops: self.ops.clone(),
+                dead_reads: self.dead_reads.clone(),
+                fail_writes: self.fail_writes.clone(),
                 base: self.base,
             }
         }
     }
 
     impl PortIo for FakeEc {
-        fn read_io_port(&self, port: u16) -> u8 {
+        fn read_io_port_checked(&self, port: u16) -> Option<u8> {
+            if self.dead_reads.load(std::sync::atomic::Ordering::Relaxed) {
+                return None;
+            }
             self.ops.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             if port == self.base + 6 {
                 let bank = *self.cur_bank.lock().unwrap();
                 let idx = *self.idx_reg.lock().unwrap();
                 let b = self.banks.lock().unwrap();
-                b.get(&bank.unwrap_or(0)).map(|p| p[idx as usize]).unwrap_or(0)
+                Some(
+                    b.get(&bank.unwrap_or(0))
+                        .map(|p| p[idx as usize])
+                        .unwrap_or(0),
+                )
             } else {
-                0
+                Some(0)
             }
         }
-        fn write_io_port(&self, port: u16, value: u8) {
+        fn write_io_port(&self, port: u16, value: u8) -> Result<(), String> {
+            if self.fail_writes.load(std::sync::atomic::Ordering::Relaxed) {
+                return Err("fake write refused".into());
+            }
             self.ops.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             if port == self.base + 5 {
                 *self.idx_reg.lock().unwrap() = value;
@@ -993,6 +1138,7 @@ mod hw_tests {
                     b.entry(bank.unwrap_or(0)).or_insert([0; 256])[idx as usize] = value;
                 }
             }
+            Ok(())
         }
     }
 
@@ -1016,6 +1162,7 @@ mod hw_tests {
             port: base,
             spec: &SP_6796DR,
             initial: std::sync::Mutex::new(std::array::from_fn(|_| None)),
+            originals_loaded: std::sync::Once::new(),
             io: std::sync::Arc::new(std::sync::Mutex::new(())),
             slow: Default::default(),
             originals: path,
@@ -1034,7 +1181,7 @@ mod hw_tests {
         let mut bank = None;
         let a = nct.read_reg_cached(0x073, &mut bank);
         let b = nct.read_reg_cached(0x075, &mut bank);
-        assert_eq!((a, b), (60, 70), "both registers must read back");
+        assert_eq!((a, b), (Some(60), Some(70)), "both registers must read back");
         // 2 reads x (idx + data) + 1 bank select (idx + data) = 6
         let used = ec.ops.load(std::sync::atomic::Ordering::Relaxed) - ops_before;
         assert_eq!(used, 6, "one bank switch for two reads in the same bank: {used}");
@@ -1048,8 +1195,8 @@ mod hw_tests {
         ec.set(0x4B0, 12); // bank 4
         let nct = nct_on(ec.clone(), 0x290);
         let mut bank = None;
-        assert_eq!(nct.read_reg_cached(0x073, &mut bank), 60);
-        assert_eq!(nct.read_reg_cached(0x4B0, &mut bank), 12);
+        assert_eq!(nct.read_reg_cached(0x073, &mut bank), Some(60));
+        assert_eq!(nct.read_reg_cached(0x4B0, &mut bank), Some(12));
     }
 
     /// The safety property that matters most: a channel above the chip's fan
@@ -1075,6 +1222,7 @@ mod hw_tests {
             port: 0x290,
             spec: &SP_6779D,
             initial: std::sync::Mutex::new(std::array::from_fn(|_| None)),
+            originals_loaded: std::sync::Once::new(),
             io: std::sync::Arc::new(std::sync::Mutex::new(())),
             slow: Default::default(),
             originals: std::path::PathBuf::new(),
@@ -1127,5 +1275,201 @@ mod hw_tests {
         assert!(!nct.restore_auto(0));
         assert_eq!(ec.get(FAM_MODE[0]), 0x81);
         assert_eq!(ec.get(FAM_CMD[0]), 0x33);
+    }
+
+    // ---------- dead reads (B1) ----------
+
+    /// A wedged bus (every transaction fails) must not look like a bundle of
+    /// 0 °C readings: no temperatures may reach the control loop, or the
+    /// curve would steer from fiction and the safe-duty fallback would never
+    /// know anything was wrong.
+    #[test]
+    fn dead_transactions_produce_no_temperatures() {
+        let ec = FakeEc::new(0x290);
+        // route every slot to a real probe with plausible values underneath
+        ec.set(0x100, 1); // SYSTIN
+        ec.set(0x073, 45);
+        let nct = nct_on(ec, 0x290);
+        assert_eq!(nct.read_temps().len(), 1, "healthy bus: one reading");
+
+        // simulate the driver/backend dying
+        nct.driver.dead_reads.store(true, std::sync::atomic::Ordering::Relaxed);
+        assert!(
+            nct.read_temps().is_empty(),
+            "a failed transaction is not a temperature"
+        );
+    }
+
+    /// All-ones registers (idle bus) decode to -1.0/-0.5 °C, which sits inside
+    /// the LHM range check; they must be discarded as untrusted all the same.
+    #[test]
+    fn all_ones_registers_are_not_a_temperature() {
+        let ec = FakeEc::new(0x290);
+        for (reg, half, _bit, src) in TEMPS_8 {
+            ec.set(reg, 0xFF);
+            if half != 0 {
+                ec.set(half, 0xFF);
+            }
+            ec.set(src, 0xFF); // 0xFF & 0x1F = 31 = "VIRTUAL" route
+        }
+        let nct = nct_on(ec, 0x290);
+        let r = nct.read_all(false);
+        assert!(r.temps.is_empty(), "0xFF bytes must not reach the control list");
+        assert!(
+            r.detailed_temps.iter().all(|t| t.floating),
+            "every 0xFF slot is shown as floating: {:?}",
+            r.detailed_temps
+        );
+    }
+
+    /// All-zero registers: routes resolve to nothing (source 0 is reserved),
+    /// so nothing reaches the control loop — and a 0 °C value never masquerades
+    /// as a real reading.
+    #[test]
+    fn all_zero_registers_produce_no_temperatures() {
+        let ec = FakeEc::new(0x290);
+        for (reg, half, _bit, src) in TEMPS_8 {
+            ec.set(reg, 0x00);
+            if half != 0 {
+                ec.set(half, 0x00);
+            }
+            ec.set(src, 0x00);
+        }
+        let nct = nct_on(ec, 0x290);
+        assert!(nct.read_temps().is_empty());
+    }
+
+    /// CPU-side probes have a physical floor at 0 °C: a PECI reading of 0.0 °C
+    /// (the classic dead-EC pattern) must be discarded, while a realistic one
+    /// passes — and an ambient probe at 0.0 °C stays valid (cold rooms exist).
+    #[test]
+    fn cpu_probes_reject_freezing_readings_ambient_does_not() {
+        let ec = FakeEc::new(0x290);
+        ec.set(0x100, 16); // slot 0 -> PECI_0 (CPU)
+        ec.set(0x300, 1); // slot 2 -> SYSTIN (ambient)
+        ec.set(0x073, 0); // PECI reads 0.0 °C
+        ec.set(0x077, 0); // SYSTIN reads 0.0 °C
+        let nct = nct_on(ec, 0x290);
+        let temps = nct.read_temps();
+        assert!(
+            !temps.iter().any(|(n, _)| n.starts_with("PECI")),
+            "a 0 °C CPU reading is dead, not cold: {temps:?}"
+        );
+        assert!(
+            temps.iter().any(|(n, t)| n == "SYSTIN" && *t == 0.0),
+            "an ambient probe may legitimately read 0 °C: {temps:?}"
+        );
+    }
+
+    /// A dead read must not poison the route cache: the old code cached the
+    /// source resolved from a failed transaction (0xFF -> "VIRTUAL") for the
+    /// whole process life, so the slot never recovered even after the bus did.
+    #[test]
+    fn a_failed_route_read_is_not_cached() {
+        let ec = FakeEc::new(0x290);
+        ec.set(0x073, 50);
+        let nct = nct_on(ec.clone(), 0x290);
+        nct.driver.dead_reads.store(true, std::sync::atomic::Ordering::Relaxed);
+        assert!(nct.read_temps().is_empty(), "bus dead: nothing");
+        // bus revives, slot routed to PECI
+        nct.driver.dead_reads.store(false, std::sync::atomic::Ordering::Relaxed);
+        ec.set(0x100, 16);
+        let temps = nct.read_temps();
+        assert_eq!(temps, vec![("PECI_0 (CPU)".to_string(), 50.0)]);
+    }
+
+    /// A genuinely VIRTUAL-routed slot still resolves and reports — the 0xFF
+    /// route byte is only "dead" when the transaction itself failed.
+    #[test]
+    fn a_real_virtual_route_still_reports() {
+        let ec = FakeEc::new(0x290);
+        ec.set(0x100, 31); // VIRTUAL route, written by the BIOS
+        ec.set(0x073, 42);
+        let nct = nct_on(ec, 0x290);
+        assert_eq!(
+            nct.read_temps(),
+            vec![("VIRTUAL".to_string(), 42.0)]
+        );
+    }
+
+    // ---------- write failures (B4) ----------
+
+    /// A refused register write must bubble out of `set_duty_pct` — the
+    /// control loop counts these failures and engages the safe fallback;
+    /// swallowing them here would leave the fan uncontrolled in silence.
+    #[test]
+    fn set_duty_pct_reports_refused_writes() {
+        let ec = FakeEc::new(0x290);
+        let nct = nct_on(ec, 0x290);
+        assert!(nct.set_duty_pct(0, 50.0).is_ok());
+        nct.driver
+            .fail_writes
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        let err = nct.set_duty_pct(0, 50.0).unwrap_err();
+        assert!(!err.is_empty());
+    }
+
+    /// A failed `restore_auto` must keep the captured originals: the channel
+    /// is still in software mode, and a later attempt has to try again with
+    /// the BIOS values instead of finding nothing to restore.
+    #[test]
+    fn failed_restore_keeps_the_captured_originals() {
+        let ec = FakeEc::new(0x290);
+        ec.set(FAM_MODE[0], 0x81);
+        ec.set(FAM_CMD[0], 0x33);
+        let nct = nct_on(ec.clone(), 0x290);
+        assert!(nct.set_control_raw(0, 200).is_ok());
+        nct.driver
+            .fail_writes
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        assert!(!nct.restore_auto(0), "refused writes: not restored");
+        // writes work again: the originals are still there, the retry succeeds
+        nct.driver
+            .fail_writes
+            .store(false, std::sync::atomic::Ordering::Relaxed);
+        assert!(nct.restore_auto(0));
+        assert_eq!(ec.get(FAM_MODE[0]), 0x81);
+        assert_eq!(ec.get(FAM_CMD[0]), 0x33);
+    }
+
+    // ---------- originals sidecar cache (B2) ----------
+
+    /// The sidecar is read exactly once per instance. Rewriting the file after
+    /// the first load must not change what a later capture or restore uses —
+    /// otherwise every duty write would be a disk read, and a file rewritten
+    /// mid-session could silently swap the "BIOS originals".
+    #[test]
+    fn originals_sidecar_is_read_once_per_instance() {
+        let ec = FakeEc::new(0x290);
+        ec.set(FAM_MODE[0], 0x81);
+        ec.set(FAM_CMD[0], 0x33);
+        let nct = nct_on(ec.clone(), 0x290);
+
+        // seed the sidecar as an earlier process of this boot would have left it
+        let path = nct.originals_path();
+        let mut orig = vec![None; FAN_COUNT];
+        orig[0] = Some((0x81, 0x33));
+        std::fs::write(&path, serde_json::to_string(&OriginalsFile { boot: boot_stamp(), orig }).unwrap()).unwrap();
+
+        assert!(nct.set_control_raw(0, 200).is_ok());
+        assert!(nct.restore_auto(0), "sidecar originals must restore ch0");
+        assert_eq!(ec.get(FAM_CMD[0]), 0x33);
+
+        // rewrite the sidecar with different same-boot originals: after the
+        // first load these must be ignored
+        let mut orig2 = vec![None; FAN_COUNT];
+        orig2[1] = Some((0x55, 0x77));
+        std::fs::write(&path, serde_json::to_string(&OriginalsFile { boot: boot_stamp(), orig: orig2 }).unwrap()).unwrap();
+
+        // ch1 was never captured before: live registers (0, 0) are the truth,
+        // and the freshly written (0x55, 0x77) must stay unused
+        assert!(nct.set_control_raw(1, 100).is_ok());
+        assert!(nct.restore_auto(1));
+        assert_eq!(
+            ec.get(FAM_MODE[1]),
+            0,
+            "the rewritten sidecar must not leak into a later capture"
+        );
+        let _ = std::fs::remove_file(&path);
     }
 }

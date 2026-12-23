@@ -34,8 +34,60 @@ const DIGCF_DEVICEINTERFACE: u32 = 0x10;
 
 /// `USB\VID_0CF2` — the vendor id the controller enumerates with.
 pub const VENDOR_ID: u16 = 0x0cf2;
-/// Product ids seen on Maxsun boards (0x7750 on this one).
+/// Product ids seen on Maxsun boards — the same list the reference plugin
+/// enumerates (`refs/vendor/Maxsun_ENE_Chip_6k7750.js`: `ProductId()`).
 pub const PRODUCT_IDS: [u16; 2] = [0x7750, 0x7758];
+
+/// How long one control transfer may take before it is cancelled. The
+/// reference implementation allows 1000 ms per packet; a firmware that never
+/// answers must not wedge the render thread forever.
+pub const TRANSFER_TIMEOUT_MS: u32 = 1000;
+
+const ERROR_IO_PENDING: u32 = 997;
+/// ERROR_ACCESS_DENIED — the WinUSB interface is claimed (one handle per
+/// interface), almost always by the GUI process.
+const ERROR_ACCESS_DENIED: u32 = 5;
+/// ERROR_SHARING_VIOLATION — same meaning as access denied for an open.
+const ERROR_SHARING_VIOLATION: u32 = 32;
+/// ERROR_SEM_TIMEOUT — used here as the "transfer timed out" code; it is what
+/// the USB stack usually surfaces for a stalled endpoint.
+const ERROR_SEM_TIMEOUT: u32 = 121;
+const WAIT_TIMEOUT: u32 = 0x102;
+const WAIT_FAILED: u32 = u32::MAX;
+
+/// Why a device open failed, keeping the Win32 code next to the human text so
+/// callers can react to "in use" without matching message strings (which only
+/// work on a Chinese-locale Windows — `contains("拒绝访问")` breaks elsewhere).
+#[derive(Debug, Clone)]
+pub struct OpenError {
+    pub message: String,
+    /// Win32 error code when the failure came from a Win32 call.
+    pub code: Option<u32>,
+}
+
+impl OpenError {
+    /// A failure that has no Win32 code behind it (not found, wrong device…).
+    pub fn msg(message: impl Into<String>) -> Self {
+        Self { message: message.into(), code: None }
+    }
+    /// A failure from a Win32 call: the code travels with the message.
+    pub fn win32(message: impl Into<String>, code: u32) -> Self {
+        Self { message: message.into(), code: Some(code) }
+    }
+    /// Another process holds the single WinUSB handle for this interface, so
+    /// opening it fails with access denied or a sharing violation.
+    pub fn is_busy(&self) -> bool {
+        matches!(self.code, Some(ERROR_ACCESS_DENIED) | Some(ERROR_SHARING_VIOLATION))
+    }
+}
+
+impl std::fmt::Display for OpenError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for OpenError {}
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -84,6 +136,19 @@ struct WinusbSetupPacket {
     length: u16,
 }
 
+/// The Windows OVERLAPPED: `Offset`/`OffsetHigh` is a union with `Pointer`,
+/// same size and alignment either way, which the assert below pins down.
+#[repr(C)]
+struct Overlapped {
+    internal: usize,
+    internal_high: usize,
+    offset: u32,
+    offset_high: u32,
+    /// Win32 names this field `hEvent`.
+    h_event: Handle,
+}
+const _: () = assert!(std::mem::size_of::<Overlapped>() == 4 * std::mem::size_of::<usize>());
+
 #[link(name = "kernel32")]
 extern "system" {
     fn CreateFileW(
@@ -97,6 +162,20 @@ extern "system" {
     ) -> Handle;
     fn CloseHandle(h: Handle) -> i32;
     fn GetLastError() -> u32;
+    fn CreateEventW(
+        sa: *mut c_void,
+        manual_reset: i32,
+        initial_state: i32,
+        name: *const u16,
+    ) -> Handle;
+    fn WaitForSingleObject(handle: Handle, milliseconds: u32) -> u32;
+    fn GetOverlappedResult(
+        file: Handle,
+        overlapped: *mut c_void,
+        transferred: *mut u32,
+        wait: i32,
+    ) -> i32;
+    fn CancelIoEx(file: Handle, overlapped: *mut c_void) -> i32;
 }
 
 #[link(name = "winusb")]
@@ -111,6 +190,9 @@ extern "system" {
         transferred: *mut u32,
         overlapped: *mut c_void,
     ) -> i32;
+    /// Cancels everything still queued on one pipe; pipe 0 is the default
+    /// (control) pipe.
+    fn WinUsb_AbortPipe(interface: Handle, pipe: u8) -> i32;
 }
 
 #[link(name = "setupapi")]
@@ -141,6 +223,15 @@ extern "system" {
 
 fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+/// The product id a device-interface path carries (`...&pid_7750&...`), or
+/// `None` when the path does not name one in four hex digits. Pure so the
+/// whitelist rule is testable without hardware.
+fn pid_from_path(path: &str) -> Option<u16> {
+    let lower = path.to_ascii_lowercase();
+    let at = lower.find("pid_")? + 4;
+    u16::from_str_radix(lower.get(at..at + 4)?, 16).ok()
 }
 
 /// Symbolic paths of every present function registered under `guid`.
@@ -212,26 +303,41 @@ pub struct Device {
 impl Device {
     /// Find the controller and open it. `Err` carries a human-readable reason
     /// (no controller present / access denied / driver mismatch).
-    pub fn open() -> Result<Device, String> {
+    pub fn open() -> Result<Device, OpenError> {
         let mut paths = interface_paths(&GUID_IFACE_A);
         for p in interface_paths(&GUID_IFACE_B) {
             if !paths.contains(&p) {
                 paths.push(p);
             }
         }
-        let path = paths.into_iter().next().ok_or_else(|| {
-            "没找到 ARGB 控制器（VID_0CF2 / PID_7750）——设备不在或驱动没起来".to_string()
-        })?;
+        let path = paths
+            .into_iter()
+            .next()
+            .ok_or_else(|| OpenError::msg("没找到 ARGB 控制器（VID_0CF2 / PID_7750）——设备不在或驱动没起来"))?;
         Device::open_path(&path)
     }
 
-    pub fn open_path(path: &str) -> Result<Device, String> {
+    pub fn open_path(path: &str) -> Result<Device, OpenError> {
         // The path identifies the function; the vendor/product check keeps a
-        // wrong device from being poked if the GUID ever collides.
+        // wrong device from being poked if the GUID ever collides. The product
+        // ids are the ones the reference plugin enumerates (7750 / 7758).
         let lower = path.to_ascii_lowercase();
         let wanted_vid = format!("vid_{VENDOR_ID:04x}");
         if !lower.contains(&wanted_vid) {
-            return Err(format!("{path} 不是 ARGB 控制器（缺少 {wanted_vid}）"));
+            return Err(OpenError::msg(format!("{path} 不是 ARGB 控制器（缺少 {wanted_vid}）")));
+        }
+        let pid = pid_from_path(path).ok_or_else(|| {
+            OpenError::msg(format!("{path} 不是 ARGB 控制器（路径里没有 PID）"))
+        })?;
+        if !PRODUCT_IDS.contains(&pid) {
+            let wanted = PRODUCT_IDS
+                .iter()
+                .map(|p| format!("PID_{p:04X}"))
+                .collect::<Vec<_>>()
+                .join(" / ");
+            return Err(OpenError::msg(format!(
+                "{path} 不是已知 ARGB 控制器（{wanted} 之一才行，实际 PID_{pid:04X}）"
+            )));
         }
         unsafe {
             let handle = CreateFileW(
@@ -245,17 +351,23 @@ impl Device {
             );
             if handle as isize == INVALID_HANDLE_VALUE {
                 let e = GetLastError();
-                return Err(match e {
-                    5 => format!("打不开 ARGB 控制器：拒绝访问（Win32 {e}）"),
-                    _ => format!("CreateFile 失败（Win32 {e}）"),
-                });
+                return Err(OpenError::win32(
+                    match e {
+                        ERROR_ACCESS_DENIED => format!("打不开 ARGB 控制器：拒绝访问（Win32 {e}）"),
+                        _ => format!("CreateFile 失败（Win32 {e}）"),
+                    },
+                    e,
+                ));
             }
             let mut iface: Handle = std::ptr::null_mut();
             if WinUsb_Initialize(handle, &mut iface) == 0 {
                 let e = GetLastError();
                 CloseHandle(handle);
-                return Err(format!(
-                    "WinUsb_Initialize 失败（Win32 {e}）——句柄必须带 FILE_FLAG_OVERLAPPED，且该接口要由 WinUSB 驱动接管"
+                return Err(OpenError::win32(
+                    format!(
+                        "WinUsb_Initialize 失败（Win32 {e}）——句柄必须带 FILE_FLAG_OVERLAPPED，且该接口要由 WinUSB 驱动接管"
+                    ),
+                    e,
                 ));
             }
             Ok(Device { handle, iface, path: path.to_string() })
@@ -268,7 +380,24 @@ impl Device {
 
     /// One vendor control transfer: `write` selects direction, `reg` is the
     /// register carried in `wIndex`.
+    ///
+    /// The transfer is issued with an OVERLAPPED and bounded by
+    /// [`TRANSFER_TIMEOUT_MS`]. With a NULL overlapped `WinUsb_ControlTransfer`
+    /// runs synchronously and has no timeout parameter at all, so a firmware
+    /// that stops answering used to block the calling thread forever — and the
+    /// `PIPE_TRANSFER_TIMEOUT` policy cannot help here because its documented
+    /// applicability is bulk/interrupt pipes only, not the control endpoint.
+    /// On timeout the request is cancelled (`CancelIoEx` for this exact
+    /// overlapped, `WinUsb_AbortPipe` for anything still queued on the default
+    /// pipe) so the next transfer can start clean.
     fn transfer(&self, write: bool, reg: u16, data: &mut [u8]) -> Result<usize, u32> {
+        let event = unsafe { CreateEventW(std::ptr::null_mut(), 1, 0, std::ptr::null()) };
+        if event as isize == INVALID_HANDLE_VALUE {
+            return Err(unsafe { GetLastError() });
+        }
+        let mut ov =
+            Overlapped { internal: 0, internal_high: 0, offset: 0, offset_high: 0, h_event: event };
+        let ov_ptr = &mut ov as *mut Overlapped as *mut c_void;
         let setup = WinusbSetupPacket {
             request_type: if write { 0x40 } else { 0xC0 },
             request: if write { 0x80 } else { 0x81 },
@@ -276,18 +405,52 @@ impl Device {
             index: reg,
             length: data.len() as u16,
         };
-        let mut transferred = 0u32;
+        // The byte count is read back through GetOverlappedResult, which is
+        // valid for both completions. A real pointer is still handed to the
+        // call: `Transferred` is documented optional for asynchronous calls,
+        // and passing one costs nothing and cannot be wrong for a transfer
+        // that completes synchronously.
+        let mut reported = 0u32;
         let ok = unsafe {
             WinUsb_ControlTransfer(
                 self.iface,
                 setup,
                 data.as_mut_ptr(),
                 data.len() as u32,
-                &mut transferred,
-                std::ptr::null_mut(),
+                &mut reported,
+                ov_ptr,
             )
         };
         if ok == 0 {
+            let e = unsafe { GetLastError() };
+            if e != ERROR_IO_PENDING {
+                unsafe { CloseHandle(event) };
+                return Err(e);
+            }
+            let wait = unsafe { WaitForSingleObject(event, TRANSFER_TIMEOUT_MS) };
+            if wait == WAIT_TIMEOUT {
+                // Both cancels are best-effort; the reap below is what makes
+                // it safe to close the event while a request was outstanding.
+                unsafe {
+                    let _ = CancelIoEx(self.handle, ov_ptr);
+                    let _ = WinUsb_AbortPipe(self.iface, 0);
+                    let mut got = 0u32;
+                    let _ = GetOverlappedResult(self.handle, ov_ptr, &mut got, 1);
+                    CloseHandle(event);
+                }
+                return Err(ERROR_SEM_TIMEOUT);
+            }
+            if wait == WAIT_FAILED {
+                let e = unsafe { GetLastError() };
+                unsafe { CloseHandle(event) };
+                return Err(e);
+            }
+        }
+        let mut transferred = 0u32;
+        let done =
+            unsafe { GetOverlappedResult(self.handle, ov_ptr, &mut transferred, 1) };
+        unsafe { CloseHandle(event) };
+        if done == 0 {
             Err(unsafe { GetLastError() })
         } else {
             Ok(transferred as usize)
@@ -333,3 +496,39 @@ impl Drop for Device {
 // the only thing this assertion adds over the raw pointer is the ability to
 // hold it in a `Mutex<Option<RgbEngine>>` shared with the render thread.
 unsafe impl Send for Device {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pid_is_read_from_the_device_path() {
+        let p = r"\\?\usb#vid_0cf2&pid_7750&mi_00#6&2c4afbc6&0&0000#{6987b675-8cbc-4bd3-a557-c627cea223dc}";
+        assert_eq!(pid_from_path(p), Some(0x7750));
+        let upper = r"\\?\usb#VID_0CF2&PID_7758&MI_00#6&2c4afbc6&0&0000#{DEE824EF-729B-4A0E-9C14-B7117D33A817}";
+        assert_eq!(pid_from_path(upper), Some(0x7758));
+    }
+
+    #[test]
+    fn pid_is_none_for_paths_without_one() {
+        assert_eq!(pid_from_path(r"\\?\hid#abc"), None);
+        assert_eq!(pid_from_path(r"\\?\usb#vid_0cf2&pid_zzzz"), None);
+        // a pid cut short by the end of the path must not panic
+        assert_eq!(pid_from_path(r"\\?\usb#pid_77"), None);
+    }
+
+    #[test]
+    fn open_error_busy_matches_codes_not_text() {
+        // locale-independent: the code decides, never the message text
+        assert!(OpenError::win32("打不开", ERROR_ACCESS_DENIED).is_busy());
+        assert!(OpenError::win32("打不开", ERROR_SHARING_VIOLATION).is_busy());
+        assert!(!OpenError::win32("CreateFile 失败", 2).is_busy());
+        assert!(!OpenError::msg("没找到").is_busy());
+    }
+
+    #[test]
+    fn open_error_displays_the_message_only() {
+        let e = OpenError::win32("打不开（Win32 5）", 5);
+        assert_eq!(e.to_string(), "打不开（Win32 5）");
+    }
+}
