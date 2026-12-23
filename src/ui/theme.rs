@@ -96,6 +96,19 @@ impl Tokens {
             self.fg_soft
         }
     }
+
+    /// Trace colour for CPU power in the history plot. Full ink keeps it off
+    /// the accent (CPU temperature) and the soft grey (hottest drive) without
+    /// introducing a fifth hue into the monochrome system.
+    pub fn power_color(&self) -> Color32 {
+        self.fg
+    }
+
+    /// Trace colour for GPU power: the dim divider grey, quiet enough not to
+    /// compete with the temperature traces but still legible on `well`.
+    pub fn gpu_power_color(&self) -> Color32 {
+        self.line_dim
+    }
 }
 
 // --- the ten palettes (RhinE tokens.json, verbatim) ------------------------
@@ -394,6 +407,80 @@ pub fn body(size: f32) -> FontId {
     Weight::Regular.font(size)
 }
 
+/// Did [`install_fonts`] find a usable CJK face? The capability card and the
+/// startup log read this instead of probing the filesystem again.
+static CJK_FONT_FOUND: AtomicBool = AtomicBool::new(false);
+/// The face that was loaded (file stem), for the appearance/capability panels.
+static CJK_FONT_NAME: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+/// Whether a CJK fallback face was found on the last [`install_fonts`] call.
+pub fn cjk_font_found() -> bool {
+    CJK_FONT_FOUND.load(Ordering::Relaxed)
+}
+
+/// Name of the loaded CJK face (e.g. `"msyh.ttc"`), `None` when none was found.
+pub fn cjk_font_name() -> Option<String> {
+    CJK_FONT_NAME.lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
+/// Preferred CJK faces, in order: Microsoft YaHei (Simplified + Bold), SimHei,
+/// SimSun, DengXian, Microsoft JhengHei (Traditional), then Noto Sans CJK.
+const CJK_CANDIDATES: [&str; 8] = [
+    "msyh.ttc",
+    "msyhbd.ttc",
+    "simhei.ttf",
+    "simsun.ttc",
+    "Deng.ttf",
+    "msjh.ttc",
+    "NotoSansCJKsc-Regular.otf",
+    "NotoSansCJK-Regular.ttc",
+];
+
+/// Directories a portable/system CJK face may live in: `%WINDIR%\Fonts`,
+/// `%LOCALAPPDATA%\Microsoft\Windows\Fonts`, and a `fonts/` folder next to the
+/// executable (for portable installs).
+fn cjk_font_dirs() -> Vec<std::path::PathBuf> {
+    let mut dirs = Vec::new();
+    let windir = std::env::var_os("WINDIR")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::path::PathBuf::from("C:\\Windows"));
+    dirs.push(windir.join("Fonts"));
+    if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+        dirs.push(
+            std::path::PathBuf::from(local)
+                .join("Microsoft")
+                .join("Windows")
+                .join("Fonts"),
+        );
+    }
+    if let Some(exe_dir) = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|d| d.to_path_buf()))
+    {
+        dirs.push(exe_dir.join("fonts"));
+    }
+    dirs
+}
+
+/// Find the first readable CJK face among `dirs`, honouring candidate priority
+/// (not directory priority) so a portable copy never loses to a lower-priority
+/// system font.
+fn find_cjk_font_in_dirs(dirs: &[std::path::PathBuf]) -> Option<(Vec<u8>, String)> {
+    for cand in CJK_CANDIDATES {
+        for dir in dirs {
+            let path = dir.join(cand);
+            if let Ok(bytes) = std::fs::read(&path) {
+                return Some((bytes, cand.to_string()));
+            }
+        }
+    }
+    None
+}
+
+fn find_cjk_font() -> Option<(Vec<u8>, String)> {
+    find_cjk_font_in_dirs(&cjk_font_dirs())
+}
+
 /// Register the embedded Geist Mono faces plus a system CJK fallback, then
 /// point *both* `Proportional` and `Monospace` at Geist so nothing can escape
 /// into a proportional face by accident.
@@ -419,13 +506,15 @@ pub fn install_fonts(ctx: &egui::Context) {
 
     // CJK: Geist Mono covers Latin/Greek/Cyrillic but not Han. Read a system
     // face at runtime (zero binary cost, and it follows the user's OS).
-    let cjk = ["C:\\Windows\\Fonts\\msyh.ttc", "C:\\Windows\\Fonts\\simhei.ttf"]
-        .iter()
-        .find_map(|p| std::fs::read(p).ok().map(|b| (*p, b)));
-    let cjk_name = cjk.as_ref().map(|(p, bytes)| {
+    let cjk = find_cjk_font();
+    CJK_FONT_FOUND.store(cjk.is_some(), Ordering::Relaxed);
+    {
+        let mut g = CJK_FONT_NAME.lock().unwrap_or_else(|e| e.into_inner());
+        *g = cjk.as_ref().map(|(_, name)| name.clone());
+    }
+    let cjk_name = cjk.map(|(bytes, _)| {
         let name = "cjk".to_owned();
-        fonts.font_data.insert(name.clone(), egui::FontData::from_owned(bytes.clone()).into());
-        let _ = p;
+        fonts.font_data.insert(name.clone(), egui::FontData::from_owned(bytes).into());
         name
     });
 
@@ -1430,5 +1519,55 @@ mod tests {
         assert_eq!(tk.temp_color(70.0), tk.warn);
         assert_eq!(tk.temp_color(95.0), tk.hot);
         assert_ne!(tk.temp_color(30.0), tk.temp_color(50.0), "warm step must differ from ambient");
+    }
+
+    #[test]
+    fn cjk_font_search_follows_candidate_priority_and_dirs() {
+        let base = std::env::temp_dir().join(format!(
+            "fan-tune-font-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let dir_a = base.join("a");
+        let dir_b = base.join("b");
+        std::fs::create_dir_all(&dir_a).unwrap();
+        std::fs::create_dir_all(&dir_b).unwrap();
+        // lower-priority face in dir a, higher-priority face in dir b: the
+        // candidate order must win over directory order
+        std::fs::write(dir_a.join("simhei.ttf"), b"a").unwrap();
+        std::fs::write(dir_b.join("msyh.ttc"), b"b").unwrap();
+        let dirs = vec![dir_a.clone(), dir_b.clone()];
+        let found = find_cjk_font_in_dirs(&dirs).expect("a face must be found");
+        assert_eq!(found.1, "msyh.ttc", "msyh outranks simhei regardless of dir order");
+        assert_eq!(found.0, b"b");
+
+        // without msyh the next candidate in order wins
+        std::fs::remove_file(dir_b.join("msyh.ttc")).unwrap();
+        assert_eq!(find_cjk_font_in_dirs(&dirs).unwrap().1, "simhei.ttf");
+
+        // extra candidates are honoured (Deng.ttf / NotoSansCJK...)
+        std::fs::remove_file(dir_a.join("simhei.ttf")).unwrap();
+        std::fs::write(dir_a.join("Deng.ttf"), b"d").unwrap();
+        assert_eq!(find_cjk_font_in_dirs(&dirs).unwrap().1, "Deng.ttf");
+
+        // no candidates at all -> None (the UI logs a single warning instead
+        // of panicking)
+        let empty = vec![base.join("missing")];
+        assert!(find_cjk_font_in_dirs(&empty).is_none());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn power_traces_keep_distinct_semantic_colors() {
+        let tk = ARCHIVE_DARK;
+        // the history chart already uses accent (CPU temp), fg_soft (drive
+        // temp) and mark (duty); power traces must not collide with them
+        assert_eq!(tk.power_color(), tk.fg);
+        assert_eq!(tk.gpu_power_color(), tk.line_dim);
+        assert_ne!(tk.power_color(), tk.accent);
+        assert_ne!(tk.power_color(), tk.fg_soft);
+        assert_ne!(tk.gpu_power_color(), tk.accent);
+        assert_ne!(tk.gpu_power_color(), tk.fg_soft);
+        assert_ne!(tk.gpu_power_color(), tk.power_color());
     }
 }

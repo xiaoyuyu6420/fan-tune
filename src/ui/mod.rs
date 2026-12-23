@@ -13,11 +13,16 @@ use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use crate::config::{eval_curve, AppConfig, FanChannelConfig, FanMode, FanProfile, SourceCombine};
+use crate::algo::SAFE_DUTY;
+use crate::config::{eval_curve, AppConfig, DriverBackend, FanChannelConfig, FanMode, FanProfile, SourceCombine};
 use crate::control::{ControlPass, FULL_DUTY, PassInput, QUIET_DUTY};
+use crate::gpu::{GpuSample, GpuSource, GpuVendor};
 use crate::nct::{Nct, NctReading, FAN_COUNT};
+use crate::power::{self, CpuPower, EstimateInputs, PlatformEstimate, PowerSource, RamGen};
+use crate::smbios::{self, SystemFacts};
 use crate::telemetry::{Telemetry, TelemetrySnapshot};
 use fan_tune::rgb::{self, Diffusion, RgbEngine, RgbProfile, Shape, Strategy};
+use std::sync::OnceLock;
 
 // ---------- palette ----------
 //
@@ -52,6 +57,308 @@ fn build_alerts(temps: &[(String, f32)], nvme: &[(usize, f32)]) -> Vec<String> {
 fn any_alert(temps: &[(String, f32)], nvme: &[(usize, f32)]) -> bool {
     !build_alerts(temps, nvme).is_empty()
 }
+
+/// Banner lines for the control pass's per-channel health. Write failures come
+/// first: a fan whose duty writes are rejected is not under control at all,
+/// which outranks a dead source (whose safe duty is at least still being
+/// written). Pure so the ordering and wording are testable.
+fn channel_status_alerts(safe_channels: [bool; FAN_COUNT], write_failing: [bool; FAN_COUNT]) -> Vec<String> {
+    let mut out = Vec::new();
+    for i in 0..FAN_COUNT {
+        if write_failing[i] {
+            out.push(format!("通道 {i} 写入失败：风扇未受控制"));
+        }
+    }
+    for i in 0..FAN_COUNT {
+        if safe_channels[i] {
+            out.push(format!("通道 {i} 温度源失效 — 安全占空 {SAFE_DUTY:.0}%"));
+        }
+    }
+    out
+}
+
+/// Average duty across the channels that actually report one. Dividing by the
+/// full array length (the old formula) silently shrank the figure whenever a
+/// channel was `None` (not driven / no reading).
+fn average_duty(pcts: &[Option<f32>]) -> Option<f32> {
+    let (sum, n) = pcts
+        .iter()
+        .filter_map(|x| *x)
+        .fold((0.0f32, 0usize), |(s, n), v| (s + v, n + 1));
+    (n > 0).then_some(sum / n as f32)
+}
+
+/// Sum of the GPUs that actually report a whole-card power draw. `None` when
+/// no card answered — the caller must not present "0 W" as a measurement.
+fn gpu_power_total(gpus: &[GpuSample]) -> Option<f32> {
+    let (sum, any) = gpus.iter().fold((0.0f32, false), |(s, any), g| match g.power_w {
+        Some(w) if w.is_finite() && w >= 0.0 => (s + w, true),
+        _ => (s, any),
+    });
+    any.then_some(sum)
+}
+
+/// Measured power roll-up for the POWER block and the header instrument.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct PowerMeasured {
+    cpu_w: Option<f32>,
+    gpu_w: Option<f32>,
+    total_w: Option<f32>,
+}
+
+/// CPU package + GPU cards, each added only when measured. The total is
+/// `None` when neither side reported anything (so the UI shows "—", not 0 W).
+fn measured_power(cpu: &CpuPower, gpus: &[GpuSample]) -> PowerMeasured {
+    let cpu_w = cpu
+        .package_w
+        .filter(|w| w.is_finite() && *w >= 0.0);
+    let gpu_w = gpu_power_total(gpus);
+    let total_w = match (cpu_w, gpu_w) {
+        (None, None) => None,
+        (a, b) => Some(a.unwrap_or(0.0) + b.unwrap_or(0.0)),
+    };
+    PowerMeasured { cpu_w, gpu_w, total_w }
+}
+
+/// Read SMBIOS once per process: chassis/RAM facts never change while we run,
+/// and the read allocates the firmware-table buffer.
+fn system_facts() -> &'static SystemFacts {
+    static FACTS: OnceLock<SystemFacts> = OnceLock::new();
+    FACTS.get_or_init(smbios::read)
+}
+
+/// Rated max draw of an unrated drive, matching `power.rs`'s typical value.
+/// `estimate_platform` treats 0 as a real 0 W rating, so an absent rating must
+/// be filled here rather than skipped (which would also shift the list).
+const UNRATED_DRIVE_W: f32 = 3.0;
+
+/// Assemble the estimate inputs from live telemetry and SMBIOS facts. Pure:
+/// every field is a function of its arguments, which is what makes the cache
+/// key below comparable.
+/// RAM capacity for the estimate: live total when the OS reports one,
+/// otherwise the SMBIOS installed size.
+fn estimate_ram_gb(facts: &SystemFacts, sys: &SysInfo) -> f32 {
+    if sys.ram_total.is_finite() && sys.ram_total > 0.0 {
+        sys.ram_total
+    } else {
+        facts.installed_ram_gb
+    }
+}
+
+fn estimate_inputs(
+    facts: &SystemFacts,
+    sys: &SysInfo,
+    snap: &TelemetrySnapshot,
+    fan_count: usize,
+) -> EstimateInputs {
+    EstimateInputs {
+        dimm_count: (facts.dimm_count > 0).then_some(facts.dimm_count),
+        ram_gb: estimate_ram_gb(facts, sys),
+        // The SMBIOS parser does not expose the memory type; Unknown is the
+        // conservative midpoint coefficient rather than a guess.
+        ram_gen: RamGen::Unknown,
+        drive_count: snap.drive_infos.len() as u32,
+        drive_rated_max_w: snap
+            .drive_infos
+            .iter()
+            .map(|d| d.rated_max_power_w.unwrap_or(UNRATED_DRIVE_W))
+            .collect(),
+        fan_count: fan_count as u32,
+        cpu_package_w: snap.cpu_power.package_w.unwrap_or(0.0),
+        gpu_w: gpu_power_total(&snap.gpu_samples).unwrap_or(0.0),
+        has_discrete_gpu: snap
+            .gpu_samples
+            .iter()
+            .any(|g| g.vendor != GpuVendor::Unknown),
+        is_laptop: facts.is_portable(),
+    }
+}
+
+/// Everything that changes the estimate, folded into comparable numeric bits
+/// plus the CPU power stamp. Built from the raw sources without allocating, so
+/// a cache hit costs no `Vec` at all; only a miss calls `estimate_inputs` and
+/// `estimate_platform`.
+#[derive(Clone, Debug, PartialEq)]
+struct PowerEstimateKey {
+    cpu_power_at: Option<Instant>,
+    cpu_w: u32,
+    gpu_w: u32,
+    dimm_count: u32,
+    ram_gb: u32,
+    ram_gen: u8,
+    drive_count: u32,
+    /// Sum + rotated XOR of every drive rating's bits: order-independent
+    /// (estimate_platform only sums them) and catches additions/changes.
+    drive_w_sum: u64,
+    drive_w_xor: u64,
+    fan_count: u32,
+    has_discrete_gpu: bool,
+    is_laptop: bool,
+}
+
+fn power_estimate_key(
+    facts: &SystemFacts,
+    sys: &SysInfo,
+    snap: &TelemetrySnapshot,
+    fan_count: usize,
+    cpu_power_at: Option<Instant>,
+) -> PowerEstimateKey {
+    let mut drive_w_sum = 0u64;
+    let mut drive_w_xor = 0u64;
+    for d in &snap.drive_infos {
+        let bits = d.rated_max_power_w.unwrap_or(UNRATED_DRIVE_W).to_bits() as u64;
+        drive_w_sum = drive_w_sum.wrapping_add(bits);
+        drive_w_xor ^= bits.rotate_left(17);
+    }
+    PowerEstimateKey {
+        cpu_power_at,
+        cpu_w: snap.cpu_power.package_w.unwrap_or(0.0).to_bits(),
+        gpu_w: gpu_power_total(&snap.gpu_samples).unwrap_or(0.0).to_bits(),
+        dimm_count: if facts.dimm_count > 0 { facts.dimm_count } else { 0 },
+        ram_gb: estimate_ram_gb(facts, sys).to_bits(),
+        // RamGen::Unknown — see estimate_inputs.
+        ram_gen: 2,
+        drive_count: snap.drive_infos.len() as u32,
+        drive_w_sum,
+        drive_w_xor,
+        fan_count: fan_count as u32,
+        has_discrete_gpu: snap
+            .gpu_samples
+            .iter()
+            .any(|g| g.vendor != GpuVendor::Unknown),
+        is_laptop: facts.is_portable(),
+    }
+}
+
+#[derive(Clone)]
+struct PowerEstimateCache {
+    key: PowerEstimateKey,
+    out: PlatformEstimate,
+}
+
+fn power_source_label(s: PowerSource) -> &'static str {
+    match s {
+        PowerSource::IntelRapl => "Intel RAPL",
+        PowerSource::AmdRapl => "AMD RAPL",
+        PowerSource::None => "不支持",
+    }
+}
+
+fn gpu_source_label(s: GpuSource) -> &'static str {
+    match s {
+        GpuSource::Nvml => "NVML",
+        GpuSource::Adl => "ADL",
+        GpuSource::Igcl => "IGCL",
+        GpuSource::NvidiaSmi => "nvidia-smi",
+        GpuSource::None => "未检测到",
+    }
+}
+
+fn backend_label(b: DriverBackend) -> &'static str {
+    match b {
+        DriverBackend::Auto => "自动（首个可用后端）",
+        DriverBackend::Winring0 => "WinRing0",
+        DriverBackend::Pawnio => "PawnIO",
+    }
+}
+
+/// One line of the first-run capability report.
+#[derive(Clone, Debug, PartialEq)]
+struct CapabilityRow {
+    ok: bool,
+    name: String,
+    detail: String,
+}
+
+impl CapabilityRow {
+    fn new(ok: bool, name: &str, detail: impl Into<String>) -> Self {
+        CapabilityRow { ok, name: name.to_string(), detail: detail.into() }
+    }
+}
+
+/// Build the first-run capability checklist. Pure: all hardware probes are
+/// reduced to plain values by the caller, so the row text/order is testable.
+#[allow(clippy::too_many_arguments)]
+fn capability_rows(
+    chip_name: &str,
+    fans: usize,
+    cpu_temp_ok: bool,
+    cpu_name: &str,
+    power: &CpuPower,
+    gpu_source: GpuSource,
+    gpu_name: Option<&str>,
+    storage_summary: &str,
+    rgb_found: bool,
+    rgb_detail: &str,
+    backend: DriverBackend,
+    cjk_font: Option<&str>,
+) -> Vec<CapabilityRow> {
+    let mut rows = Vec::new();
+
+    rows.push(CapabilityRow::new(
+        !chip_name.is_empty(),
+        "风扇芯片",
+        if chip_name.is_empty() {
+            "未检测到".to_string()
+        } else {
+            format!("{chip_name} · {fans} 通道")
+        },
+    ));
+
+    let cpu_detail = if cpu_temp_ok {
+        if cpu_name.is_empty() {
+            power_source_label(power.source).to_string()
+        } else {
+            cpu_name.to_string()
+        }
+    } else {
+        "未检测到 PECI 温度源".to_string()
+    };
+    rows.push(CapabilityRow::new(cpu_temp_ok, "CPU 温度", cpu_detail));
+
+    let gpu_ok = gpu_source != GpuSource::None;
+    let gpu_detail = match (gpu_ok, gpu_name) {
+        (true, Some(name)) if !name.is_empty() => {
+            format!("{} · {name}", gpu_source_label(gpu_source))
+        }
+        (true, _) => gpu_source_label(gpu_source).to_string(),
+        (false, _) => gpu_source_label(gpu_source).to_string(),
+    };
+    rows.push(CapabilityRow::new(gpu_ok, "显卡", gpu_detail));
+
+    rows.push(CapabilityRow::new(
+        !storage_summary.is_empty(),
+        "硬盘",
+        if storage_summary.is_empty() {
+            "未检测到".to_string()
+        } else {
+            storage_summary.to_string()
+        },
+    ));
+
+    let power_ok = power.source != PowerSource::None;
+    let power_detail = if power_ok {
+        match power.package_w.filter(|w| w.is_finite()) {
+            Some(w) => format!("{} · {w:.1} W", power_source_label(power.source)),
+            None => power_source_label(power.source).to_string(),
+        }
+    } else {
+        power_source_label(power.source).to_string()
+    };
+    rows.push(CapabilityRow::new(power_ok, "CPU 功耗", power_detail));
+
+    rows.push(CapabilityRow::new(rgb_found, "灯效", rgb_detail.to_string()));
+    rows.push(CapabilityRow::new(true, "驱动后端", backend_label(backend)));
+
+    let (font_ok, font_detail) = match cjk_font {
+        Some(name) if !name.is_empty() => (true, name.to_string()),
+        _ => (false, "未找到（可把字体放到 exe 旁 fonts/）".to_string()),
+    };
+    rows.push(CapabilityRow::new(font_ok, "中文字体", font_detail));
+
+    rows
+}
+
 fn panel() -> egui::Color32 {
     theme::t().panel
 }
@@ -120,6 +427,10 @@ pub struct HistPoint {
     pub cpu: Option<f32>,
     pub nvme: Option<f32>,
     pub duty: f32,
+    /// CPU package power in W, when RAPL reported one on this tick.
+    pub cpu_w: Option<f32>,
+    /// Sum of GPU card power in W, when any card reported one.
+    pub gpu_w: Option<f32>,
 }
 
 pub struct Shared {
@@ -139,6 +450,12 @@ pub struct Shared {
     pub has_reading: bool,
     /// duty the control loop computed this tick per channel (None = not driven)
     pub targets: [Option<f32>; 7],
+    /// per channel: temperature source unusable and counting towards safe duty
+    pub failing: [bool; 7],
+    /// per channel: currently held at the safe fallback duty
+    pub safe_channels: [bool; 7],
+    /// per channel: the last duty write was rejected by the hardware
+    pub write_failing: [bool; 7],
     /// ring buffer for the left-panel history chart
     pub hist: VecDeque<HistPoint>,
 }
@@ -284,7 +601,13 @@ fn sys_poller(shared: Arc<Mutex<Shared>>, driver: crate::driver::Driver, tel: Te
                     .iter()
                     .filter_map(|x| *x)
                     .fold(0.0f32, f32::max);
-                s.hist.push_back(HistPoint { cpu: cpu_t, nvme: hot_nvme, duty: max_duty });
+                s.hist.push_back(HistPoint {
+                    cpu: cpu_t,
+                    nvme: hot_nvme,
+                    duty: max_duty,
+                    cpu_w: snap.cpu_power.package_w,
+                    gpu_w: gpu_power_total(&snap.gpu_samples),
+                });
                 while s.hist.len() > HIST_CAP {
                     s.hist.pop_front();
                 }
@@ -388,17 +711,26 @@ fn sensor_row(
 /// well, hairline guides, mono tick labels and square end markers.
 fn draw_history(ui: &mut egui::Ui, hist: &VecDeque<HistPoint>) {
     let tk = theme::t();
+    let legend = |ui: &mut egui::Ui, color: egui::Color32, text: &str| {
+        let (r, _) = ui.allocate_exact_size(egui::vec2(8.0, 8.0), egui::Sense::hover());
+        ui.painter().rect_filled(r, egui::Rounding::ZERO, color);
+        ui.label(theme::micro(text, tk.mark));
+    };
     ui.horizontal(|ui| {
         ui.label(theme::micro("历史", tk.muted));
-        let legend = |ui: &mut egui::Ui, color: egui::Color32, text: &str| {
-            let (r, _) = ui.allocate_exact_size(egui::vec2(8.0, 8.0), egui::Sense::hover());
-            ui.painter().rect_filled(r, egui::Rounding::ZERO, color);
-            ui.label(theme::micro(text, tk.mark));
-        };
         legend(ui, accent(), "CPU");
         legend(ui, tk.fg_soft, "最热硬盘");
         legend(ui, tk.mark, "最大占空");
     });
+    let has_power = hist.iter().any(|hp| hp.cpu_w.is_some() || hp.gpu_w.is_some());
+    if has_power {
+        // Power lives on its own scale (watts, not °C/%), so it gets its own
+        // legend row rather than pretending to share the temperature axis.
+        ui.horizontal(|ui| {
+            legend(ui, tk.power_color(), "CPU 功耗");
+            legend(ui, tk.gpu_power_color(), "GPU 功耗");
+        });
+    }
     // spread statistics — min..max per series in the legend row, so the
     // chart can be read without tracing it
     let spread = |pick: &dyn Fn(&HistPoint) -> Option<f32>| -> Option<(f32, f32)> {
@@ -417,6 +749,9 @@ fn draw_history(ui: &mut egui::Ui, hist: &VecDeque<HistPoint>) {
     }
     if let Some((lo, hi)) = spread(&|hp| hp.nvme) {
         ui.label(theme::micro(&format!("盘 {lo:.0}–{hi:.0}°"), tk.line_dim));
+    }
+    if let Some((lo, hi)) = spread(&|hp| hp.cpu_w.or(hp.gpu_w)) {
+        ui.label(theme::micro(&format!("功 {lo:.0}–{hi:.0}W"), tk.line_dim));
     }
     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
         ui.add_space(theme::space::HALF);
@@ -444,6 +779,16 @@ fn draw_history(ui: &mut egui::Ui, hist: &VecDeque<HistPoint>) {
     let x_at = |k: usize| inner.left() + (k as f32 / (n - 1) as f32) * inner.width();
     let y_temp = |t: f32| inner.bottom() - ((t - 20.0) / 80.0).clamp(0.0, 1.0) * inner.height();
     let y_duty = |d: f32| inner.bottom() - (d / 100.0).clamp(0.0, 1.0) * inner.height();
+    let p_max = hist
+        .iter()
+        .flat_map(|hp| [hp.cpu_w, hp.gpu_w].into_iter().flatten())
+        .fold(0.0f32, f32::max);
+    let p_scale = if p_max > 0.0 {
+        ((p_max / 50.0).ceil() * 50.0).max(50.0)
+    } else {
+        0.0
+    };
+    let y_power = |w: f32| inner.bottom() - (w / p_scale.max(1.0)).clamp(0.0, 1.0) * inner.height();
     // guide lines, one per scale: 50°C on the temp mapping, 50% on the duty
     // mapping (they sit at slightly different heights — by design)
     theme::hline(p, egui::Rangef::new(inner.left(), inner.right()), y_temp(50.0), tk.line_faint);
@@ -493,6 +838,10 @@ fn draw_history(ui: &mut egui::Ui, hist: &VecDeque<HistPoint>) {
             }
         }
     };
+    if p_scale > 0.0 {
+        series(&|hp| hp.gpu_w, &y_power, tk.gpu_power_color());
+        series(&|hp| hp.cpu_w, &y_power, tk.power_color());
+    }
     series(&|hp| Some(hp.duty), &y_duty, tk.mark);
     series(&|hp| hp.nvme, &y_temp, tk.fg_soft);
     series(&|hp| hp.cpu, &y_temp, accent());
@@ -536,6 +885,40 @@ pub enum FanOverride {
     Full,
     /// all channels 40%
     Quiet,
+}
+
+/// Which override control a user click came from. Kept separate from
+/// [`FanOverride`] so the toggle rule ("clicking the active one cancels it,
+/// clicking the other switches") can be a pure, tested transition.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum OverrideChoice {
+    Full,
+    Quiet,
+    Restore,
+}
+
+/// Next override state for a click, computed against the *shared* current
+/// value under its lock. That removes the frame-local read-modify-write: a
+/// tray menu action landing mid-frame can no longer be undone by a stale
+/// frame-end write-back, and the user's click still wins over it deliberately.
+fn override_after_click(cur: FanOverride, choice: OverrideChoice) -> FanOverride {
+    match choice {
+        OverrideChoice::Full => {
+            if cur == FanOverride::Full {
+                FanOverride::None
+            } else {
+                FanOverride::Full
+            }
+        }
+        OverrideChoice::Quiet => {
+            if cur == FanOverride::Quiet {
+                FanOverride::None
+            } else {
+                FanOverride::Quiet
+            }
+        }
+        OverrideChoice::Restore => FanOverride::None,
+    }
 }
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -900,10 +1283,65 @@ fn apply_all_channels(
     }
 }
 
+/// Immediate hardware effect of a one-click override transition. The control
+/// loop also sees the new state on its next tick, but the user expects the
+/// click to do something now — and cancelling must hand Auto channels back to
+/// the BIOS before re-applying the curves.
+fn apply_override_effect(
+    nct: &Nct,
+    cfg: &AppConfig,
+    temps: &[(String, f32)],
+    snap: &TelemetrySnapshot,
+    old: FanOverride,
+    new: FanOverride,
+) {
+    if old == new {
+        return;
+    }
+    match new {
+        FanOverride::Full | FanOverride::Quiet => {
+            let duty = if matches!(new, FanOverride::Full) {
+                FULL_DUTY
+            } else {
+                QUIET_DUTY
+            };
+            for (i, c) in cfg.channels.iter().enumerate().take(nct.fan_count()) {
+                if c.hands_off() {
+                    continue; // pump / enabled:false are not dragged along
+                }
+                let _ = nct.set_duty_pct(i, duty);
+            }
+        }
+        FanOverride::None => {
+            for (i, c) in cfg.channels.iter().enumerate().take(nct.fan_count()) {
+                if matches!(c.mode, FanMode::Auto) {
+                    nct.restore_auto(i);
+                }
+            }
+            apply_all_channels(nct, cfg, temps, snap);
+        }
+    }
+}
+
 /// Publish this pass's per-channel target duties for the UI (D1).
 fn publish_targets(shared: &Arc<Mutex<Shared>>, targets: [Option<f32>; 7]) {
     if let Ok(mut s) = shared.lock() {
         s.targets = targets;
+    }
+}
+
+/// Publish the pass's per-channel health flags so the cards and the alert
+/// banner can show failing sources, safe duty and rejected writes.
+fn publish_pass_status(
+    shared: &Arc<Mutex<Shared>>,
+    failing: [bool; 7],
+    safe_channels: [bool; 7],
+    write_failing: [bool; 7],
+) {
+    if let Ok(mut s) = shared.lock() {
+        s.failing = failing;
+        s.safe_channels = safe_channels;
+        s.write_failing = write_failing;
     }
 }
 
@@ -1098,6 +1536,7 @@ fn control_loop(
                 *pulse.lock().unwrap_or_else(|e| e.into_inner()) = None;
             }
             publish_targets(&shared, out.written);
+            publish_pass_status(&shared, out.failing, out.safe_channels, out.write_failing);
         }));
         std::thread::sleep(Duration::from_millis(interval_ms));
     }
@@ -1380,6 +1819,9 @@ pub fn run(minimized: bool) -> Result<(), String> {
         last_update: Instant::now(),
         has_reading: false,
         targets: [None; 7],
+        failing: [false; 7],
+        safe_channels: [false; 7],
+        write_failing: [false; 7],
         hist: VecDeque::new(),
     }));
     // (App is built a few lines below; see its field initialisers)
@@ -1504,7 +1946,13 @@ pub fn run(minimized: bool) -> Result<(), String> {
             let inputs = rgb_inputs(&shared, &cfg, &ovr, &tel);
             let mut g = rgb_engine.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(eng) = g.as_mut() {
-                if yielded {
+                // Suspended (lights handed to the board) and hard-down (write
+                // circuit breaker tripped) are explicit "do not touch" states:
+                // re-taking the device or hammering apply() here would undo the
+                // user's decision or flood the log every tick.
+                if eng.is_suspended() || eng.is_failed_hard() {
+                    // nothing to do until resume()/recover()
+                } else if yielded {
                     // Calibration in progress: hold nothing, render nothing.
                     if eng.holds_device() {
                         eng.yield_device();
@@ -1530,6 +1978,10 @@ pub fn run(minimized: bool) -> Result<(), String> {
     // the Arc is moved into the App shell; keep one for the exit path
     let rgb_exit = rgb_engine.clone();
     let cfg_exit = cfg.clone();
+    // set whenever the panel changes the light profile; the exit path saves it
+    // in case the 500 ms debounce had not fired yet
+    let rgb_profile_dirty = Arc::new(AtomicBool::new(false));
+    let rgb_profile_dirty_exit = rgb_profile_dirty.clone();
     // hidden state drives the repaint cadence; shared with the tray thread
     let hidden = Arc::new(AtomicBool::new(minimized));
     // set by the maintenance sentinel; checked after run_native to skip the
@@ -1609,6 +2061,7 @@ pub fn run(minimized: bool) -> Result<(), String> {
         pulse,
         rgb: rgb_engine.clone(),
         rgb_note,
+        rgb_profile_dirty,
         ctx_slot,
         boot_start: Instant::now(),
     };
@@ -1692,18 +2145,34 @@ pub fn run(minimized: bool) -> Result<(), String> {
     }
 
     // ---- handover: persist state, let the successor carry on ----
-    // Lights first: the profile decides whether they keep their colours (the
-    // controller holds them) or go back to the board's own effect.
-    if let Ok(mut g) = rgb_exit.lock() {
-        if let Some(eng) = g.as_mut() {
-            eng.shutdown();
-        }
-    }
     // A maintenance stop is different on purpose: the maintainer is taking
     // over (usually to replace the exe on disk), so NO successor is spawned —
     // otherwise the app folder would stay locked forever. A normal exit hands
     // control to a spawned successor with an overlapping device handle.
     let maint = maintenance_exit_exit.load(Ordering::Relaxed);
+    // Lights first: the profile decides whether they keep their colours (the
+    // controller holds them) or go back to the board's own effect.
+    if let Ok(mut g) = rgb_exit.lock() {
+        if let Some(eng) = g.as_mut() {
+            // An edit still inside the panel's 500 ms save debounce must reach
+            // disk before shutdown — the debounce only flushes while update()
+            // keeps running.
+            if !maint && rgb_profile_dirty_exit.load(Ordering::Relaxed) {
+                let prof = eng.profile().clone();
+                match prof.save() {
+                    Ok(()) => glog(&format!(
+                        "rgb profile saved on exit: fps {:.1} · 亮度 {:.2} · 饱和 {:.2} · {} 段",
+                        prof.max_fps,
+                        prof.style.brightness,
+                        prof.style.saturation,
+                        prof.segments.len()
+                    )),
+                    Err(e) => glog(&format!("rgb profile save failed on exit: {e}")),
+                }
+            }
+            eng.shutdown();
+        }
+    }
     if !maint {
         if let Ok(c) = cfg_exit.lock() {
             if let Err(e) = c.save() {
@@ -1775,6 +2244,9 @@ fn setup_fonts(ctx: &egui::Context) {
     // Geist Mono (embedded, OFL) leads every family; a system CJK face is
     // appended as fallback because Geist Mono has no Han coverage.
     theme::install_fonts(ctx);
+    if !theme::cjk_font_found() {
+        glog("no CJK system font found — Chinese text will render as boxes");
+    }
 }
 
 fn setup_style(ctx: &egui::Context) {
@@ -2162,8 +2634,100 @@ struct AppSeed {
     pulse: Arc<Mutex<Option<(usize, Instant)>>>,
     rgb: Arc<Mutex<Option<RgbEngine>>>,
     rgb_note: String,
+    /// set whenever the RGB panel edits the profile; flushed by the debounce
+    /// and (as a safety net) by the exit path
+    rgb_profile_dirty: Arc<AtomicBool>,
     ctx_slot: Arc<Mutex<Option<egui::Context>>>,
     boot_start: Instant,
+}
+
+/// A short-lock snapshot of the light engine for one panel frame. Rendering
+/// only reads this; mutations are queued as [`RgbAction`]s and applied after
+/// the panel closes, so the RGB write thread is never starved for a frame.
+struct RgbSnap {
+    profile: RgbProfile,
+    holds_device: bool,
+    suspended: bool,
+    failed_hard: bool,
+    last_error: Option<String>,
+    writes: u64,
+    missing: Vec<String>,
+}
+
+enum RgbAction {
+    Yielded(bool),
+    Release,
+    Resume,
+    Recover,
+    Pulse(usize),
+}
+
+// Curve plot axes — one definition shared by the drawing code and the pure
+// hit-test helpers below.
+const CURVE_T_MIN: f32 = 20.0;
+const CURVE_T_MAX: f32 = 95.0;
+const CURVE_D_MIN: f32 = 0.0;
+const CURVE_D_MAX: f32 = 100.0;
+/// Pointer radius (points) that counts as "on" a control point.
+const CURVE_HIT_RADIUS: f32 = 10.0;
+
+/// Plot-pixel position of a `[temp °C, duty %]` control point.
+fn curve_point_px(p: [f32; 2], rect: egui::Rect) -> egui::Pos2 {
+    let x = rect.left()
+        + (p[0].clamp(CURVE_T_MIN, CURVE_T_MAX) - CURVE_T_MIN)
+            / (CURVE_T_MAX - CURVE_T_MIN)
+            * rect.width();
+    let y = rect.bottom()
+        - (p[1].clamp(CURVE_D_MIN, CURVE_D_MAX) - CURVE_D_MIN)
+            / (CURVE_D_MAX - CURVE_D_MIN)
+            * rect.height();
+    egui::pos2(x, y)
+}
+
+/// `[temp, duty]` for a pointer position over the plot, clamped to the axes.
+fn curve_value_from_pointer(pos: egui::Pos2, rect: egui::Rect) -> [f32; 2] {
+    if rect.width() <= 0.0 || rect.height() <= 0.0 {
+        return [CURVE_T_MIN, CURVE_D_MIN];
+    }
+    let t = (CURVE_T_MIN + (pos.x - rect.left()) / rect.width() * (CURVE_T_MAX - CURVE_T_MIN))
+        .clamp(CURVE_T_MIN, CURVE_T_MAX);
+    let d = (CURVE_D_MIN + (rect.bottom() - pos.y) / rect.height() * (CURVE_D_MAX - CURVE_D_MIN))
+        .clamp(CURVE_D_MIN, CURVE_D_MAX);
+    [t, d]
+}
+
+/// The single point a drag starting at `pointer` should grab: the nearest
+/// control point within `radius` pixels, or `None` when the drag started on
+/// empty plot area. Called only on `drag_started`, so passing near another
+/// point mid-drag cannot hijack the drag.
+fn pick_drag_point(
+    points: &[[f32; 2]],
+    pointer: egui::Pos2,
+    rect: egui::Rect,
+    radius: f32,
+) -> Option<usize> {
+    if rect.width() <= 0.0 || rect.height() <= 0.0 {
+        return None;
+    }
+    let mut best: Option<(usize, f32)> = None;
+    for (i, p) in points.iter().enumerate() {
+        let d = pointer.distance(curve_point_px(*p, rect));
+        if d <= radius && best.map_or(true, |(_, bd)| d < bd) {
+            best = Some((i, d));
+        }
+    }
+    best.map(|(i, _)| i)
+}
+
+/// The drag target after deleting point `deleted` on channel `ch`: deleting
+/// the edited point — or any point before it, which shifts the index — drops
+/// the lock; deleting a later point leaves it valid.
+fn curve_edit_after_delete(
+    edit: Option<(usize, usize)>,
+    ch: usize,
+    deleted: usize,
+) -> Option<(usize, usize)> {
+    edit.filter(|(ech, epi)| !(*ech == ch && deleted <= *epi))
 }
 
 pub struct App {
@@ -2225,6 +2789,15 @@ pub struct App {
     /// says which, for the panel.
     rgb: Arc<Mutex<Option<RgbEngine>>>,
     rgb_note: String,
+    /// See [`AppSeed::rgb_profile_dirty`].
+    rgb_profile_dirty: Arc<AtomicBool>,
+    /// When the debounced RGB profile save is due (None = nothing pending).
+    rgb_save_at: Option<Instant>,
+    /// Cached result of `rgb_yield_sentinel_path().exists()` — checked at most
+    /// once a second instead of on every frame.
+    rgb_sentinel: Option<(bool, Instant)>,
+    /// Cached whole-platform estimate, keyed by its inputs (E4).
+    power_est: Option<PowerEstimateCache>,
 }
 
 impl App {
@@ -2254,6 +2827,10 @@ impl App {
             duty_hist: vec![std::collections::VecDeque::new(); 7],
             rgb: seed.rgb,
             rgb_note: seed.rgb_note,
+            rgb_profile_dirty: seed.rgb_profile_dirty,
+            rgb_save_at: None,
+            rgb_sentinel: None,
+            power_est: None,
         }
     }
 
@@ -2282,7 +2859,9 @@ impl App {
     }
 
     fn apply_channel(&mut self, i: usize, cfg: &AppConfig) {
-        let c = &cfg.channels[i];
+        let Some(c) = cfg.channels.get(i) else {
+            return; // hand-edited / racing config: never index past its end
+        };
         let name = channel_display_name(c);
         if !c.managed() {
             // `enabled: false` is a contract with the BIOS: nothing writes this
@@ -2337,6 +2916,9 @@ impl App {
             cfg.channels[i].mode = FanMode::Auto;
         }
         *ovr = FanOverride::None;
+        // Restore is an explicit user intent, so it also clears any override a
+        // tray-menu click may have set since the frame started.
+        *self.ovr.lock().unwrap_or_else(|e| e.into_inner()) = FanOverride::None;
         let msg = if restored > 0 {
             format!("已恢复 {restored} 个通道的 BIOS 自动控制")
         } else {
@@ -2345,21 +2927,114 @@ impl App {
         self.toast = Some((save_toast(cfg, msg), Instant::now()));
     }
 
-    /// Sensor keys the light strategies may follow — the same names the fan
-    /// curves use, so the panel offers one consistent list.
+    /// Sensor keys the light strategies may follow — bare board-sensor names
+    /// (`PECI_0 (CPU)`, …) plus `gpu:i` / `nvme:i`, exactly the key space
+    /// [`rgb_inputs`] feeds the effects. Only keys that have a reading right
+    /// now are offered, matching what `Inputs::temp` can actually resolve.
     fn rgb_sensor_keys(&self) -> Vec<String> {
         let mut keys = Vec::new();
         let snap = self.tel.snapshot();
         if let Ok(s) = self.shared.lock() {
             keys.extend(s.reading.temps.iter().map(|(n, _)| n.clone()));
         }
-        for g in &snap.gpu_samples {
-            keys.push(format!("gpu:{}", g.index));
+        for (i, _, _) in &snap.gpus {
+            keys.push(format!("gpu:{i}"));
         }
-        for d in &snap.drive_infos {
-            keys.push(format!("nvme:{}", d.index));
+        for (i, _, _) in &snap.drives {
+            keys.push(format!("nvme:{i}"));
         }
         keys
+    }
+
+    /// Cached check for the RGB yield sentinel: the file is external state, so
+    /// one `exists()` per second is plenty and keeps a syscall out of the
+    /// per-frame path.
+    fn rgb_sentinel_present(&mut self) -> bool {
+        let now = Instant::now();
+        if let Some((v, at)) = self.rgb_sentinel {
+            if now.duration_since(at) < Duration::from_secs(1) {
+                return v;
+            }
+        }
+        let v = rgb_yield_sentinel_path().exists();
+        self.rgb_sentinel = Some((v, now));
+        v
+    }
+
+    fn rgb_sentinel_set(&mut self, present: bool) {
+        self.rgb_sentinel = Some((present, Instant::now()));
+    }
+
+    /// Persist the current light profile (called when the panel's debounce
+    /// expires and — via the dirty flag — on exit). Holds the engine lock only
+    /// long enough to clone the profile; the atomic file write happens unlocked.
+    fn flush_rgb_save(&mut self) {
+        let prof = {
+            let g = match self.rgb.lock() {
+                Ok(g) => g,
+                Err(_) => return,
+            };
+            g.as_ref().map(|e| e.profile().clone())
+        };
+        let Some(prof) = prof else { return; };
+        match prof.save() {
+            Ok(()) => {
+                glog(&format!(
+                    "rgb profile saved: fps {:.1} · 亮度 {:.2} · 饱和 {:.2} · {} 段",
+                    prof.max_fps,
+                    prof.style.brightness,
+                    prof.style.saturation,
+                    prof.segments.len()
+                ));
+                self.rgb_profile_dirty.store(false, Ordering::Relaxed);
+            }
+            Err(e) => {
+                self.toast = Some((format!("灯效配置保存失败：{e}"), Instant::now()));
+            }
+        }
+    }
+
+    /// Whole-platform estimate, recomputed only when its inputs move (CPU
+    /// power stamp/value, GPU draw, drive list, RAM facts, settings). The
+    /// cache hit path is allocation-free and holds no engine lock; the borrow
+    /// ends after the sensor rail renders.
+    fn platform_estimate(
+        &mut self,
+        cfg: &AppConfig,
+        snap: &TelemetrySnapshot,
+        sys: &SysInfo,
+        fan_count: usize,
+    ) -> Option<&PlatformEstimate> {
+        if !cfg.show_power_estimates {
+            return None;
+        }
+        let key = power_estimate_key(
+            system_facts(),
+            sys,
+            snap,
+            fan_count,
+            snap.cpu_power_at,
+        );
+        let stale = self
+            .power_est
+            .as_ref()
+            .map_or(true, |cache| cache.key != key);
+        if stale {
+            let inputs = estimate_inputs(system_facts(), sys, snap, fan_count);
+            let out = power::estimate_platform(&inputs);
+            self.power_est = Some(PowerEstimateCache { key, out });
+        }
+        self.power_est.as_ref().map(|cache| &cache.out)
+    }
+
+    /// Apply a user override click against the shared current value. Returns
+    /// `(old, new)`; the caller runs the immediate hardware effect.
+    fn change_override(&self, choice: OverrideChoice) -> (FanOverride, FanOverride) {
+        let mut g = self.ovr.lock().unwrap_or_else(|e| e.into_inner());
+        let old = *g;
+        let new = override_after_click(old, choice);
+        *g = new;
+        (old, new)
     }
 
     /// The light section: master switches, the global look, then one collapsible
@@ -2382,32 +3057,48 @@ impl App {
             .find(|k| k.contains("PECI"))
             .cloned()
             .or_else(|| keys.first().cloned())
-            .unwrap_or_else(|| "nct:PECI_0 (CPU)".to_string());
+            // bare nct name is the canonical key space the effects resolve
+            // against; the old "nct:" prefix never matched `Inputs::temp`
+            .unwrap_or_else(|| "PECI_0 (CPU)".to_string());
         let note = self.rgb_note.clone();
         let fans = self.nct.fan_count();
-        let arc = self.rgb.clone();
-        let mut guard = match arc.lock() {
-            Ok(g) => g,
-            Err(_) => return,
+        let sentinel_present = self.rgb_sentinel_present();
+        // Snapshot the engine state under a short lock, then render the whole
+        // panel unlocked: the RGB write thread must never wait on a frame.
+        let snap = {
+            let g = match self.rgb.lock() {
+                Ok(g) => g,
+                Err(_) => return,
+            };
+            let Some(eng) = g.as_ref() else {
+                theme::panel_frame().show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    theme::section(ui, "灯效", Some("RGB"));
+                    ui.horizontal(|ui| {
+                        ui.label(theme::micro("未接管", theme::t().muted));
+                        ui.label(theme::label(&note, text_dim()));
+                    });
+                });
+                return;
+            };
+            RgbSnap {
+                profile: eng.profile().clone(),
+                holds_device: eng.holds_device(),
+                suspended: eng.is_suspended(),
+                failed_hard: eng.is_failed_hard(),
+                last_error: eng.last_error().map(|s| s.to_string()),
+                writes: eng.writes,
+                missing: eng.missing.clone(),
+            }
         };
-let dim = |t: &str| theme::micro(t, text_dim());
+        let dim = |t: &str| theme::micro(t, text_dim());
+        let mut prof = snap.profile.clone();
         let mut changed = false;
         let mut toast: Option<String> = None;
+        let mut actions: Vec<RgbAction> = Vec::new();
 
         theme::panel_frame().show(ui, |ui| {
                 ui.set_width(ui.available_width());
-                let eng = match guard.as_mut() {
-                    Some(e) => e,
-                    None => {
-                        theme::section(ui, "灯效", Some("RGB"));
-                        ui.horizontal(|ui| {
-                            ui.label(theme::micro("未接管", theme::t().muted));
-                            ui.label(theme::label(&note, text_dim()));
-                        });
-                        return;
-                    }
-                };
-                let mut prof = eng.profile().clone();
 
                 theme::section(ui, "灯效", Some(&format!("{:02}", prof.segments.len())));
                 ui.horizontal(|ui| {
@@ -2417,45 +3108,64 @@ let dim = |t: &str| theme::micro(t, text_dim());
                         .changed();
                     // WinUSB allows one handle per interface, so the only way
                     // to let the calibration tool in is to let go of the device.
-                    let mut yielded = !eng.holds_device();
+                    // The sentinel is the single source of truth: set_yielded
+                    // creates/deletes it before touching the handle, otherwise
+                    // the write tick re-takes the device within ~1 s.
+                    let mut yielded = !snap.holds_device || sentinel_present;
+                    let can_toggle = !snap.suspended && !snap.failed_hard;
                     if ui
-                        .checkbox(&mut yielded, theme::micro("让给校准", theme::t().fg_soft))
+                        .add_enabled(
+                            can_toggle,
+                            egui::Checkbox::new(&mut yielded, theme::micro("让给校准", theme::t().fg_soft)),
+                        )
                         .on_hover_text("放开控制器句柄,让 rgb-tool 校准(灯保持当前颜色);取消勾选重新接管")
                         .changed()
                     {
-                        if yielded {
-                            eng.yield_device();
-                            toast = Some("已放开灯光控制器,rgb-tool 现在可以用".to_string());
-                        } else {
-                            toast = Some(match eng.take_device() {
-                                Ok(()) => "已重新接管灯光控制器".to_string(),
-                                Err(e) => e,
-                            });
-                        }
+                        actions.push(RgbAction::Yielded(yielded));
                     }
                     if theme::chip(ui, "还灯给系统", false)
                         .on_hover_text("把灯交回主板自己的灯效(重启一次也能达到同样效果)")
                         .clicked()
                     {
-                        toast = Some(match eng.release() {
-                            Ok(()) => "已把灯交回主板".to_string(),
-                            Err(e) => e,
-                        });
+                        actions.push(RgbAction::Release);
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if !eng.holds_device() {
+                        if snap.failed_hard {
+                            ui.label(theme::micro("写入连续失败，已停止重试", hot()));
+                            if theme::chip(ui, "重试", false)
+                                .on_hover_text("清除连续失败状态，下一拍重新打开控制器并重试写入")
+                                .clicked()
+                            {
+                                actions.push(RgbAction::Recover);
+                            }
+                        } else if snap.suspended {
+                            ui.label(theme::micro("已交还给系统(主板灯效)", warn()));
+                        } else if !snap.holds_device {
                             ui.label(theme::micro("控制器已让出(校准中)", warn()));
-                        } else if let Some(e) = &eng.last_error {
+                        } else if let Some(e) = &snap.last_error {
                             ui.label(theme::micro(e, hot()));
                         } else {
-                            let mut st = format!("写入 {} 次", eng.writes);
-                            if !eng.missing.is_empty() {
-                                st.push_str(&format!(" · 读不到:{}", eng.missing.join("、")));
+                            let mut st = format!("写入 {} 次", snap.writes);
+                            if !snap.missing.is_empty() {
+                                st.push_str(&format!(" · 读不到:{}", snap.missing.join("、")));
                             }
                             ui.label(theme::micro(&st, theme::t().line_dim));
                         }
                     });
                 });
+                if snap.suspended {
+                    // Explicit hand-back is a state the user must be able to
+                    // see and leave in one click.
+                    ui.horizontal(|ui| {
+                        ui.label(theme::micro("灯已交还给系统（主板正在控制）", warn()));
+                        if theme::chip(ui, "恢复灯效", false)
+                            .on_hover_text("取消挂起并重新打开控制器接管灯光")
+                            .clicked()
+                        {
+                            actions.push(RgbAction::Resume);
+                        }
+                    });
+                }
 
                 ui.horizontal(|ui| {
                     ui.label(dim("全局"));
@@ -2661,7 +3371,7 @@ ui.horizontal(|ui| {
                             });
                         });
                     if identify {
-                        eng.pulse = Some((i, Instant::now() + Duration::from_secs(3)));
+                        actions.push(RgbAction::Pulse(i));
                     }
                 }
 
@@ -2676,28 +3386,94 @@ if !prof.calibrated {
                         .extra_letter_spacing(1.0),
                     );
                 }
+            });
 
-                if changed {
-                    prof.calibrated = prof.calibrated || prof.segments.iter().all(|s| s.leds < 128);
-                    match prof.save() {
-                        Ok(()) => {
-                            // the profile is ambient state other processes read;
-                            // log what was written when the panel saves it
-                            glog(&format!(
-                                "rgb profile saved: fps {:.1} · 亮度 {:.2} · 饱和 {:.2} · {} 段",
-                                prof.max_fps,
-                                prof.style.brightness,
-                                prof.style.saturation,
-                                prof.segments.len()
-                            ));
-                            eng.set_profile(prof)
-                        }
-                        Err(e) => {
-                            toast = Some(format!("灯效配置保存失败：{e}"));
+        if changed {
+            prof.calibrated = prof.calibrated || prof.segments.iter().all(|s| s.leds < 128);
+            // Apply immediately so the write tick picks it up, but defer the
+            // disk write: dragging a slider used to issue tens of atomic saves
+            // and log lines per second. The 500 ms debounce fires in update();
+            // the dirty flag lets the exit path flush a pending edit too.
+            if let Ok(mut g) = self.rgb.lock() {
+                if let Some(eng) = g.as_mut() {
+                    eng.set_profile(prof);
+                }
+            }
+            self.rgb_profile_dirty.store(true, Ordering::Relaxed);
+            self.rgb_save_at = Some(Instant::now() + Duration::from_millis(500));
+        }
+
+        for action in actions {
+            let mut sentinel_after: Option<bool> = None;
+            let msg = {
+                let mut g = match self.rgb.lock() {
+                    Ok(g) => g,
+                    Err(_) => continue,
+                };
+                let Some(eng) = g.as_mut() else { continue };
+                match action {
+                    RgbAction::Yielded(true) => {
+                        let sentinel = rgb_yield_sentinel_path();
+                        match eng.set_yielded(true, &sentinel) {
+                            Ok(()) => {
+                                sentinel_after = Some(true);
+                                Some("已让给校准,rgb-tool 现在可以用".to_string())
+                            }
+                            Err(e) => Some(format!("让给校准失败：{e}")),
                         }
                     }
+                    RgbAction::Yielded(false) => {
+                        let sentinel = rgb_yield_sentinel_path();
+                        match eng.set_yielded(false, &sentinel) {
+                            Ok(()) => {
+                                sentinel_after = Some(false);
+                                // Take the handle back right now instead of
+                                // waiting for the render tick.
+                                Some(match eng.take_device() {
+                                    Ok(()) => "已重新接管灯光控制器".to_string(),
+                                    Err(e) => e,
+                                })
+                            }
+                            Err(e) => Some(format!("取消让出失败：{e}")),
+                        }
+                    }
+                    RgbAction::Release => Some(match eng.release() {
+                        Ok(()) => "已把灯交回主板（可点「恢复灯效」重新接管）".to_string(),
+                        Err(e) => e,
+                    }),
+                    RgbAction::Resume => {
+                        eng.resume();
+                        // A stale calibration sentinel would make the write
+                        // tick hand the device straight back; clear it first.
+                        let sentinel = rgb_yield_sentinel_path();
+                        match eng.set_yielded(false, &sentinel) {
+                            Ok(()) => {
+                                sentinel_after = Some(false);
+                                Some(match eng.take_device() {
+                                    Ok(()) => "已恢复灯效并重新接管控制器".to_string(),
+                                    Err(e) => format!("恢复灯效失败：{e}"),
+                                })
+                            }
+                            Err(e) => Some(format!("恢复灯效失败：{e}")),
+                        }
+                    }
+                    RgbAction::Recover => {
+                        eng.recover();
+                        Some("已清除连续失败状态，下一拍重试".to_string())
+                    }
+                    RgbAction::Pulse(i) => {
+                        eng.pulse = Some((i, Instant::now() + Duration::from_secs(3)));
+                        None
+                    }
                 }
-            });
+            };
+            if let Some(v) = sentinel_after {
+                self.rgb_sentinel_set(v);
+            }
+            if let Some(m) = msg {
+                toast = Some(m);
+            }
+        }
 
         if let Some(msg) = toast {
             self.toast = Some((msg, Instant::now()));
@@ -2769,6 +3545,30 @@ if !prof.calibrated {
                 tk.line_dim,
             ));
             ui.add_space(theme::space::COL);
+            theme::section(ui, "功耗显示", None);
+            ui.add_space(theme::space::HALF);
+            ui.horizontal(|ui| {
+                let mut show = cfg.show_power_estimates;
+                if ui
+                    .checkbox(&mut show, theme::micro("显示估算功耗", tk.fg_soft))
+                    .on_hover_text("在左栏 POWER 块显示估算的内存/硬盘/主板/风扇功耗与整机估算；实测 CPU/GPU 始终显示")
+                    .changed()
+                {
+                    cfg.show_power_estimates = show;
+                    self.toast = Some((
+                        save_toast(
+                            cfg,
+                            if show {
+                                "已显示估算功耗".to_string()
+                            } else {
+                                "已隐藏估算功耗".to_string()
+                            },
+                        ),
+                        Instant::now(),
+                    ));
+                }
+            });
+            ui.add_space(theme::space::COL);
             theme::section(ui, "排版", None);
             ui.add_space(theme::space::HALF);
             ui.horizontal(|ui| {
@@ -2779,7 +3579,14 @@ if !prof.calibrated {
             ui.horizontal(|ui| {
                 ui.label(theme::micro("中文回退", tk.muted));
                 ui.add_space(theme::space::HALF);
-                ui.label(theme::label("微软雅黑 msyh.ttc(系统字体)", tk.fg_soft));
+                let font_label = match theme::cjk_font_name() {
+                    Some(n) => format!("{n}（系统/随程序 fonts/ 字体）"),
+                    None => "未找到（可把字体放到 exe 旁 fonts/）".to_string(),
+                };
+                ui.label(theme::label(
+                    &font_label,
+                    if theme::cjk_font_found() { tk.fg_soft } else { warn() },
+                ));
             });
             ui.add_space(theme::space::HALF);
             // a small living specimen of the seven-step scale
@@ -2810,7 +3617,14 @@ if !prof.calibrated {
         // Drawn as a plotting board: an inset well, hairlines for the
         // grid, square control points, one accent curve.
         let tk = theme::t();
-        let ch = self.selected_fan.min(cfg.channels.len().saturating_sub(1));
+        if cfg.channels.is_empty() {
+            // `sanitize` guarantees seven channels, but a racing reload / hand
+            // edit must not let this panel index past the end.
+            theme::section(ui, "曲线编辑", None);
+            ui.label(theme::micro("当前配置没有可用通道", tk.line_dim));
+            return;
+        }
+        let ch = self.selected_fan.min(cfg.channels.len() - 1);
         theme::section(ui, "曲线编辑", Some(&format!("CH {ch:02}")));
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing = egui::vec2(2.0, 2.0);
@@ -2847,8 +3661,8 @@ if !prof.calibrated {
             egui::Sense::click_and_drag(),
         );
         let rect = resp.rect;
-        let (tmin, tmax) = (20.0f32, 95.0f32);
-        let (dmin, dmax) = (0.0f32, 100.0f32);
+        let (tmin, tmax) = (CURVE_T_MIN, CURVE_T_MAX);
+        let (dmin, dmax) = (CURVE_D_MIN, CURVE_D_MAX);
         let tx = |t: f32| rect.left() + (t - tmin) / (tmax - tmin) * rect.width();
         let ty = |d: f32| rect.bottom() - (d - dmin) / (dmax - dmin) * rect.height();
 
@@ -2925,8 +3739,8 @@ if !prof.calibrated {
         let mut delete_idx: Option<usize> = None;
         let dragging_pt = if resp.dragged() { self.curve_edit } else { None };
         for (pi, p) in pts.iter().enumerate() {
-            let cpos = egui::pos2(tx(p[0]), ty(p[1]));
-            let near = ptr.map_or(false, |ip| ip.distance(cpos) < 10.0);
+            let cpos = curve_point_px(*p, rect);
+            let near = ptr.map_or(false, |ip| ip.distance(cpos) <= CURVE_HIT_RADIUS);
             let is_drag = matches!(dragging_pt, Some((ech, epi)) if ech == ch && epi == pi);
             let hot = near || is_drag;
             let side = if hot { 8.0 } else { 6.0 };
@@ -2949,41 +3763,55 @@ if !prof.calibrated {
                     tk.fg,
                 );
             }
-            if ptr.is_some() {
-                if resp.dragged() && near {
-                    self.curve_edit = Some((ch, pi));
-                }
-                if resp.secondary_clicked() && near && pts.len() > 2 {
-                    delete_idx = Some(pi);
-                }
+            if resp.secondary_clicked() && near && pts.len() > 2 {
+                delete_idx = Some(pi);
             }
         }
+        // C1: choose the drag target once, on the frame the drag starts. The
+        // old code re-scanned "near a point" every frame while dragging, so
+        // dragging past another point hijacked the drag — and a stale target
+        // was never cleared on release, teleporting on the next drag.
+        if resp.drag_started() {
+            self.curve_edit = ptr
+                .and_then(|ip| pick_drag_point(&pts, ip, rect, CURVE_HIT_RADIUS))
+                .map(|pi| (ch, pi));
+        }
         if let Some(pi) = delete_idx {
-            cfg.channels[ch].points.remove(pi);
+            let len = cfg.channels[ch].points.len();
+            if pi < len && len > 2 {
+                cfg.channels[ch].points.remove(pi);
+                // Deleting the edited point — or one before it, which shifts
+                // its index — invalidates the drag target.
+                self.curve_edit = curve_edit_after_delete(self.curve_edit, ch, pi);
+            }
         }
         if resp.dragged() {
             if let Some((ech, epi)) = self.curve_edit {
                 if ech == ch {
                     if let Some(ip) = ptr {
-                        let t = (tmin + (ip.x - rect.left()) / rect.width() * (tmax - tmin))
-                            .clamp(tmin, tmax);
-                        let d = (dmin + (rect.bottom() - ip.y) / rect.height() * (dmax - dmin))
-                            .clamp(dmin, dmax);
-                        let p = &mut cfg.channels[ch].points;
-                        p[epi] = [t, d];
-                        p.sort_by(|a, b| a[0].total_cmp(&b[0]));
-                        if let Some(newi) = p.iter().position(|q| q[0] == t) {
-                            self.curve_edit = Some((ch, newi));
+                        if epi < cfg.channels[ch].points.len() {
+                            let [t, d] = curve_value_from_pointer(ip, rect);
+                            let p = &mut cfg.channels[ch].points;
+                            p[epi] = [t, d];
+                            p.sort_by(|a, b| a[0].total_cmp(&b[0]));
+                            if let Some(newi) = p.iter().position(|q| q[0] == t) {
+                                self.curve_edit = Some((ch, newi));
+                            }
+                        } else {
+                            self.curve_edit = None;
                         }
                     }
+                    self.apply_channel(ch, cfg);
                 }
             }
-            self.apply_channel(ch, cfg);
+        } else if !resp.drag_started() {
+            // Release (or a plain click) ends the drag. Clearing here is what
+            // keeps the next press-on-empty-space from moving an old point.
+            self.curve_edit = None;
         }
         if resp.double_clicked() {
             if let Some(ip) = ptr {
-                let t = tmin + (ip.x - rect.left()) / rect.width() * (tmax - tmin);
-                let d = dmin + (rect.bottom() - ip.y) / rect.height() * (dmax - dmin);
+                let [t, d] = curve_value_from_pointer(ip, rect);
                 cfg.channels[ch].points.push([t, d]);
                 cfg.channels[ch]
                     .points
@@ -3029,8 +3857,28 @@ impl eframe::App for App {
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         }
 
+        if let Some(due) = self.rgb_save_at {
+            if Instant::now() >= due {
+                self.rgb_save_at = None;
+                if !self.maintenance_exit.load(Ordering::Relaxed) {
+                    self.flush_rgb_save();
+                }
+            }
+        }
+
         // frame-local working copies; published back at the end of the frame
         let mut cfg: AppConfig = self.cfg.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        // Any channel the user actually puts under control (enabled + a mode
+        // other than Auto) means the first-run card has served its purpose.
+        if !cfg.first_run_done
+            && cfg
+                .channels
+                .iter()
+                .any(|c| c.enabled && !matches!(c.mode, FanMode::Auto))
+        {
+            cfg.first_run_done = true;
+            let _ = cfg.save();
+        }
         // profile switch requested from the tray menu — applied here so the
         // frame-local copy and the end-of-frame publish-back agree
         let req = self.profile_req.swap(255, Ordering::Relaxed);
@@ -3050,7 +3898,20 @@ impl eframe::App for App {
         }
         let mut ovr: FanOverride = *self.ovr.lock().unwrap_or_else(|e| e.into_inner());
 
-        let (reading, core_temps, sys, chip, fans, age, last_update, targets, hist) = {
+        let (
+            reading,
+            core_temps,
+            sys,
+            chip,
+            fans,
+            age,
+            last_update,
+            targets,
+            hist,
+            failing,
+            safe_channels,
+            write_failing,
+        ) = {
             let s = self.shared.lock().unwrap_or_else(|e| e.into_inner());
             (
                 s.reading.clone(),
@@ -3062,6 +3923,9 @@ impl eframe::App for App {
                 s.last_update,
                 s.targets,
                 s.hist.clone(),
+                s.failing,
+                s.safe_channels,
+                s.write_failing,
             )
         };
         // GPU / drive / CPU-power producers all come from the telemetry hub,
@@ -3166,8 +4030,50 @@ impl eframe::App for App {
             }
         }
 
-        // high-temp alert banner
-        let alerts = build_alerts(&reading.temps, &drive_temps);
+        // alert banner: control-pass channel faults first (highest priority),
+        // then the thermal alerts
+        let mut alerts = channel_status_alerts(safe_channels, write_failing);
+        alerts.extend(build_alerts(&reading.temps, &drive_temps));
+
+        // power roll-up for the rail/instruments; the platform estimate is
+        // fetched (borrowed from the cache) only right before the sensor rail
+        // renders, so the mutable borrow does not span the rest of the frame
+        let measured = measured_power(&snap.cpu_power, &snap.gpu_samples);
+        let est_fans = self.nct.fan_count();
+
+        // first-run capability checklist (plain data assembled once, drawn at
+        // the top of the overview stage when the flag is still unset)
+        let capability: Option<Vec<CapabilityRow>> = if !cfg.first_run_done {
+            let (rgb_found, rgb_detail) = {
+                let g = self.rgb.lock().unwrap_or_else(|e| e.into_inner());
+                match g.as_ref() {
+                    Some(eng) => (
+                        true,
+                        format!("已接管 · {} 段", eng.profile().segments.len()),
+                    ),
+                    None => (false, self.rgb_note.clone()),
+                }
+            };
+            let cpu_temp_ok = reading.temps.iter().any(|(n, _)| n.contains("PECI"));
+            let gpu_name = snap.gpu_samples.first().map(|g| g.name.as_str());
+            let font_name = theme::cjk_font_name();
+            Some(capability_rows(
+                self.nct.chip_name(),
+                self.nct.fan_count(),
+                cpu_temp_ok,
+                &snap.cpu_name,
+                &snap.cpu_power,
+                snap.gpu_source,
+                gpu_name,
+                &snap.storage_summary,
+                rgb_found,
+                &rgb_detail,
+                cfg.backend,
+                font_name.as_deref(),
+            ))
+        } else {
+            None
+        };
 
         // Boot self-test log, built from the *real* machine state (drawn as an
         // overlay at the very end of update, after cfg is published back).
@@ -3217,8 +4123,7 @@ impl eframe::App for App {
         // separate them - no fills, no rounded cards, no shadows.
         let tk = theme::t();
         let (clock, dateline) = clock_strings();
-        let avg_duty = reading.controls_pct.iter().filter_map(|x| *x).sum::<f32>()
-            / reading.controls_pct.len().max(1) as f32;
+        let avg_duty = average_duty(&reading.controls_pct).unwrap_or(0.0);
 
         egui::TopBottomPanel::top("hud")
             .frame(egui::Frame::none().fill(bg()))
@@ -3389,7 +4294,49 @@ impl eframe::App for App {
                 });
         }
 
-        // ------- readout strip: five instruments -------
+        // ------- laptop lock banner: portable hardware is monitor-only -------
+        if crate::config::fan_control_locked() {
+            let mut enable = false;
+            egui::TopBottomPanel::top("laptop_lock")
+                .frame(egui::Frame::none().fill(bg()))
+                .show(ctx, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.add_space(theme::space::GUTTER);
+                        let (tape, _) = ui.allocate_exact_size(
+                            egui::vec2(84.0, 22.0),
+                            egui::Sense::hover(),
+                        );
+                        theme::hazard_stripes(ui.painter(), tape, 7.0, warn(), bg());
+                        ui.painter().text(
+                            tape.center(),
+                            egui::Align2::CENTER_CENTER,
+                            "LOCKED",
+                            theme::Weight::SemiBold.font(theme::size::MICRO),
+                            bg(),
+                        );
+                        ui.add_space(theme::space::UNIT);
+                        ui.label(theme::micro(
+                            "笔记本/便携设备：默认只监测不控速（风扇由主板 EC 控制，写错寄存器风险高）",
+                            warn(),
+                        ));
+                        if theme::chip(ui, "仍然启用（风险自负）", false)
+                            .on_hover_text("解锁所有风扇写入。仅在确认本机 SuperIO 寄存器安全时使用")
+                            .clicked()
+                        {
+                            enable = true;
+                        }
+                    });
+                });
+            if enable {
+                cfg.allow_laptop_fan_control = true;
+                crate::config::apply_laptop_lockout(&cfg);
+                let msg = save_toast(&cfg, "已允许在便携设备上控制风扇（风险自负）".into());
+                self.toast = Some((msg, Instant::now()));
+                glog("laptop fan control enabled by user");
+            }
+        }
+
+        // ------- readout strip: six instruments -------
         egui::TopBottomPanel::top("readouts")
             .frame(egui::Frame::none().fill(bg()))
             .show(ctx, |ui| {
@@ -3399,7 +4346,7 @@ impl eframe::App for App {
                     .find(|(n, _)| n.contains("PECI"))
                     .map(|(_, t)| *t);
                 let hottest_nvme = snap.drives.iter().max_by(|a, b| a.1.total_cmp(&b.1));
-                let pump_rpm = reading.fans_rpm[5];
+                let pump_rpm = reading.fans_rpm.get(5).copied().flatten();
                 let max_duty = reading
                     .controls_pct
                     .iter()
@@ -3449,12 +4396,26 @@ impl eframe::App for App {
                         "%",
                         if max_duty >= 90.0 { hot() } else { accent() },
                     ),
+                    (
+                        "POWER · 实测".to_string(),
+                        measured
+                            .total_w
+                            .map(|w| format!("{w:.0}"))
+                            .unwrap_or_else(|| "—".into()),
+                        "W",
+                        if measured.total_w.is_some() {
+                            theme::t().fg_soft
+                        } else {
+                            text_dim()
+                        },
+                    ),
                 ];
 
                 let mut rects: Vec<egui::Rect> = Vec::new();
                 ui.horizontal(|ui| {
                     ui.add_space(theme::space::GUTTER);
-                    let w = ((ui.available_width() - theme::space::GUTTER * 2.0) / 5.0
+                    let n_inst = instruments.len() as f32;
+                    let w = ((ui.available_width() - theme::space::GUTTER * 2.0) / n_inst
                         - theme::space::COL)
                         .max(88.0);
                     for (label, value, unit, color) in instruments {
@@ -3530,19 +4491,32 @@ impl eframe::App for App {
                                 .on_hover_text("所有通道交回主板，不再写入")
                                 .clicked()
                             {
+                                // Transition against the shared current value so
+                                // an override set from the tray cannot survive a
+                                // "restore BIOS" click.
+                                let _ = self.change_override(OverrideChoice::Restore);
                                 self.restore_all_auto(&mut cfg, &mut ovr);
                             }
                             if theme::chip(ui, "静音", ovr == FanOverride::Quiet)
                                 .on_hover_text("覆盖：所有通道 40%·再点一次取消")
                                 .clicked()
                             {
-                                ovr = if ovr == FanOverride::Quiet {
-                                    FanOverride::None
-                                } else {
-                                    FanOverride::Quiet
-                                };
+                                // Transition against the shared current value
+                                // (not the frame-start copy): a tray-menu
+                                // override that landed mid-frame must not be
+                                // silently overwritten by stale state.
+                                let (old, new) = self.change_override(OverrideChoice::Quiet);
+                                ovr = new;
+                                apply_override_effect(
+                                    self.nct.as_ref(),
+                                    &cfg,
+                                    &reading.temps,
+                                    &snap,
+                                    old,
+                                    new,
+                                );
                                 self.toast = Some((
-                                    if ovr == FanOverride::Quiet {
+                                    if new == FanOverride::Quiet {
                                         "静音模式：所有通道 40%".into()
                                     } else {
                                         "已取消静音，恢复常规控制".into()
@@ -3554,13 +4528,18 @@ impl eframe::App for App {
                                 .on_hover_text("覆盖：所有通道 100%·再点一次取消")
                                 .clicked()
                             {
-                                ovr = if ovr == FanOverride::Full {
-                                    FanOverride::None
-                                } else {
-                                    FanOverride::Full
-                                };
+                                let (old, new) = self.change_override(OverrideChoice::Full);
+                                ovr = new;
+                                apply_override_effect(
+                                    self.nct.as_ref(),
+                                    &cfg,
+                                    &reading.temps,
+                                    &snap,
+                                    old,
+                                    new,
+                                );
                                 self.toast = Some((
-                                    if ovr == FanOverride::Full {
+                                    if new == FanOverride::Full {
                                         "全速散热：所有通道 100%".into()
                                     } else {
                                         "已取消全速，恢复常规控制".into()
@@ -3581,6 +4560,7 @@ impl eframe::App for App {
             });
 
         // ------- left sensor list -------
+        let estimate = self.platform_estimate(&cfg, &snap, &sys, est_fans);
         egui::SidePanel::left("sensors")
             .resizable(false)
             .exact_width(292.0)
@@ -3589,8 +4569,14 @@ impl eframe::App for App {
             .frame(egui::Frame::none().fill(panel()).inner_margin(egui::Margin::symmetric(12.0, 8.0)))
             .show(ctx, |ui| {
                 // sensor list scrolls; the history chart stays pinned below it
-                // (legend ~18 + spacing 8 + chart 100 + separator ~10 + pad)
-                let list_h = (ui.available_height() - 150.0).max(120.0);
+                // (legend ~18 + spacing 8 + chart 100 + separator ~10 + pad;
+                // the extra power legend row takes another ~18 when present)
+                let power_legend = hist
+                    .iter()
+                    .any(|hp| hp.cpu_w.is_some() || hp.gpu_w.is_some());
+                let list_h = (ui.available_height() - 150.0
+                    - if power_legend { 18.0 } else { 0.0 })
+                .max(120.0);
                 egui::ScrollArea::vertical().max_height(list_h).show(ui, |ui| {
                     // ---- headline instrument: heat reactor + core spectrum ----
                     // The reactor's gauge sweeps with CPU temp (30..95 °C), its
@@ -3855,13 +4841,6 @@ impl eframe::App for App {
                                 RowIcon::None,
                             );
                         }
-                        if let Some(p) = g.power_w {
-                            let value = match g.power_limit_w {
-                                Some(limit) if limit > 0.0 => format!("{p:.1} / {limit:.0} W"),
-                                _ => format!("{p:.1} W"),
-                            };
-                            sensor_row(ui, "GPU 功耗", &value, tk.line_dim, RowIcon::None);
-                        }
                         if let Some(f) = g.fan_pct {
                             sensor_row(
                                 ui,
@@ -3871,6 +4850,97 @@ impl eframe::App for App {
                                 RowIcon::None,
                             );
                         }
+                    }
+                    // POWER: measured rows first, then the estimate (weakened
+                    // colour + "估" suffix) so real readings are never confused
+                    // with modelled ones.
+                    ui.add_space(theme::space::HALF);
+                    theme::section(ui, "功耗", Some("POWER"));
+                    match snap.cpu_power.package_w {
+                        Some(w) => {
+                            sensor_row(
+                                ui,
+                                "CPU 封装",
+                                &format!("{w:.1} W"),
+                                tk.fg_soft,
+                                RowIcon::Chip(tk.mark),
+                            );
+                        }
+                        None => {
+                            sensor_row(ui, "CPU 封装", "—", tk.line_dim, RowIcon::Chip(tk.line_dim));
+                        }
+                    }
+                    if let Some(w) = snap.cpu_power.cores_w {
+                        sensor_row(ui, "CPU 核心", &format!("{w:.1} W"), tk.fg_soft, RowIcon::None);
+                    }
+                    if let Some(w) = snap.cpu_power.dram_w {
+                        sensor_row(ui, "CPU 内存域", &format!("{w:.1} W"), tk.fg_soft, RowIcon::None);
+                    }
+                    let gpu_power_rows = snap
+                        .gpu_samples
+                        .iter()
+                        .filter(|g| g.power_w.is_some())
+                        .count();
+                    for g in &snap.gpu_samples {
+                        let Some(p) = g.power_w.filter(|w| w.is_finite() && *w >= 0.0) else {
+                            continue;
+                        };
+                        let label = if gpu_power_rows > 1 {
+                            format!("显卡 {} 功耗", g.index)
+                        } else {
+                            "GPU 功耗".to_string()
+                        };
+                        let value = match g.power_limit_w {
+                            Some(limit) if limit > 0.0 => format!("{p:.1} / {limit:.0} W"),
+                            _ => format!("{p:.1} W"),
+                        };
+                        sensor_row(ui, &label, &value, tk.fg_soft, RowIcon::None);
+                    }
+                    sensor_row(
+                        ui,
+                        "实测合计",
+                        &measured
+                            .total_w
+                            .map(|w| format!("{w:.1} W"))
+                            .unwrap_or_else(|| "—".to_string()),
+                        if measured.total_w.is_some() {
+                            tk.fg_soft
+                        } else {
+                            tk.line_dim
+                        },
+                        RowIcon::None,
+                    )
+                    .on_hover_text("CPU 封装 + 显卡整卡功耗，只累加实际读到的项");
+                    if let Some(est) = estimate {
+                        ui.label(theme::micro("估算值 · 仅供参考", tk.line_dim));
+                        for (name, w) in &est.parts {
+                            if name == "CPU" || name == "显卡" {
+                                continue; // already shown above as measurements
+                            }
+                            sensor_row(
+                                ui,
+                                &format!("{name}（估）"),
+                                &format!("{w:.1} W"),
+                                tk.line_dim,
+                                RowIcon::None,
+                            );
+                        }
+                        sensor_row(
+                            ui,
+                            "整机 DC（估）",
+                            &format!("{:.1} W", est.estimated_w),
+                            tk.line_dim,
+                            RowIcon::None,
+                        )
+                        .on_hover_text("含已测 CPU/显卡与其余部件估算（power::estimate_platform）");
+                        sensor_row(
+                            ui,
+                            "墙插（估）",
+                            &format!("{:.1} W", est.wall_w),
+                            tk.line_dim,
+                            RowIcon::None,
+                        )
+                        .on_hover_text("含电源损耗估算（按 80Plus Gold 约 90% 效率折算）");
                     }
                     ui.add_space(theme::space::HALF);
                     theme::section(ui, "系统", None);
@@ -3910,7 +4980,7 @@ impl eframe::App for App {
                     ui.add_space(theme::space::UNIT);
                     theme::section(ui, "风扇", Some(&format!("{:02}", reading.fans_rpm.len())));
                     for (i, rpm) in reading.fans_rpm.iter().enumerate() {
-                        let duty = reading.controls_pct[i].unwrap_or(0.0);
+                        let duty = reading.controls_pct.get(i).copied().flatten().unwrap_or(0.0);
                         let rpm_s = rpm.map(|v| format!("{v:.0}")).unwrap_or_else(|| "—".into());
                         // same name as the channel card — "通道 3" told the user nothing
                         let chan_name = cfg
@@ -4038,20 +5108,70 @@ impl eframe::App for App {
                     // Cards follow the chip, not the config: `default_with_7`
                     // always builds 7 channels, and a 5-fan chip would other-
                     // wise show two dead cards with no hardware behind them.
-                    let shown = self.nct.fan_count().min(cfg.channels.len());
+                    let shown = self
+                        .nct
+                        .fan_count()
+                        .min(cfg.channels.len())
+                        .min(reading.fans_rpm.len())
+                        .min(reading.controls_pct.len())
+                        .min(targets.len());
                     // have their own tabs, so the cards get the full height and
                     // seven channels read in one glance.
+                    // First-run capability report: what this machine actually
+                    // exposes, and the one sentence that makes the write
+                    // contract unmistakable.
+                    if let Some(rows) = capability.as_deref() {
+                        theme::panel_frame().show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            theme::section(ui, "开始使用", Some("GETTING STARTED"));
+                            ui.label(theme::label("这台机器上程序目前能读到的东西：", tk.fg_soft));
+                            for row in rows {
+                                ui.horizontal(|ui| {
+                                    let mark_color = if row.ok { accent() } else { theme::t().line_dim };
+                                    ui.label(theme::num(
+                                        if row.ok { "✓" } else { "–" },
+                                        theme::size::LABEL,
+                                        theme::Weight::Medium,
+                                        mark_color,
+                                    ));
+                                    ui.add_space(theme::space::HALF);
+                                    ui.label(theme::label(
+                                        &row.name,
+                                        if row.ok { tk.fg } else { tk.muted },
+                                    ));
+                                    ui.add_space(theme::space::UNIT);
+                                    ui.label(theme::label(&row.detail, theme::t().fg_soft));
+                                });
+                            }
+                            ui.add_space(theme::space::HALF);
+                            ui.label(theme::label(
+                                "在你把某条通道设为「交给本程序」（并从「自动」改成曲线/手动）之前，程序不会写任何风扇寄存器。",
+                                tk.fg_soft,
+                            ));
+                            if theme::chip(ui, "知道了", false).clicked() {
+                                cfg.first_run_done = true;
+                                self.toast = Some((
+                                    save_toast(&cfg, "开始使用提示已关闭".into()),
+                                    Instant::now(),
+                                ));
+                            }
+                        });
+                        ui.add_space(theme::space::UNIT);
+                    }
                     theme::section(
                         ui,
                         "风扇通道",
                         Some(&format!("{:02}", shown)),
                     );
                     for i in 0..shown {
-                        let rpm = reading.fans_rpm[i];
-                        let duty = reading.controls_pct[i].unwrap_or(0.0);
-                        let target = targets[i];
+                        let rpm = reading.fans_rpm.get(i).copied().flatten();
+                        let duty = reading.controls_pct.get(i).copied().flatten().unwrap_or(0.0);
+                        let target = targets.get(i).copied().flatten();
                         let is_sel = self.selected_fan == i;
                         let empty_channel = self.chan_stats.get(i).map_or(false, |st| st.empty_channel());
+                        let safe = safe_channels.get(i).copied().unwrap_or(false);
+                        let fail_counting = failing.get(i).copied().unwrap_or(false);
+                        let write_fail = write_failing.get(i).copied().unwrap_or(false);
                         let display_name = channel_display_name(&cfg.channels[i]);
                         let editing = matches!(&self.rename, Some((ri, _)) if *ri == i);
 
@@ -4186,6 +5306,30 @@ impl eframe::App for App {
                                             theme::chip_raw(ui, "未启用·不写入", false, theme::t().warn)
                                                 .on_hover_text(
                                                     "enabled = false:程序完全不碰这个通道(曲线、手动、一键全速/静音、安全兜底都不写),风扇只由 BIOS 控制。要交给我们管,把它改成 true(改完点保存)。",
+                                                );
+                                        }
+                                        if safe {
+                                            // Inverted solid block: the staging
+                                            // language's "current state" stamp.
+                                            theme::chip_raw(
+                                                ui,
+                                                &format!("SAFE {SAFE_DUTY:.0}%"),
+                                                true,
+                                                warn(),
+                                            )
+                                            .on_hover_text(
+                                                "温度源连续失效，已进入安全占空兜底（控制循环持续写入该占空）",
+                                            );
+                                        } else if fail_counting {
+                                            theme::chip_raw(ui, "温度源异常（计数中）", false, warn())
+                                                .on_hover_text(
+                                                    "温度源失效，连续失败计数尚未到切换安全占空的阈值",
+                                                );
+                                        }
+                                        if write_fail {
+                                            theme::chip_raw(ui, "写入失败", false, hot())
+                                                .on_hover_text(
+                                                    "硬件拒绝了占空写入——风扇当前未受本程序控制",
                                                 );
                                         }
                                     }
@@ -4631,35 +5775,11 @@ egui::CollapsingHeader::new(theme::tracked_fitted(
                 });
             });
 
-        // ------- publish frame-local edits + immediate overlay effect -------
-        let prev_ovr = *self.ovr.lock().unwrap_or_else(|e| e.into_inner());
-        *self.ovr.lock().unwrap_or_else(|e| e.into_inner()) = ovr;
-        if prev_ovr != ovr {
-            match ovr {
-                FanOverride::Full | FanOverride::Quiet => {
-                    let duty = if matches!(ovr, FanOverride::Full) { FULL_DUTY } else { QUIET_DUTY };
-                    for (i, c) in cfg.channels.iter().enumerate().take(self.nct.fan_count()) {
-                        if c.hands_off() {
-                            continue; // pump / enabled:false are not dragged along
-                        }
-                        let _ = self.nct.set_duty_pct(i, duty);
-                    }
-                }
-                FanOverride::None => {
-                    // Hand back everything the overlay took over before the
-                    // config is re-applied: an Auto channel has no curve to
-                    // fall back to, so without this it would stay latched at the
-                    // overlay duty in software mode and the BIOS would never get
-                    // it back — the opposite of what the panel promises.
-                    for (i, c) in cfg.channels.iter().enumerate().take(self.nct.fan_count()) {
-                        if matches!(c.mode, FanMode::Auto) {
-                            self.nct.restore_auto(i);
-                        }
-                    }
-                    apply_all_channels(&self.nct, &cfg, &reading.temps, &snap)
-                }
-            }
-        }
+        // ------- publish frame-local edits -------
+        // Overrides are NOT written back here: clicking a control transitions
+        // the shared value under its lock (see `change_override`), so a tray
+        // menu action landing mid-frame is never clobbered by this frame's
+        // stale copy. The immediate hardware effect ran at the click site.
         *self.cfg.lock().unwrap_or_else(|e| e.into_inner()) = cfg;
 
         // ~30 fps while the window is visible (fan icons, duty bars and the
@@ -4910,5 +6030,265 @@ mod tests {
         );
         assert_eq!(renderer_name(eframe::Renderer::Wgpu), "wgpu");
         assert_eq!(renderer_name(eframe::Renderer::Glow), "glow");
+    }
+
+    #[test]
+    fn channel_status_alerts_put_write_failures_before_safe_duty() {
+        let mut safe = [false; FAN_COUNT];
+        let mut write_failing = [false; FAN_COUNT];
+        safe[2] = true;
+        safe[0] = true;
+        write_failing[1] = true;
+        let a = channel_status_alerts(safe, write_failing);
+        assert!(a[0].contains("通道 1 写入失败"), "write failure comes first: {a:?}");
+        assert!(a[0].contains("风扇未受控制"));
+        assert_eq!(a.len(), 3);
+        assert!(a[1].contains("通道 0 温度源失效"));
+        assert!(a[1].contains("安全占空 70%"));
+        assert!(a[2].contains("通道 2 温度源失效"));
+        assert!(channel_status_alerts([false; FAN_COUNT], [false; FAN_COUNT]).is_empty());
+    }
+
+    #[test]
+    fn average_duty_uses_only_reporting_channels() {
+        // 2 of 4 channels report; the old /len() divided by 4 and halved it
+        let pcts = [Some(40.0), None, Some(60.0), None];
+        assert_eq!(average_duty(&pcts), Some(50.0));
+        assert_eq!(average_duty(&[Some(100.0)]), Some(100.0));
+        assert_eq!(average_duty(&[None, None]), None);
+        assert_eq!(average_duty(&[]), None);
+    }
+
+    #[test]
+    fn measured_power_sums_only_reported_values() {
+        let cpu = CpuPower { package_w: Some(50.0), ..Default::default() };
+        let gpus = vec![
+            GpuSample { power_w: Some(100.0), ..Default::default() },
+            GpuSample { power_w: None, ..Default::default() },
+            GpuSample { power_w: Some(25.5), ..Default::default() },
+        ];
+        let m = measured_power(&cpu, &gpus);
+        assert_eq!(m.cpu_w, Some(50.0));
+        assert_eq!(m.gpu_w, Some(125.5));
+        assert_eq!(m.total_w, Some(175.5));
+
+        // nothing measured -> no total, not a fake 0 W
+        let none = measured_power(&CpuPower::default(), &[]);
+        assert_eq!(none, PowerMeasured::default());
+
+        // GPU-only still totals
+        let gpu_only = measured_power(
+            &CpuPower::default(),
+            &[GpuSample { power_w: Some(42.0), ..Default::default() }],
+        );
+        assert_eq!(gpu_only.total_w, Some(42.0));
+    }
+
+    #[test]
+    fn estimate_inputs_align_with_telemetry_and_smbios() {
+        let facts = SystemFacts {
+            chassis: crate::smbios::Chassis::Laptop,
+            dimm_count: 2,
+            installed_ram_gb: 16.0,
+            ..Default::default()
+        };
+        let sys = SysInfo { ram_total: 32.0, ..Default::default() };
+        let mut snap = TelemetrySnapshot::default();
+        snap.cpu_power.package_w = Some(45.0);
+        snap.gpu_samples = vec![
+            GpuSample {
+                vendor: GpuVendor::Nvidia,
+                power_w: Some(80.0),
+                ..Default::default()
+            },
+            GpuSample {
+                vendor: GpuVendor::Unknown,
+                ..Default::default()
+            },
+        ];
+        snap.drive_infos = vec![
+            crate::nvme::DriveInfo { rated_max_power_w: Some(8.0), ..Default::default() },
+            crate::nvme::DriveInfo { rated_max_power_w: None, ..Default::default() },
+        ];
+        let inputs = estimate_inputs(&facts, &sys, &snap, 5);
+        assert_eq!(inputs.dimm_count, Some(2));
+        assert_eq!(inputs.ram_gb, 32.0, "live RAM total wins over SMBIOS capacity");
+        assert_eq!(inputs.drive_count, 2);
+        assert_eq!(inputs.drive_rated_max_w, vec![8.0, UNRATED_DRIVE_W]);
+        assert_eq!(inputs.fan_count, 5);
+        assert_eq!(inputs.cpu_package_w, 45.0);
+        assert_eq!(inputs.gpu_w, 80.0);
+        assert!(inputs.has_discrete_gpu);
+        assert!(inputs.is_laptop);
+
+        // zero DIMM count -> None (capacity fallback inside estimate_platform)
+        let no_dimms = SystemFacts { ..Default::default() };
+        let inputs = estimate_inputs(&no_dimms, &SysInfo::default(), &TelemetrySnapshot::default(), 1);
+        assert_eq!(inputs.dimm_count, None);
+        assert_eq!(inputs.ram_gb, 0.0);
+        assert!(!inputs.has_discrete_gpu);
+        assert!(!inputs.is_laptop);
+    }
+
+    #[test]
+    fn power_estimate_key_tracks_inputs() {
+        let facts = SystemFacts::default();
+        let sys = SysInfo::default();
+        let mut snap = TelemetrySnapshot::default();
+        snap.cpu_power.package_w = Some(20.0);
+        let k = power_estimate_key(&facts, &sys, &snap, 3, None);
+        assert_eq!(k, power_estimate_key(&facts, &sys, &snap, 3, None));
+
+        let mut changed = snap.clone();
+        changed.cpu_power.package_w = Some(25.0);
+        assert_ne!(k, power_estimate_key(&facts, &sys, &changed, 3, None));
+
+        let mut changed = snap.clone();
+        changed.gpu_samples = vec![GpuSample { power_w: Some(80.0), ..Default::default() }];
+        assert_ne!(k, power_estimate_key(&facts, &sys, &changed, 3, None));
+
+        let mut changed = snap.clone();
+        changed.drive_infos = vec![
+            crate::nvme::DriveInfo { rated_max_power_w: Some(8.0), ..Default::default() },
+        ];
+        assert_ne!(k, power_estimate_key(&facts, &sys, &changed, 3, None));
+
+        assert_ne!(k, power_estimate_key(&facts, &sys, &snap, 4, None));
+        assert_ne!(k, power_estimate_key(&facts, &sys, &snap, 3, Some(Instant::now())));
+    }
+
+    #[test]
+    fn capability_rows_report_missing_power_gpu_and_font() {
+        let power_unsupported = CpuPower::default();
+        let rows = capability_rows(
+            "NCT6798D",
+            5,
+            false,
+            "",
+            &power_unsupported,
+            GpuSource::None,
+            None,
+            "",
+            false,
+            "未接管：还没有 fantune-rgb.json",
+            DriverBackend::Auto,
+            None,
+        );
+        let find = |name: &str| rows.iter().find(|r| r.name == name).unwrap();
+        assert_eq!(find("风扇芯片").detail, "NCT6798D · 5 通道");
+        assert!(find("风扇芯片").ok);
+        assert!(!find("CPU 温度").ok);
+        assert!(!find("显卡").ok);
+        assert!(!find("硬盘").ok);
+        let cpu_power = find("CPU 功耗");
+        assert!(!cpu_power.ok);
+        assert_eq!(cpu_power.detail, "不支持");
+        assert!(!find("灯效").ok);
+        let font = find("中文字体");
+        assert!(!font.ok);
+        assert!(font.detail.contains("fonts/"), "actionable hint: {}", font.detail);
+
+        let power_ok = CpuPower {
+            package_w: Some(42.5),
+            source: PowerSource::IntelRapl,
+            ..Default::default()
+        };
+        let rows = capability_rows(
+            "NCT6798D",
+            5,
+            true,
+            "Intel Core i5",
+            &power_ok,
+            GpuSource::Nvml,
+            Some("RTX 3070"),
+            "2 drives",
+            true,
+            "已接管 · 2 段",
+            DriverBackend::Pawnio,
+            Some("msyh.ttc"),
+        );
+        let find = |name: &str| rows.iter().find(|r| r.name == name).unwrap();
+        assert!(find("CPU 功耗").ok);
+        assert!(find("CPU 功耗").detail.contains("42.5 W"));
+        assert!(find("显卡").ok);
+        assert!(find("显卡").detail.contains("RTX 3070"));
+        assert!(find("中文字体").ok);
+        assert_eq!(find("中文字体").detail, "msyh.ttc");
+        assert_eq!(find("驱动后端").detail, "PawnIO");
+    }
+
+    #[test]
+    fn override_after_click_toggles_and_switches() {
+        use FanOverride::*;
+        assert_eq!(override_after_click(None, OverrideChoice::Quiet), Quiet);
+        assert_eq!(override_after_click(Quiet, OverrideChoice::Quiet), None);
+        assert_eq!(override_after_click(Quiet, OverrideChoice::Full), Full);
+        assert_eq!(override_after_click(Full, OverrideChoice::Full), None);
+        assert_eq!(override_after_click(Full, OverrideChoice::Quiet), Quiet);
+        assert_eq!(override_after_click(Full, OverrideChoice::Restore), None);
+        assert_eq!(override_after_click(None, OverrideChoice::Restore), None);
+    }
+
+    #[test]
+    fn curve_value_from_pointer_maps_and_clamps_to_axes() {
+        let rect = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(750.0, 500.0));
+        assert_eq!(curve_value_from_pointer(egui::pos2(0.0, 500.0), rect), [20.0, 0.0]);
+        assert_eq!(curve_value_from_pointer(egui::pos2(750.0, 0.0), rect), [95.0, 100.0]);
+        let mid = curve_value_from_pointer(egui::pos2(375.0, 250.0), rect);
+        assert!((mid[0] - 57.5).abs() < 1e-4);
+        assert!((mid[1] - 50.0).abs() < 1e-4);
+        // outside the rect clamps to the plot edges
+        let out = curve_value_from_pointer(egui::pos2(-50.0, 999.0), rect);
+        assert_eq!(out, [20.0, 0.0]);
+        // degenerate rect never yields NaN
+        let zero = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::Vec2::ZERO);
+        assert_eq!(curve_value_from_pointer(egui::pos2(10.0, 10.0), zero), [20.0, 0.0]);
+    }
+
+    #[test]
+    fn pick_drag_point_finds_the_single_target_within_radius() {
+        let rect = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(750.0, 500.0));
+        let pts = [[40.0, 40.0], [70.0, 80.0]];
+        let p0 = curve_point_px(pts[0], rect);
+        let p1 = curve_point_px(pts[1], rect);
+
+        // empty space -> no target
+        assert_eq!(
+            pick_drag_point(&pts, egui::pos2(375.0, 250.0), rect, CURVE_HIT_RADIUS),
+            None
+        );
+        // on point 0 (even slightly offset) -> point 0
+        assert_eq!(
+            pick_drag_point(&pts, p0 + egui::vec2(4.0, -3.0), rect, CURVE_HIT_RADIUS),
+            Some(0)
+        );
+        // on point 1 -> point 1
+        assert_eq!(
+            pick_drag_point(&pts, p1, rect, CURVE_HIT_RADIUS),
+            Some(1)
+        );
+        // outside the radius -> None
+        assert_eq!(
+            pick_drag_point(&pts, p0 + egui::vec2(CURVE_HIT_RADIUS + 1.0, 0.0), rect, CURVE_HIT_RADIUS),
+            None
+        );
+        // degenerate rect / empty list
+        let zero = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::Vec2::ZERO);
+        assert_eq!(pick_drag_point(&pts, egui::pos2(0.0, 0.0), zero, 10.0), None);
+        assert_eq!(pick_drag_point(&[], p0, rect, 10.0), None);
+    }
+
+    #[test]
+    fn curve_edit_target_is_cleared_only_by_relevant_deletions() {
+        let edit = Some((1usize, 2usize));
+        // deleting the edited point on the same channel clears the lock
+        assert_eq!(curve_edit_after_delete(edit, 1, 2), None);
+        // deleting an earlier point shifts the index -> also clears
+        assert_eq!(curve_edit_after_delete(edit, 1, 0), None);
+        // deleting a later point leaves the target valid
+        assert_eq!(curve_edit_after_delete(edit, 1, 3), edit);
+        // another channel's deletion leaves it valid
+        assert_eq!(curve_edit_after_delete(edit, 2, 2), edit);
+        assert_eq!(curve_edit_after_delete(None, 0, 0), None);
     }
 }
