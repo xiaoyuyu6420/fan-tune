@@ -14,6 +14,7 @@
 //! Declared by hand rather than through a crate: the project already talks to
 //! kernel32 this way, and it keeps the dependency list empty.
 
+use crate::i18n;
 use std::ffi::c_void;
 
 type Handle = *mut c_void;
@@ -313,7 +314,11 @@ impl Device {
         let path = paths
             .into_iter()
             .next()
-            .ok_or_else(|| OpenError::msg("没找到 ARGB 控制器（VID_0CF2 / PID_7750）——设备不在或驱动没起来"))?;
+            .ok_or_else(|| {
+                OpenError::msg(i18n::tr(
+                    "没找到 ARGB 控制器（VID_0CF2 / PID_7750）——设备不在或驱动没起来",
+                ))
+            })?;
         Device::open_path(&path)
     }
 
@@ -324,19 +329,22 @@ impl Device {
         let lower = path.to_ascii_lowercase();
         let wanted_vid = format!("vid_{VENDOR_ID:04x}");
         if !lower.contains(&wanted_vid) {
-            return Err(OpenError::msg(format!("{path} 不是 ARGB 控制器（缺少 {wanted_vid}）")));
+            return Err(OpenError::msg(i18n::trf(
+                "{} 不是 ARGB 控制器（缺少 {}）",
+                &[&path, &wanted_vid],
+            )));
         }
-        let pid = pid_from_path(path).ok_or_else(|| {
-            OpenError::msg(format!("{path} 不是 ARGB 控制器（路径里没有 PID）"))
-        })?;
+        let pid = pid_from_path(path)
+            .ok_or_else(|| OpenError::msg(i18n::trf("{} 不是 ARGB 控制器（路径里没有 PID）", &[&path])))?;
         if !PRODUCT_IDS.contains(&pid) {
             let wanted = PRODUCT_IDS
                 .iter()
                 .map(|p| format!("PID_{p:04X}"))
                 .collect::<Vec<_>>()
                 .join(" / ");
-            return Err(OpenError::msg(format!(
-                "{path} 不是已知 ARGB 控制器（{wanted} 之一才行，实际 PID_{pid:04X}）"
+            return Err(OpenError::msg(i18n::trf(
+                "{} 不是已知 ARGB 控制器（{} 之一才行，实际 PID_{}）",
+                &[&path, &wanted, &format!("{pid:04X}")],
             )));
         }
         unsafe {
@@ -353,8 +361,11 @@ impl Device {
                 let e = GetLastError();
                 return Err(OpenError::win32(
                     match e {
-                        ERROR_ACCESS_DENIED => format!("打不开 ARGB 控制器：拒绝访问（Win32 {e}）"),
-                        _ => format!("CreateFile 失败（Win32 {e}）"),
+                        ERROR_ACCESS_DENIED => i18n::trf(
+                            "打不开 ARGB 控制器：拒绝访问（Win32 {}）",
+                            &[&e],
+                        ),
+                        _ => i18n::trf("CreateFile 失败（Win32 {}）", &[&e]),
                     },
                     e,
                 ));
@@ -364,8 +375,9 @@ impl Device {
                 let e = GetLastError();
                 CloseHandle(handle);
                 return Err(OpenError::win32(
-                    format!(
-                        "WinUsb_Initialize 失败（Win32 {e}）——句柄必须带 FILE_FLAG_OVERLAPPED，且该接口要由 WinUSB 驱动接管"
+                    i18n::trf(
+                        "WinUsb_Initialize 失败（Win32 {}）——句柄必须带 FILE_FLAG_OVERLAPPED，且该接口要由 WinUSB 驱动接管",
+                        &[&e],
                     ),
                     e,
                 ));

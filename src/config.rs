@@ -2,6 +2,8 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::i18n;
+
 /// Location of the live config: next to the executable, independent of the
 /// working directory the process happened to start with (a CWD-relative path
 /// let two diverging fantune.json copies exist — the UI edited one, the repo
@@ -15,6 +17,23 @@ pub fn config_path() -> std::path::PathBuf {
         .ok()
         .and_then(|p| p.parent().map(|d| d.join("fantune.json")))
         .unwrap_or_else(|| std::path::PathBuf::from("fantune.json"))
+}
+
+/// Read only the `language` field before the full [`AppConfig::load`]. A load
+/// warning is built while loading, so the UI needs the configured language
+/// first to emit that warning in the right language. Anything unreadable or
+/// unrecognised yields `""` (follow the system UI language).
+pub fn peek_language_code() -> String {
+    let path = config_path();
+    std::fs::read_to_string(path)
+        .ok()
+        .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
+        .and_then(|v| {
+            v.get("language")
+                .and_then(|l| l.as_str())
+                .map(str::to_string)
+        })
+        .unwrap_or_default()
 }
 
 #[derive(Clone, Copy, PartialEq, Serialize, Deserialize, Debug)]
@@ -332,9 +351,9 @@ impl AppConfig {
                     if let Ok(cfg) = serde_json::from_str::<AppConfig>(&s) {
                         return (
                             cfg.sanitized(),
-                            Some(format!(
+                            Some(i18n::trf(
                                 "主配置文件缺失\n\n已改用上一版备份：{}\n请尽快保存一次配置以重建主文件",
-                                bak.display()
+                                &[&bak.display()],
                             )),
                         );
                     }
@@ -344,9 +363,9 @@ impl AppConfig {
                     // user's curves with the defaults.
                     return (
                         AppConfig::default_with_7(),
-                        Some(format!(
-                            "主配置文件缺失，且备份 {} 也无法使用（{e:?}）\n\n本次使用默认配置；退出时会用它覆盖主文件，如需找回旧曲线请先备份该文件",
-                            bak.display()
+                        Some(i18n::trf(
+                            "主配置文件缺失，且备份 {} 也无法使用（{}）\n\n本次使用默认配置；退出时会用它覆盖主文件，如需找回旧曲线请先备份该文件",
+                            &[&bak.display(), &format!("{e:?}")],
                         )),
                     );
                 }
@@ -363,19 +382,18 @@ impl AppConfig {
                     if let Ok(cfg) = serde_json::from_str::<AppConfig>(&s) {
                         return (
                             cfg.sanitized(),
-                            Some(format!(
-                                "配置文件解析失败（{e}）\n\n已改用上一版备份：{}\n损坏的文件保留为：{}",
-                                bak.display(),
-                                corrupt.display()
+                            Some(i18n::trf(
+                                "配置文件解析失败（{}）\n\n已改用上一版备份：{}\n损坏的文件保留为：{}",
+                                &[&e, &bak.display(), &corrupt.display()],
                             )),
                         );
                     }
                 }
                 (
                     AppConfig::default_with_7(),
-                    Some(format!(
-                        "配置文件解析失败（{e}）\n\n损坏的文件已保留为：{}\n本次使用默认配置",
-                        corrupt.display()
+                    Some(i18n::trf(
+                        "配置文件解析失败（{}）\n\n损坏的文件已保留为：{}\n本次使用默认配置",
+                        &[&e, &corrupt.display()],
                     )),
                 )
             }
@@ -470,11 +488,13 @@ impl AppConfig {
         let path = config_path();
         let text = serde_json::to_string_pretty(self).map_err(|e| e.to_string())?;
         let tmp = path.with_extension("json.new");
-        std::fs::write(&tmp, text).map_err(|e| format!("写入 {} 失败：{e}", tmp.display()))?;
+        std::fs::write(&tmp, text)
+            .map_err(|e| i18n::trf("写入 {} 失败：{}", &[&tmp.display(), &e]))?;
         if path.exists() {
             let _ = std::fs::copy(&path, path.with_extension("json.bak"));
         }
-        std::fs::rename(&tmp, &path).map_err(|e| format!("替换 {} 失败：{e}", path.display()))
+        std::fs::rename(&tmp, &path)
+            .map_err(|e| i18n::trf("替换 {} 失败：{}", &[&path.display(), &e]))
     }
 }
 

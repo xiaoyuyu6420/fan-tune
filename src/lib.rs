@@ -6,4 +6,5 @@
 //! calibration, which must run *without* elevation so it can be started from a
 //! normal shell. Everything else stays inside the GUI binary.
 
+pub mod i18n;
 pub mod rgb;

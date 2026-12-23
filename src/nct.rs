@@ -4,6 +4,7 @@
 //! Register maps ported from LibreHardwareMonitor Nct677X.cs / LpcIO.cs (0.9.5).
 
 use crate::driver::Driver;
+use crate::i18n;
 
 /// The application's channel count — the UI, the config and the control engine
 /// are built around 7 channels. The detected chip may have fewer fans: those
@@ -356,9 +357,14 @@ impl Nct<Driver> {
             };
             if !spec.usable {
                 let _ = driver.write_io_port(reg_port, 0xAA);
-                return Err(format!(
-                    "检测到 {}（id 0x{id:02X} rev 0x{rev:02X}），但本程序不能驱动它：\n{}",
-                    spec.name, spec.note
+                return Err(i18n::trf(
+                    "检测到 {}（id 0x{} rev 0x{}），但本程序不能驱动它：\n{}",
+                    &[
+                        &i18n::tr(spec.name),
+                        &format!("{id:02X}"),
+                        &format!("{rev:02X}"),
+                        &i18n::tr(spec.note),
+                    ],
                 ));
             }
             // The chip answered and we have a map for it: let the PawnIO module
@@ -463,13 +469,13 @@ impl Nct<Driver> {
                 }
             }
         }
-        Err(format!(
+        Err(i18n::trf(
             "0x2E/0x4E 上都没有找到支持的 Nuvoton 芯片。读到的 id/rev：{}",
-            if seen.is_empty() {
-                "无响应".to_string()
+            &[&if seen.is_empty() {
+                i18n::tr("无响应").to_string()
             } else {
                 seen.join(" / ")
-            }
+            }],
         ))
     }
 
@@ -600,7 +606,7 @@ impl<D: PortIo + Clone> Nct<D> {    /// Register read with a bank cache.
             // dropping them silently
             let name = match probe {
                 Some(n) => n.to_string(),
-                None => format!("未知路由 #{slot}"),
+                None => i18n::trf("未知路由 #{}", &[&slot]),
             };
             let Some(int_byte) = self.read_reg_cached(reg, bank) else {
                 // dead transaction: publish nothing — not a value, not a row.
@@ -754,9 +760,9 @@ impl<D: PortIo + Clone> Nct<D> {    /// Register read with a bank cache.
         if index >= self.spec.fans {
             // Refusing here is a safety property, not an error path: above the
             // chip's fan count those registers belong to other functions.
-            return Err(format!(
-                "通道 {index} 在 {} 上不存在（本机共 {} 个风扇通道）",
-                self.spec.name, self.spec.fans
+            return Err(i18n::trf(
+                "通道 {} 在 {} 上不存在（本机共 {} 个风扇通道）",
+                &[&index, &i18n::tr(self.spec.name), &self.spec.fans],
             ));
         }
         // Sidecar IO happens before the io lock: the file is read exactly

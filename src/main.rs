@@ -11,6 +11,8 @@ mod smbios;
 mod telemetry;
 mod ui;
 
+pub use fan_tune::i18n;
+
 use control::{ControlPass, PassInput};
 use config::AppConfig;
 use driver::Driver;
@@ -695,6 +697,10 @@ fn is_elevated() -> bool {
 /// hardware lock like any controller, so it should be run with the GUI
 /// stopped. The output is English on purpose: it is meant to be pasted.
 fn cmd_doctor() {
+    // The report is meant to be pasted into issues, so keep every fragment
+    // (config warnings, chip/driver notes) in English regardless of the UI
+    // language setting.
+    i18n::set_language(i18n::Lang::En);
     let exe_dir = std::env::current_exe().ok().and_then(|e| e.parent().map(|d| d.to_path_buf()));
     println!("fan-tune {} — doctor", env!("CARGO_PKG_VERSION"));
     println!();

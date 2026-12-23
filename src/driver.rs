@@ -18,6 +18,7 @@
 //! `read_msr` (plus the AMD/PCI accessors), so the choice of backend is
 //! invisible above this file.
 
+use crate::i18n;
 use std::ffi::c_void;
 use std::sync::Arc;
 use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE};
@@ -408,7 +409,7 @@ impl Driver {
             // single controller, so a successor waits here instead of racing
             // the predecessor for the chip.
             let Some(lock) = HardwareLock::acquire() else {
-                last_err = "风扇硬件正被另一个实例占用（等它退出）".to_string();
+                last_err = i18n::tr("风扇硬件正被另一个实例占用（等它退出）").to_string();
                 if attempt == 0 {
                     dlog("hardware lock held by another controller — waiting");
                 }
@@ -753,10 +754,9 @@ pub fn environment_hint() -> Option<String> {
         } else {
             "LpcIO.bin / IntelMSR.bin"
         };
-        notes.push(format!(
-            "没有可用的 PawnIO（驱动没装，或 exe 旁边缺 {modules}）。\
-             装上它（pawnio.eu，约 5 MB）可以让本程序彻底绕开 WinRing0：\
-             微软签名驱动 + 签名模块，不在易受攻击驱动名单里，也不会被 Defender 报 HackTool。"
+        notes.push(i18n::trf(
+            "没有可用的 PawnIO（驱动没装，或 exe 旁边缺 {}）。装上它（pawnio.eu，约 5 MB）可以让本程序彻底绕开 WinRing0：微软签名驱动 + 签名模块，不在易受攻击驱动名单里，也不会被 Defender 报 HackTool。",
+            &[&modules],
         ));
     }
     // HVCI status key: code integrity writes `Enabled = 1` under Scenarios\
@@ -774,9 +774,10 @@ pub fn environment_hint() -> Option<String> {
         != 0
     {
         notes.push(
-            "「内核隔离 / 内存完整性（HVCI）」开着：Windows 会拒绝加载 WinRing0x64.sys。\n\
-             关掉它（Windows 安全中心 → 设备安全性 → 内核隔离 → 内存完整性）再重启。"
-                .to_string(),
+            i18n::tr(
+                "「内核隔离 / 内存完整性（HVCI）」开着：Windows 会拒绝加载 WinRing0x64.sys。\n关掉它（Windows 安全中心 → 设备安全性 → 内核隔离 → 内存完整性）再重启。",
+            )
+            .to_string(),
         );
     }
     // AMD machines can run without the MSR module (fan control keeps working,
@@ -786,9 +787,10 @@ pub fn environment_hint() -> Option<String> {
         && module_bytes(AMDMSR_MODULE).is_none()
     {
         notes.push(
-            "exe 旁边缺 AMDFamily17.bin：风扇控制不受影响，但读不到 CPU 温度。\
-             用 tools/fetch-driver-assets.ps1 补齐它。"
-                .to_string(),
+            i18n::tr(
+                "exe 旁边缺 AMDFamily17.bin：风扇控制不受影响，但读不到 CPU 温度。用 tools/fetch-driver-assets.ps1 补齐它。",
+            )
+            .to_string(),
         );
     }
     // Smart App Control state (MS Learn, App Control for Business:
@@ -804,19 +806,19 @@ pub fn environment_hint() -> Option<String> {
         == 1
     {
         notes.push(
-            "「智能应用控制」处于开启（强制）状态：Windows 会拦截像 WinRing0x64.sys 这样的驱动。\n\
-             关闭它（Windows 安全中心 → 应用和浏览器控制 → 智能应用控制设置）。\
-             「评估」模式只记录不拦截，不会导致加载失败。"
-                .to_string(),
+            i18n::tr(
+                "「智能应用控制」处于开启（强制）状态：Windows 会拦截像 WinRing0x64.sys 这样的驱动。\n关闭它（Windows 安全中心 → 应用和浏览器控制 → 智能应用控制设置）。「评估」模式只记录不拦截，不会导致加载失败。",
+            )
+            .to_string(),
         );
     }
     if let Ok(exe) = std::env::current_exe() {
         if let Some(dir) = exe.parent() {
             let sys = dir.join(DRIVER_FILE);
             if !sys.exists() {
-                notes.push(format!(
+                notes.push(i18n::trf(
                     "驱动文件不见了：{}\n多半被杀毒软件当成 HackTool 隔离了——在 Defender 的「保护历史记录」里恢复，并给它加排除项。",
-                    sys.display()
+                    &[&sys.display()],
                 ));
             }
         }

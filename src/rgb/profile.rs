@@ -6,6 +6,7 @@
 //! badly, and a machine that never ran the light setup must never have its
 //! lights touched. The profile file *is* the consent.
 
+use crate::i18n;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
@@ -92,7 +93,7 @@ impl RgbProfile {
                     if let Ok(p) = serde_json::from_str::<RgbProfile>(&s) {
                         return (
                             Some(p),
-                            Some(format!("灯光主配置缺失，已改用备份 {}", bak.display())),
+                            Some(i18n::trf("灯光主配置缺失，已改用备份 {}", &[&bak.display()])),
                         );
                     }
                 }
@@ -109,15 +110,18 @@ impl RgbProfile {
                     if let Ok(p) = serde_json::from_str::<RgbProfile>(&s) {
                         return (
                             Some(p),
-                            Some(format!("灯光配置解析失败（{e}），已改用上一版备份 {}", bak.display())),
+                            Some(i18n::trf(
+                                "灯光配置解析失败（{}），已改用上一版备份 {}",
+                                &[&e, &bak.display()],
+                            )),
                         );
                     }
                 }
                 (
                     None,
-                    Some(format!(
-                        "灯光配置解析失败（{e}），损坏文件保留为 {}，本次不动灯",
-                        corrupt.display()
+                    Some(i18n::trf(
+                        "灯光配置解析失败（{}），损坏文件保留为 {}，本次不动灯",
+                        &[&e, &corrupt.display()],
                     )),
                 )
             }
@@ -136,7 +140,8 @@ impl RgbProfile {
         let text = serde_json::to_string_pretty(self).map_err(|e| e.to_string())?;
         let tmp = path.with_extension("json.new");
         let bak = path.with_extension("json.bak");
-        std::fs::write(&tmp, &text).map_err(|e| format!("写入 {} 失败：{e}", tmp.display()))?;
+        std::fs::write(&tmp, &text)
+            .map_err(|e| i18n::trf("写入 {} 失败：{}", &[&tmp.display(), &e]))?;
         // Refresh the backup *before* the rename. After a corrupt-file recovery
         // the main file can be missing (it was renamed away) or the `.bak` can
         // be gone / a revision behind; either way a plain "copy main to bak"
@@ -146,7 +151,8 @@ impl RgbProfile {
         } else {
             let _ = std::fs::copy(path, &bak);
         }
-        std::fs::rename(&tmp, path).map_err(|e| format!("替换 {} 失败：{e}", path.display()))
+        std::fs::rename(&tmp, path)
+            .map_err(|e| i18n::trf("替换 {} 失败：{}", &[&path.display(), &e]))
     }
 
     pub fn max_fps(&self) -> f32 {

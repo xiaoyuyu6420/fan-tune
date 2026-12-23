@@ -15,6 +15,7 @@ pub mod effects;
 pub mod profile;
 pub mod transport;
 
+use crate::i18n;
 use std::time::Instant;
 
 pub use controller::{Output, OUTPUTS};
@@ -187,10 +188,10 @@ impl RgbEngine {
     /// them a tick later.
     pub fn take_device(&mut self) -> Result<(), String> {
         if self.suspended {
-            return Err("灯已交还给系统（挂起中）：先 resume() 才能重新接管".to_string());
+            return Err(i18n::tr("灯已交还给系统（挂起中）：先 resume() 才能重新接管").to_string());
         }
         if self.health == Health::HardDown {
-            return Err("连续写入失败已熔断：设备疑似离线，先 recover() 再重试".to_string());
+            return Err(i18n::tr("连续写入失败已熔断：设备疑似离线，先 recover() 再重试").to_string());
         }
         if self.ctrl.is_none() {
             self.ctrl = Some(
@@ -293,7 +294,10 @@ impl RgbEngine {
                     // A failed write drops the cache so the next pass retries
                     // from scratch instead of believing the wire is current.
                     self.last[o] = None;
-                    let msg = format!("{} 写入失败（Win32 {e}）", OUTPUTS[o].name);
+                    let msg = i18n::trf(
+                        "{} 写入失败（Win32 {}）",
+                        &[&i18n::tr(OUTPUTS[o].name), &e],
+                    );
                     self.last_error = Some(msg.clone());
                     self.health = health_step(self.health, true);
                     if self.health == Health::HardDown {
@@ -314,19 +318,19 @@ impl RgbEngine {
     pub fn read_output(&self, output: usize) -> Result<Vec<[u8; 3]>, String> {
         let out = OUTPUTS
             .get(output)
-            .ok_or_else(|| format!("输出 {output} 不存在"))?;
+            .ok_or_else(|| i18n::trf("输出 {} 不存在", &[&output]))?;
         self.ctrl
             .as_ref()
-            .ok_or_else(|| "控制器已让给校准工具".to_string())?
+            .ok_or_else(|| i18n::tr("控制器已让给校准工具").to_string())?
             .read_leds(out, out.leds)
-            .map_err(|e| format!("读取 {} 失败（Win32 {e}）", out.name))
+            .map_err(|e| i18n::trf("读取 {} 失败（Win32 {}）", &[&i18n::tr(out.name), &e]))
     }
 
     /// Status register dump (diagnostics).
     pub fn status(&mut self) -> String {
         match self.ctrl.as_mut() {
             Some(c) => c.status(),
-            None => "控制器已让给校准工具".to_string(),
+            None => i18n::tr("控制器已让给校准工具").to_string(),
         }
     }
 
@@ -343,7 +347,7 @@ impl RgbEngine {
     pub fn release(&mut self) -> Result<(), String> {
         if let Some(ctrl) = self.ctrl.as_mut() {
             ctrl.release()
-                .map_err(|e| format!("还灯给系统失败（Win32 {e}）"))?;
+                .map_err(|e| i18n::trf("还灯给系统失败（Win32 {}）", &[&e]))?;
         }
         self.suspend();
         Ok(())

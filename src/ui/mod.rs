@@ -15,6 +15,7 @@ use std::time::{Duration, Instant};
 
 use crate::algo::SAFE_DUTY;
 use crate::config::{eval_curve, AppConfig, DriverBackend, FanChannelConfig, FanMode, FanProfile, SourceCombine};
+use crate::i18n;
 use crate::control::{ControlPass, FULL_DUTY, PassInput, QUIET_DUTY};
 use crate::gpu::{GpuSample, GpuSource, GpuVendor};
 use crate::nct::{Nct, NctReading, FAN_COUNT};
@@ -41,12 +42,12 @@ fn build_alerts(temps: &[(String, f32)], nvme: &[(usize, f32)]) -> Vec<String> {
     let mut out = Vec::new();
     if let Some(t) = temps.iter().find(|(n, _)| n.contains("PECI")).map(|(_, t)| *t) {
         if t >= ALERT_CPU_C {
-            out.push(format!("CPU {t:.0}°C 过热"));
+            out.push(i18n::trf("CPU {}°C 过热", &[&format!("{t:.0}")]));
         }
     }
     for (i, t) in nvme {
         if *t >= ALERT_DISK_C {
-            out.push(format!("硬盘 {i} {t:.0}°C 偏高"));
+            out.push(i18n::trf("硬盘 {} {}°C 偏高", &[&i, &format!("{t:.0}")]));
         }
     }
     out
@@ -66,12 +67,15 @@ fn channel_status_alerts(safe_channels: [bool; FAN_COUNT], write_failing: [bool;
     let mut out = Vec::new();
     for i in 0..FAN_COUNT {
         if write_failing[i] {
-            out.push(format!("通道 {i} 写入失败：风扇未受控制"));
+            out.push(i18n::trf("通道 {} 写入失败：风扇未受控制", &[&i]));
         }
     }
     for i in 0..FAN_COUNT {
         if safe_channels[i] {
-            out.push(format!("通道 {i} 温度源失效 — 安全占空 {SAFE_DUTY:.0}%"));
+            out.push(i18n::trf(
+                "通道 {} 温度源失效 — 安全占空 {}%",
+                &[&i, &format!("{SAFE_DUTY:.0}")],
+            ));
         }
     }
     out
@@ -240,7 +244,7 @@ fn power_source_label(s: PowerSource) -> &'static str {
     match s {
         PowerSource::IntelRapl => "Intel RAPL",
         PowerSource::AmdRapl => "AMD RAPL",
-        PowerSource::None => "不支持",
+        PowerSource::None => i18n::tr("不支持"),
     }
 }
 
@@ -250,13 +254,13 @@ fn gpu_source_label(s: GpuSource) -> &'static str {
         GpuSource::Adl => "ADL",
         GpuSource::Igcl => "IGCL",
         GpuSource::NvidiaSmi => "nvidia-smi",
-        GpuSource::None => "未检测到",
+        GpuSource::None => i18n::tr("未检测到"),
     }
 }
 
 fn backend_label(b: DriverBackend) -> &'static str {
     match b {
-        DriverBackend::Auto => "自动（首个可用后端）",
+        DriverBackend::Auto => i18n::tr("自动（首个可用后端）"),
         DriverBackend::Winring0 => "WinRing0",
         DriverBackend::Pawnio => "PawnIO",
     }
@@ -297,11 +301,11 @@ fn capability_rows(
 
     rows.push(CapabilityRow::new(
         !chip_name.is_empty(),
-        "风扇芯片",
+        i18n::tr("风扇芯片"),
         if chip_name.is_empty() {
-            "未检测到".to_string()
+            i18n::tr("未检测到").to_string()
         } else {
-            format!("{chip_name} · {fans} 通道")
+            i18n::trf("{} · {} 通道", &[&chip_name, &fans])
         },
     ));
 
@@ -312,9 +316,9 @@ fn capability_rows(
             cpu_name.to_string()
         }
     } else {
-        "未检测到 PECI 温度源".to_string()
+        i18n::tr("未检测到 PECI 温度源").to_string()
     };
-    rows.push(CapabilityRow::new(cpu_temp_ok, "CPU 温度", cpu_detail));
+    rows.push(CapabilityRow::new(cpu_temp_ok, i18n::tr("CPU 温度"), cpu_detail));
 
     let gpu_ok = gpu_source != GpuSource::None;
     let gpu_detail = match (gpu_ok, gpu_name) {
@@ -324,13 +328,13 @@ fn capability_rows(
         (true, _) => gpu_source_label(gpu_source).to_string(),
         (false, _) => gpu_source_label(gpu_source).to_string(),
     };
-    rows.push(CapabilityRow::new(gpu_ok, "显卡", gpu_detail));
+    rows.push(CapabilityRow::new(gpu_ok, i18n::tr("显卡"), gpu_detail));
 
     rows.push(CapabilityRow::new(
         !storage_summary.is_empty(),
-        "硬盘",
+        i18n::tr("硬盘"),
         if storage_summary.is_empty() {
-            "未检测到".to_string()
+            i18n::tr("未检测到").to_string()
         } else {
             storage_summary.to_string()
         },
@@ -345,16 +349,16 @@ fn capability_rows(
     } else {
         power_source_label(power.source).to_string()
     };
-    rows.push(CapabilityRow::new(power_ok, "CPU 功耗", power_detail));
+    rows.push(CapabilityRow::new(power_ok, i18n::tr("CPU 功耗"), power_detail));
 
-    rows.push(CapabilityRow::new(rgb_found, "灯效", rgb_detail.to_string()));
-    rows.push(CapabilityRow::new(true, "驱动后端", backend_label(backend)));
+    rows.push(CapabilityRow::new(rgb_found, i18n::tr("灯效"), rgb_detail.to_string()));
+    rows.push(CapabilityRow::new(true, i18n::tr("驱动后端"), backend_label(backend)));
 
     let (font_ok, font_detail) = match cjk_font {
         Some(name) if !name.is_empty() => (true, name.to_string()),
-        _ => (false, "未找到（可把字体放到 exe 旁 fonts/）".to_string()),
+        _ => (false, i18n::tr("未找到（可把字体放到 exe 旁 fonts/）").to_string()),
     };
-    rows.push(CapabilityRow::new(font_ok, "中文字体", font_detail));
+    rows.push(CapabilityRow::new(font_ok, i18n::tr("中文字体"), font_detail));
 
     rows
 }
@@ -477,9 +481,9 @@ fn drive_display_name(i: usize, model: &str) -> String {
         if model.chars().count() > 24 {
             short.push('…');
         }
-        format!("硬盘 {i} · {short}")
+        i18n::trf("硬盘 {} · {}", &[&i, &short])
     } else {
-        format!("硬盘 {i}")
+        i18n::trf("硬盘 {}", &[&i])
     }
 }
 
@@ -717,18 +721,18 @@ fn draw_history(ui: &mut egui::Ui, hist: &VecDeque<HistPoint>) {
         ui.label(theme::micro(text, tk.mark));
     };
     ui.horizontal(|ui| {
-        ui.label(theme::micro("历史", tk.muted));
+        ui.label(theme::micro(i18n::tr("历史"), tk.muted));
         legend(ui, accent(), "CPU");
-        legend(ui, tk.fg_soft, "最热硬盘");
-        legend(ui, tk.mark, "最大占空");
+        legend(ui, tk.fg_soft, i18n::tr("最热硬盘"));
+        legend(ui, tk.mark, i18n::tr("最大占空"));
     });
     let has_power = hist.iter().any(|hp| hp.cpu_w.is_some() || hp.gpu_w.is_some());
     if has_power {
         // Power lives on its own scale (watts, not °C/%), so it gets its own
         // legend row rather than pretending to share the temperature axis.
         ui.horizontal(|ui| {
-            legend(ui, tk.power_color(), "CPU 功耗");
-            legend(ui, tk.gpu_power_color(), "GPU 功耗");
+            legend(ui, tk.power_color(), i18n::tr("CPU 功耗"));
+            legend(ui, tk.gpu_power_color(), i18n::tr("GPU 功耗"));
         });
     }
     // spread statistics — min..max per series in the legend row, so the
@@ -745,17 +749,26 @@ fn draw_history(ui: &mut egui::Ui, hist: &VecDeque<HistPoint>) {
         (lo <= hi).then_some((lo, hi))
     };
     if let Some((lo, hi)) = spread(&|hp| hp.cpu) {
-        ui.label(theme::micro(&format!("CPU {lo:.0}–{hi:.0}°"), tk.line_dim));
+        ui.label(theme::micro(
+            &i18n::trf("CPU {}–{}°", &[&format!("{lo:.0}"), &format!("{hi:.0}")]),
+            tk.line_dim,
+        ));
     }
     if let Some((lo, hi)) = spread(&|hp| hp.nvme) {
-        ui.label(theme::micro(&format!("盘 {lo:.0}–{hi:.0}°"), tk.line_dim));
+        ui.label(theme::micro(
+            &i18n::trf("盘 {}–{}°", &[&format!("{lo:.0}"), &format!("{hi:.0}")]),
+            tk.line_dim,
+        ));
     }
     if let Some((lo, hi)) = spread(&|hp| hp.cpu_w.or(hp.gpu_w)) {
-        ui.label(theme::micro(&format!("功 {lo:.0}–{hi:.0}W"), tk.line_dim));
+        ui.label(theme::micro(
+            &i18n::trf("功 {}–{}W", &[&format!("{lo:.0}"), &format!("{hi:.0}")]),
+            tk.line_dim,
+        ));
     }
     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
         ui.add_space(theme::space::HALF);
-        ui.label(theme::micro("近 10 分钟", tk.line_dim));
+        ui.label(theme::micro(i18n::tr("近 10 分钟"), tk.line_dim));
     });
     let (rect, _) = ui.allocate_exact_size(
         egui::vec2(ui.available_width(), 100.0),
@@ -769,7 +782,7 @@ fn draw_history(ui: &mut egui::Ui, hist: &VecDeque<HistPoint>) {
         p.text(
             rect.center(),
             egui::Align2::CENTER_CENTER,
-            "采集中...",
+            i18n::tr("采集中..."),
             theme::Weight::Regular.font(theme::size::LABEL),
             text_dim(),
         );
@@ -977,7 +990,9 @@ fn focus_existing_window() -> bool {
         fn ShowWindow(h: *mut core::ffi::c_void, cmd: i32) -> i32;
         fn SetForegroundWindow(h: *mut core::ffi::c_void) -> i32;
     }
-    let title: Vec<u16> = "fan-tune · 风扇调校\0".encode_utf16().collect();
+    let title: Vec<u16> = format!("{}\0", i18n::tr("fan-tune · 风扇调校"))
+        .encode_utf16()
+        .collect();
     unsafe {
         let h = FindWindowW(std::ptr::null(), title.as_ptr());
         if h.is_null() {
@@ -1005,7 +1020,9 @@ fn wake_own_window() {
         fn ShowWindow(h: *mut core::ffi::c_void, cmd: i32) -> i32;
         fn SetForegroundWindow(h: *mut core::ffi::c_void) -> i32;
     }
-    let title: Vec<u16> = "fan-tune · 风扇调校\0".encode_utf16().collect();
+    let title: Vec<u16> = format!("{}\0", i18n::tr("fan-tune · 风扇调校"))
+        .encode_utf16()
+        .collect();
     unsafe {
         let h = FindWindowW(std::ptr::null(), title.as_ptr());
         if h.is_null() {
@@ -1386,8 +1403,17 @@ fn rgb_inputs(
     inp
 }
 
-/// Strategy kinds the panel offers, in menu order.
-const STRATEGY_KINDS: [&str; 6] = ["关闭", "固定色", "温度色阶", "温度水位", "占空色", "状态色"];
+/// Strategy kinds the panel offers, in menu order (translated at read time).
+fn strategy_kinds() -> [&'static str; 6] {
+    [
+        i18n::tr("关闭"),
+        i18n::tr("固定色"),
+        i18n::tr("温度色阶"),
+        i18n::tr("温度水位"),
+        i18n::tr("占空色"),
+        i18n::tr("状态色"),
+    ]
+}
 
 fn strategy_kind(s: &Strategy) -> usize {
     match s {
@@ -1401,7 +1427,7 @@ fn strategy_kind(s: &Strategy) -> usize {
 }
 
 fn strategy_kind_label(s: &Strategy) -> &'static str {
-    STRATEGY_KINDS[strategy_kind(s)]
+    strategy_kinds()[strategy_kind(s)]
 }
 
 /// Switch a segment to another strategy kind, carrying over the colours the
@@ -1466,7 +1492,7 @@ fn source_combo(ui: &mut egui::Ui, id: usize, source: &mut String, keys: &[Strin
 fn save_toast(cfg: &AppConfig, msg: String) -> String {
     match cfg.save() {
         Ok(()) => msg,
-        Err(e) => format!("{msg}（保存失败：{e}）"),
+        Err(e) => i18n::trf("{}（保存失败：{}）", &[&msg, &e]),
     }
 }
 
@@ -1619,8 +1645,8 @@ pub fn run(minimized: bool) -> Result<(), String> {
             // dead-end message box
             if !focus_existing_window() {
                 msg_box(
-                    "fan-tune 已在后台运行（正在启动中，稍后托盘图标会出现）。",
-                    "风扇调校",
+                    i18n::tr("fan-tune 已在后台运行（正在启动中，稍后托盘图标会出现）。"),
+                    i18n::tr("风扇调校"),
                 );
             }
             return Err("another GUI instance is already running".into());
@@ -1628,8 +1654,12 @@ pub fn run(minimized: bool) -> Result<(), String> {
     };
 
     // Config first: it decides which ring-0 backend to prefer (and a corrupt
-    // file is worth telling the user about before we touch hardware).
+    // file is worth telling the user about before we touch hardware). Peek the
+    // language before the full load so the load warning is already emitted in
+    // the configured language.
+    i18n::set_language(i18n::lang_for_code(&crate::config::peek_language_code()));
     let (cfg_loaded, cfg_warn) = AppConfig::load();
+    i18n::set_language(effective_lang(&cfg_loaded));
     if let Some(w) = &cfg_warn {
         // The curves cannot be re-derived, so the user has to know their file
         // was moved aside. Never a modal for an autostart (tray) instance: a
@@ -1637,7 +1667,7 @@ pub fn run(minimized: bool) -> Result<(), String> {
         // hardware lock.
         glog(&format!("config problem: {w}"));
         if !minimized {
-            msg_box(w, "风扇调校 · 配置问题");
+            msg_box(w, i18n::tr("风扇调校 · 配置问题"));
         }
     }
     let backend_pref = cfg_loaded.backend;
@@ -1703,15 +1733,13 @@ pub fn run(minimized: bool) -> Result<(), String> {
                     if round == 2 && !warned && !minimized {
                         warned = true;
                         let hint = crate::driver::environment_hint()
-                            .map(|h| format!("\n\n还可能是因为：\n{h}"))
+                            .map(|h| i18n::trf("\n\n还可能是因为：\n{}", &[&h]))
                             .unwrap_or_default();
-                        let msg = format!(
-                            "风扇驱动暂时打不开，已在后台自动重试（每 30 秒一次，最多约 8 分钟）。\n\n\
-                             最后一次错误：{last_err}\n\n\
-                             界面会在驱动就绪后自动出现，无需等这个提示。\n\
-                             如果一直失败：重启电脑即可恢复。{hint}"
+                        let msg = i18n::trf(
+                            "风扇驱动暂时打不开，已在后台自动重试（每 30 秒一次，最多约 8 分钟）。\n\n最后一次错误：{}\n\n界面会在驱动就绪后自动出现，无需等这个提示。\n如果一直失败：重启电脑即可恢复。{}",
+                            &[&last_err, &hint],
                         );
-                        std::thread::spawn(move || msg_box(&msg, "风扇调校 · 自动重试中"));
+                        std::thread::spawn(move || msg_box(&msg, i18n::tr("风扇调校 · 自动重试中")));
                     }
                     std::thread::sleep(Duration::from_secs(30));
                 }
@@ -1724,19 +1752,18 @@ pub fn run(minimized: bool) -> Result<(), String> {
                 // loud (the tray autostart instance has no other way to report
                 // this, and it used to fail completely silently).
                 let hint = crate::driver::environment_hint()
-                    .map(|h| format!("\n\n可能的原因：\n{h}"))
+                    .map(|h| i18n::trf("\n\n可能的原因：\n{}", &[&h]))
                     .unwrap_or_default();
-                let msg = format!(
-                    "风扇驱动 8 轮重试都没能打开，程序退出。\n\n\
-                     最后一次错误：{last_err}{hint}\n\n\
-                     风扇会停在最后一次设定（当前没有程序在控速）。重启电脑通常即可恢复。"
+                let msg = i18n::trf(
+                    "风扇驱动 8 轮重试都没能打开，程序退出。\n\n最后一次错误：{}{}\n\n风扇会停在最后一次设定（当前没有程序在控速）。重启电脑通常即可恢复。",
+                    &[&last_err, &hint],
                 );
                 glog(&format!("giving up on driver: {last_err}"));
                 if !minimized {
                     // An autostart (tray) instance must never block on a modal
                     // nobody can see: it would sit there holding the hardware
                     // lock forever (observed for real).
-                    msg_box(&msg, "风扇调校 · 启动失败");
+                    msg_box(&msg, i18n::tr("风扇调校 · 启动失败"));
                 }
                 release_singleton(singleton);
                 return Err(format!("driver open failed after all retry rounds: {last_err}"));
@@ -1759,8 +1786,11 @@ pub fn run(minimized: bool) -> Result<(), String> {
             glog(&format!("chip detection failed: {e}"));
             if !minimized {
                 msg_box(
-                    &format!("驱动已就绪，但检测不到支持的 NCT 芯片。\n\n错误：{e}"),
-                    "风扇调校 · 硬件错误",
+                    &i18n::trf(
+                        "驱动已就绪，但检测不到支持的 NCT 芯片。\n\n错误：{}",
+                        &[&e],
+                    ),
+                    i18n::tr("风扇调校 · 硬件错误"),
                 );
             }
             // Never leave the fans on the last duty with nobody controlling
@@ -1809,11 +1839,13 @@ pub fn run(minimized: bool) -> Result<(), String> {
         reading: NctReading::default(),
         core_temps: vec![],
         sys: SysInfo::default(),
-        chip: format!(
-            "{} · {} 通道 · 端口 0x{:04X}",
-            nct.chip_name(),
-            nct.fan_count(),
-            nct.base_port()
+        chip: i18n::trf(
+            "{} · {} 通道 · 端口 0x{}",
+            &[
+                &nct.chip_name(),
+                &nct.fan_count(),
+                &format!("{:04X}", nct.base_port()),
+            ],
         ),
         fans: nct.fan_count(),
         last_update: Instant::now(),
@@ -1897,7 +1929,8 @@ pub fn run(minimized: bool) -> Result<(), String> {
     // *is* the consent to drive the lights — but the panel always says which of
     // the two states this is.
     let rgb_engine: Arc<Mutex<Option<RgbEngine>>> = Arc::new(Mutex::new(None));
-    let mut rgb_note = "未接管：还没有 fantune-rgb.json（用 rgb-tool init 建立）".to_string();
+    let mut rgb_note =
+        i18n::tr("未接管：还没有 fantune-rgb.json（用 rgb-tool init 建立）").to_string();
     {
         let (prof, warn) = RgbProfile::load();
         if let Some(w) = &warn {
@@ -1914,12 +1947,15 @@ pub fn run(minimized: bool) -> Result<(), String> {
                         e.profile().max_fps(),
                         if e.profile().keep_on_exit { "保留灯色" } else { "交还主板" }
                     ));
-                    rgb_note = format!("已接管 · {} 段", e.profile().segments.len());
+                    rgb_note = i18n::trf(
+                        "已接管 · {} 段",
+                        &[&e.profile().segments.len()],
+                    );
                     *rgb_engine.lock().unwrap_or_else(|e| e.into_inner()) = Some(e);
                 }
                 Err(e) => {
                     glog(&format!("rgb: controller unavailable: {e}"));
-                    rgb_note = format!("控制器不可用：{e}");
+                    rgb_note = i18n::trf("控制器不可用：{}", &[&e]);
                 }
             }
         }
@@ -2089,7 +2125,7 @@ pub fn run(minimized: bool) -> Result<(), String> {
                 viewport: egui::ViewportBuilder::default()
                     .with_inner_size([1180.0, 780.0])
                     .with_min_inner_size([960.0, 640.0])
-                    .with_title("fan-tune · 风扇调校")
+                    .with_title(i18n::tr("fan-tune · 风扇调校"))
                     // autostart ("tray" mode): no window, tray icon only
                     .with_visible(!minimized),
                 renderer: *renderer,
@@ -2223,6 +2259,12 @@ pub fn run(minimized: bool) -> Result<(), String> {
     result
 }
 
+/// Config `language` -> effective UI language: `"zh"` / `"en"` force one,
+/// anything else (including the default `""`) follows Windows' UI language.
+pub fn effective_lang(cfg: &AppConfig) -> i18n::Lang {
+    i18n::lang_for_code(&cfg.language)
+}
+
 /// Renderer attempt order from the config preference: `"glow"` → Glow then
 /// Wgpu; `""` (auto) and `"wgpu"` → Wgpu then Glow.
 fn renderer_order(pref: &str) -> [eframe::Renderer; 2] {
@@ -2344,28 +2386,28 @@ fn create_tray(
 
     let icon = Icon::from_rgba(tray_icon_rgba(32), 32, 32).map_err(|e| e.to_string())?;
     let menu = Menu::new();
-    menu.append(&MenuItem::with_id("show", "显示面板", true, None))
+    menu.append(&MenuItem::with_id("show", i18n::tr("显示面板"), true, None))
         .map_err(|e| e.to_string())?;
-    menu.append(&MenuItem::with_id("boost", "全速散热 (100%)", true, None))
+    menu.append(&MenuItem::with_id("boost", i18n::tr("全速散热 (100%)"), true, None))
         .map_err(|e| e.to_string())?;
-    menu.append(&MenuItem::with_id("quiet", "静音模式 (40%)", true, None))
-        .map_err(|e| e.to_string())?;
-    menu.append(&tray_icon::menu::PredefinedMenuItem::separator())
-        .map_err(|e| e.to_string())?;
-    menu.append(&MenuItem::with_id("profile_std", "模式：标准", true, None))
-        .map_err(|e| e.to_string())?;
-    menu.append(&MenuItem::with_id("profile_game", "模式：游戏（增强散热）", true, None))
-        .map_err(|e| e.to_string())?;
-    menu.append(&MenuItem::with_id("profile_srv", "模式：服务器（固定转速）", true, None))
+    menu.append(&MenuItem::with_id("quiet", i18n::tr("静音模式 (40%)"), true, None))
         .map_err(|e| e.to_string())?;
     menu.append(&tray_icon::menu::PredefinedMenuItem::separator())
         .map_err(|e| e.to_string())?;
-    menu.append(&MenuItem::with_id("quit", "退出（后台守护自动接管）", true, None))
+    menu.append(&MenuItem::with_id("profile_std", i18n::tr("模式：标准"), true, None))
+        .map_err(|e| e.to_string())?;
+    menu.append(&MenuItem::with_id("profile_game", i18n::tr("模式：游戏（增强散热）"), true, None))
+        .map_err(|e| e.to_string())?;
+    menu.append(&MenuItem::with_id("profile_srv", i18n::tr("模式：服务器（固定转速）"), true, None))
+        .map_err(|e| e.to_string())?;
+    menu.append(&tray_icon::menu::PredefinedMenuItem::separator())
+        .map_err(|e| e.to_string())?;
+    menu.append(&MenuItem::with_id("quit", i18n::tr("退出（后台守护自动接管）"), true, None))
         .map_err(|e| e.to_string())?;
 
     let _tray = TrayIconBuilder::new()
         .with_menu(Box::new(menu))
-        .with_tooltip("fan-tune · 风扇调校 · 点击显示面板")
+        .with_tooltip(i18n::tr("fan-tune · 风扇调校 · 点击显示面板"))
         .with_icon(icon)
         .build()
         .map_err(|e| e.to_string())?;
@@ -2581,12 +2623,14 @@ enum View {
 impl View {
     /// `(view, index, label)` — the index is the zero-padded tab number the
     /// reference theme puts in front of every view name.
-    const ALL: [(View, &'static str, &'static str); 4] = [
-        (View::Channels, "01", "通道"),
-        (View::Curve, "02", "曲线"),
-        (View::Lights, "03", "灯效"),
-        (View::Appearance, "04", "外观"),
-    ];
+    fn all() -> [(View, &'static str, &'static str); 4] {
+        [
+            (View::Channels, "01", i18n::tr("通道")),
+            (View::Curve, "02", i18n::tr("曲线")),
+            (View::Lights, "03", i18n::tr("灯效")),
+            (View::Appearance, "04", i18n::tr("外观")),
+        ]
+    }
 
     /// Latin name for the status bar (the tab itself is Chinese).
     fn label(self) -> &'static str {
@@ -2867,7 +2911,10 @@ impl App {
             // `enabled: false` is a contract with the BIOS: nothing writes this
             // channel, including one-shot applies from the panel. The control
             // loop checks this too — this is the manual-path counterpart.
-            self.toast = Some((format!("{name}：未启用（交给 BIOS），不写入"), Instant::now()));
+            self.toast = Some((
+                i18n::trf("{}：未启用（交给 BIOS），不写入", &[&name]),
+                Instant::now(),
+            ));
             return;
         }
         let res = match c.mode {
@@ -2875,7 +2922,10 @@ impl App {
             FanMode::Curve => match self.resolve_channel(c) {
                 Some(t) => self.nct.set_duty_pct(i, eval_curve(&c.points, t)),
                 None => {
-                    self.toast = Some((format!("{name}：温度源无读数"), Instant::now()));
+                    self.toast = Some((
+                        i18n::trf("{}：温度源无读数", &[&name]),
+                        Instant::now(),
+                    ));
                     return;
                 }
             },
@@ -2885,7 +2935,10 @@ impl App {
             FanMode::Budget => {
                 let budget = cfg.channels[i].budget_c;
                 self.toast = Some((
-                    format!("{name}：预算 {budget:.0}°C，由控制循环调节（下个周期生效）"),
+                    i18n::trf(
+                        "{}：预算 {}°C，由控制循环调节（下个周期生效）",
+                        &[&name, &format!("{budget:.0}")],
+                    ),
                     Instant::now(),
                 ));
                 return;
@@ -2898,8 +2951,8 @@ impl App {
         };
         self.toast = Some((
             match res {
-                Ok(()) => format!("已写入 {name} → {duty_now:.0}%"),
-                Err(e) => format!("{name} 写入失败：{e}"),
+                Ok(()) => i18n::trf("已写入 {} → {}%", &[&name, &format!("{duty_now:.0}")]),
+                Err(e) => i18n::trf("{} 写入失败：{}", &[&name, &e]),
             },
             Instant::now(),
         ));
@@ -2920,9 +2973,9 @@ impl App {
         // tray-menu click may have set since the frame started.
         *self.ovr.lock().unwrap_or_else(|e| e.into_inner()) = FanOverride::None;
         let msg = if restored > 0 {
-            format!("已恢复 {restored} 个通道的 BIOS 自动控制")
+            i18n::trf("已恢复 {} 个通道的 BIOS 自动控制", &[&restored])
         } else {
-            "本会话未接管过任何通道".to_string()
+            i18n::tr("本会话未接管过任何通道").to_string()
         };
         self.toast = Some((save_toast(cfg, msg), Instant::now()));
     }
@@ -2989,7 +3042,7 @@ impl App {
                 self.rgb_profile_dirty.store(false, Ordering::Relaxed);
             }
             Err(e) => {
-                self.toast = Some((format!("灯效配置保存失败：{e}"), Instant::now()));
+                self.toast = Some((i18n::trf("灯效配置保存失败：{}", &[&e]), Instant::now()));
             }
         }
     }
@@ -3073,9 +3126,9 @@ impl App {
             let Some(eng) = g.as_ref() else {
                 theme::panel_frame().show(ui, |ui| {
                     ui.set_width(ui.available_width());
-                    theme::section(ui, "灯效", Some("RGB"));
+                    theme::section(ui, i18n::tr("灯效"), Some("RGB"));
                     ui.horizontal(|ui| {
-                        ui.label(theme::micro("未接管", theme::t().muted));
+                        ui.label(theme::micro(i18n::tr("未接管"), theme::t().muted));
                         ui.label(theme::label(&note, text_dim()));
                     });
                 });
@@ -3100,11 +3153,11 @@ impl App {
         theme::panel_frame().show(ui, |ui| {
                 ui.set_width(ui.available_width());
 
-                theme::section(ui, "灯效", Some(&format!("{:02}", prof.segments.len())));
+                theme::section(ui, i18n::tr("灯效"), Some(&format!("{:02}", prof.segments.len())));
                 ui.horizontal(|ui| {
                     changed |= ui
-                        .checkbox(&mut prof.enabled, theme::micro("接管灯光", theme::t().fg_soft))
-                        .on_hover_text("取消勾选 = 程序不再写灯(灯保持当前颜色)。校准、或换别的灯控软件时先取消")
+                        .checkbox(&mut prof.enabled, theme::micro(i18n::tr("接管灯光"), theme::t().fg_soft))
+                        .on_hover_text(i18n::tr("取消勾选 = 程序不再写灯(灯保持当前颜色)。校准、或换别的灯控软件时先取消"))
                         .changed();
                     // WinUSB allows one handle per interface, so the only way
                     // to let the calibration tool in is to let go of the device.
@@ -3116,38 +3169,41 @@ impl App {
                     if ui
                         .add_enabled(
                             can_toggle,
-                            egui::Checkbox::new(&mut yielded, theme::micro("让给校准", theme::t().fg_soft)),
+                            egui::Checkbox::new(&mut yielded, theme::micro(i18n::tr("让给校准"), theme::t().fg_soft)),
                         )
-                        .on_hover_text("放开控制器句柄,让 rgb-tool 校准(灯保持当前颜色);取消勾选重新接管")
+                        .on_hover_text(i18n::tr("放开控制器句柄,让 rgb-tool 校准(灯保持当前颜色);取消勾选重新接管"))
                         .changed()
                     {
                         actions.push(RgbAction::Yielded(yielded));
                     }
-                    if theme::chip(ui, "还灯给系统", false)
-                        .on_hover_text("把灯交回主板自己的灯效(重启一次也能达到同样效果)")
+                    if theme::chip(ui, i18n::tr("还灯给系统"), false)
+                        .on_hover_text(i18n::tr("把灯交回主板自己的灯效(重启一次也能达到同样效果)"))
                         .clicked()
                     {
                         actions.push(RgbAction::Release);
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if snap.failed_hard {
-                            ui.label(theme::micro("写入连续失败，已停止重试", hot()));
-                            if theme::chip(ui, "重试", false)
-                                .on_hover_text("清除连续失败状态，下一拍重新打开控制器并重试写入")
+                            ui.label(theme::micro(i18n::tr("写入连续失败，已停止重试"), hot()));
+                            if theme::chip(ui, i18n::tr("重试"), false)
+                                .on_hover_text(i18n::tr("清除连续失败状态，下一拍重新打开控制器并重试写入"))
                                 .clicked()
                             {
                                 actions.push(RgbAction::Recover);
                             }
                         } else if snap.suspended {
-                            ui.label(theme::micro("已交还给系统(主板灯效)", warn()));
+                            ui.label(theme::micro(i18n::tr("已交还给系统(主板灯效)"), warn()));
                         } else if !snap.holds_device {
-                            ui.label(theme::micro("控制器已让出(校准中)", warn()));
+                            ui.label(theme::micro(i18n::tr("控制器已让出(校准中)"), warn()));
                         } else if let Some(e) = &snap.last_error {
                             ui.label(theme::micro(e, hot()));
                         } else {
-                            let mut st = format!("写入 {} 次", snap.writes);
+                            let mut st = i18n::trf("写入 {} 次", &[&snap.writes]);
                             if !snap.missing.is_empty() {
-                                st.push_str(&format!(" · 读不到:{}", snap.missing.join("、")));
+                                st.push_str(&i18n::trf(
+                                    " · 读不到:{}",
+                                    &[&snap.missing.join(i18n::tr("、"))],
+                                ));
                             }
                             ui.label(theme::micro(&st, theme::t().line_dim));
                         }
@@ -3157,9 +3213,9 @@ impl App {
                     // Explicit hand-back is a state the user must be able to
                     // see and leave in one click.
                     ui.horizontal(|ui| {
-                        ui.label(theme::micro("灯已交还给系统（主板正在控制）", warn()));
-                        if theme::chip(ui, "恢复灯效", false)
-                            .on_hover_text("取消挂起并重新打开控制器接管灯光")
+                        ui.label(theme::micro(i18n::tr("灯已交还给系统（主板正在控制）"), warn()));
+                        if theme::chip(ui, i18n::tr("恢复灯效"), false)
+                            .on_hover_text(i18n::tr("取消挂起并重新打开控制器接管灯光"))
                             .clicked()
                         {
                             actions.push(RgbAction::Resume);
@@ -3168,24 +3224,24 @@ impl App {
                 }
 
                 ui.horizontal(|ui| {
-                    ui.label(dim("全局"));
+                    ui.label(dim(i18n::tr("全局")));
                     changed |= ui
-                        .add(egui::Slider::new(&mut prof.style.brightness, 0.05..=1.0).text(dim("亮度")))
+                        .add(egui::Slider::new(&mut prof.style.brightness, 0.05..=1.0).text(dim(i18n::tr("亮度"))))
                         .changed();
                     changed |= ui
-                        .add(egui::Slider::new(&mut prof.style.saturation, 0.0..=1.5).text(dim("饱和")))
+                        .add(egui::Slider::new(&mut prof.style.saturation, 0.0..=1.5).text(dim(i18n::tr("饱和"))))
                         .changed();
                     changed |= ui
                         .add(
                             egui::Slider::new(&mut prof.max_fps, 0.5..=rgb::profile::MAX_FPS_LIMIT)
-                                .text(dim("刷新"))
+                                .text(dim(i18n::tr("刷新")))
                                 .suffix(" fps"),
                         )
-                        .on_hover_text("只影响会动的效果；温度类效果只在颜色变化时才写，稳态零流量")
+                        .on_hover_text(i18n::tr("只影响会动的效果；温度类效果只在颜色变化时才写，稳态零流量"))
                         .changed();
                     changed |= ui
-                        .checkbox(&mut prof.keep_on_exit, egui::RichText::new("退出后保留灯色").size(11.0))
-                        .on_hover_text("取消 = 退出时把灯交回主板自己的灯效")
+                        .checkbox(&mut prof.keep_on_exit, egui::RichText::new(i18n::tr("退出后保留灯色")).size(11.0))
+                        .on_hover_text(i18n::tr("取消 = 退出时把灯交回主板自己的灯效"))
                         .changed();
                 });
 
@@ -3208,9 +3264,9 @@ impl App {
                                 let mut kind = strategy_kind(&seg.strategy);
                                 let before = kind;
                                 egui::ComboBox::from_id_salt(("rgbkind", i))
-                                    .selected_text(STRATEGY_KINDS[kind])
+                                    .selected_text(strategy_kinds()[kind])
                                     .show_ui(ui, |ui| {
-                                        for (k, label) in STRATEGY_KINDS.iter().enumerate() {
+                                        for (k, label) in strategy_kinds().iter().enumerate() {
                                             ui.selectable_value(&mut kind, k, *label);
                                         }
                                     });
@@ -3218,8 +3274,8 @@ impl App {
                                     seg.strategy = strategy_with_kind(&seg.strategy, kind, &default_source);
                                     changed = true;
                                 }
-                                identify = theme::chip(ui, "识别", false)
-                                    .on_hover_text("这一路闪白 3 秒——比让风扇满速更安静地确认它对应哪个部件")
+                                identify = theme::chip(ui, i18n::tr("识别"), false)
+                                    .on_hover_text(i18n::tr("这一路闪白 3 秒——比让风扇满速更安静地确认它对应哪个部件"))
                                     .clicked();
                             });
 
@@ -3227,21 +3283,21 @@ impl App {
                                 Strategy::Off => {}
                                 Strategy::Static { color } => {
                                     ui.horizontal(|ui| {
-                                        ui.label(dim("颜色"));
+                                        ui.label(dim(i18n::tr("颜色")));
                                         changed |= ui.color_edit_button_srgb(color).changed();
                                     });
                                 }
                                 Strategy::TempColor { source, cold, warm, t_cold, t_warm } => {
                                     ui.horizontal(|ui| {
-                                        ui.label(dim("温度源"));
+                                        ui.label(dim(i18n::tr("温度源")));
                                         changed |= source_combo(ui, i, source, &keys);
-                                        ui.label(dim("凉色"));
+                                        ui.label(dim(i18n::tr("凉色")));
                                         changed |= ui.color_edit_button_srgb(cold).changed();
-                                        ui.label(dim("热色"));
+                                        ui.label(dim(i18n::tr("热色")));
                                         changed |= ui.color_edit_button_srgb(warm).changed();
                                     });
                                     ui.horizontal(|ui| {
-                                        ui.label(dim("区间"));
+                                        ui.label(dim(i18n::tr("区间")));
                                         changed |= ui
                                             .add(egui::DragValue::new(t_cold).range(-20.0..=125.0).suffix("°C"))
                                             .changed();
@@ -3253,15 +3309,15 @@ impl App {
                                 }
                                 Strategy::TempLevel { source, cold, warm, t_min, t_max } => {
                                     ui.horizontal(|ui| {
-                                        ui.label(dim("温度源"));
+                                        ui.label(dim(i18n::tr("温度源")));
                                         changed |= source_combo(ui, i, source, &keys);
-                                        ui.label(dim("底色"));
+                                        ui.label(dim(i18n::tr("底色")));
                                         changed |= ui.color_edit_button_srgb(cold).changed();
-                                        ui.label(dim("水位色"));
+                                        ui.label(dim(i18n::tr("水位色")));
                                         changed |= ui.color_edit_button_srgb(warm).changed();
                                     });
                                     ui.horizontal(|ui| {
-                                        ui.label(dim("水位区间"));
+                                        ui.label(dim(i18n::tr("水位区间")));
                                         changed |= ui
                                             .add(egui::DragValue::new(t_min).range(-20.0..=125.0).suffix("°C"))
                                             .changed();
@@ -3269,38 +3325,38 @@ impl App {
                                         changed |= ui
                                             .add(egui::DragValue::new(t_max).range(-20.0..=125.0).suffix("°C"))
                                             .changed();
-                                        ui.label(dim("（环形从相位点往上填，条状从起点往后填）"));
+                                        ui.label(dim(i18n::tr("（环形从相位点往上填，条状从起点往后填）")));
                                     });
                                 }
                                 Strategy::DutyColor { channel, low, high } => {
                                     ui.horizontal(|ui| {
-                                        ui.label(dim("通道"));
+                                        ui.label(dim(i18n::tr("通道")));
                                         let mut ch = *channel as usize;
                                         egui::ComboBox::from_id_salt(("rgbch", i))
-                                            .selected_text(format!("风扇 {ch}"))
+                                            .selected_text(i18n::trf("风扇 {}", &[&ch]))
                                             .show_ui(ui, |ui| {
                                                 for c in 0..fans {
-                                                    if ui.selectable_value(&mut ch, c, format!("风扇 {c}")).changed() {
+                                                    if ui.selectable_value(&mut ch, c, i18n::trf("风扇 {}", &[&c])).changed() {
                                                         changed = true;
                                                     }
                                                 }
                                             });
                                         *channel = ch as u8;
-                                        ui.label(dim("低占空"));
+                                        ui.label(dim(i18n::tr("低占空")));
                                         changed |= ui.color_edit_button_srgb(low).changed();
-                                        ui.label(dim("高占空"));
+                                        ui.label(dim(i18n::tr("高占空")));
                                         changed |= ui.color_edit_button_srgb(high).changed();
                                     });
                                 }
                                 Strategy::Status { standard, gaming, server, quiet, full, alert } => {
                                     ui.horizontal_wrapped(|ui| {
                                         for (label, c) in [
-                                            ("标准", &mut *standard),
-                                            ("游戏", &mut *gaming),
-                                            ("服务器", &mut *server),
-                                            ("静音", &mut *quiet),
-                                            ("全速", &mut *full),
-                                            ("告警", &mut *alert),
+                                            (i18n::tr("标准"), &mut *standard),
+                                            (i18n::tr("游戏"), &mut *gaming),
+                                            (i18n::tr("服务器"), &mut *server),
+                                            (i18n::tr("静音"), &mut *quiet),
+                                            (i18n::tr("全速"), &mut *full),
+                                            (i18n::tr("告警"), &mut *alert),
                                         ] {
                                             ui.label(dim(label));
                                             changed |= ui.color_edit_button_srgb(c).changed();
@@ -3310,28 +3366,28 @@ impl App {
                             }
 
 ui.horizontal(|ui| {
-                                ui.label(dim("形状"));
+                                ui.label(dim(i18n::tr("形状")));
                                 let mut shape = |ui: &mut egui::Ui, want: Shape, label: &str| {
                                     if theme::chip(ui, label, seg.shape == want).clicked() {
                                         seg.shape = want;
                                         changed = true;
                                     }
                                 };
-                                shape(ui, Shape::Line, "条状");
-                                shape(ui, Shape::Ring, "环形");
+                                shape(ui, Shape::Line, i18n::tr("条状"));
+                                shape(ui, Shape::Ring, i18n::tr("环形"));
                                 if seg.shape == Shape::Ring {
                                     changed |= ui
-                                        .add(egui::DragValue::new(&mut seg.phase).range(0..=1024).prefix("相位 "))
-                                        .on_hover_text("硬件灯珠编号里哪一个该当作位置 0(校准:把亮点转到 12 点)")
+                                        .add(egui::DragValue::new(&mut seg.phase).range(0..=1024).prefix(i18n::tr("相位 ")))
+                                        .on_hover_text(i18n::tr("硬件灯珠编号里哪一个该当作位置 0(校准:把亮点转到 12 点)"))
                                         .changed();
                                 }
-                                changed |= ui.checkbox(&mut seg.reversed, theme::micro("反向", theme::t().fg_soft)).changed();
-                                ui.label(dim("材质"));
+                                changed |= ui.checkbox(&mut seg.reversed, theme::micro(i18n::tr("反向"), theme::t().fg_soft)).changed();
+                                ui.label(dim(i18n::tr("材质")));
                                 for (d, label) in [
-                                    (Diffusion::Diffused, "柔光罩"),
-                                    (Diffusion::Guide, "导光条"),
-                                    (Diffusion::Bare, "裸灯珠"),
-                                    (Diffusion::Solid, "整块同色"),
+                                    (Diffusion::Diffused, i18n::tr("柔光罩")),
+                                    (Diffusion::Guide, i18n::tr("导光条")),
+                                    (Diffusion::Bare, i18n::tr("裸灯珠")),
+                                    (Diffusion::Solid, i18n::tr("整块同色")),
                                 ] {
                                     if theme::chip(ui, label, seg.diffusion == d).clicked() {
                                         seg.diffusion = d;
@@ -3340,14 +3396,14 @@ ui.horizontal(|ui| {
                                 }
                             });
                             ui.horizontal(|ui| {
-                                ui.label(dim("校准"));
+                                ui.label(dim(i18n::tr("校准")));
                                 changed |= ui
-                                    .add(egui::Slider::new(&mut seg.gain, 0.05..=1.0).text(dim("亮度")))
+                                    .add(egui::Slider::new(&mut seg.gain, 0.05..=1.0).text(dim(i18n::tr("亮度"))))
                                     .changed();
                                 changed |= ui
-                                    .add(egui::Slider::new(&mut seg.sat, 0.0..=1.5).text(dim("饱和")))
+                                    .add(egui::Slider::new(&mut seg.sat, 0.0..=1.5).text(dim(i18n::tr("饱和"))))
                                     .changed();
-                                ui.label(dim("白点"));
+                                ui.label(dim(i18n::tr("白点")));
                                 for (label, v) in [("R", 0usize), ("G", 1), ("B", 2)] {
                                     ui.label(dim(label));
                                     changed |= ui
@@ -3360,7 +3416,7 @@ ui.horizontal(|ui| {
                                         .changed();
                                 }
                             });
-                            ui.label(dim("灯珠：起始 / 数量"));
+                            ui.label(dim(i18n::tr("灯珠：起始 / 数量")));
                             ui.horizontal(|ui| {
                                 changed |= ui
                                     .add(egui::DragValue::new(&mut seg.first_led).range(0..=1024))
@@ -3378,8 +3434,9 @@ ui.horizontal(|ui| {
 if !prof.calibrated {
                     ui.label(
                         egui::RichText::new(
-                            "未校准:灯珠数量 / 形状 / 相位还没实测(用 rgb-tool walk 或识别向导确认)。\
-                             现在温度类效果会按 128 灯珠铺满整条链。",
+                            i18n::tr(
+                                "未校准:灯珠数量 / 形状 / 相位还没实测(用 rgb-tool walk 或识别向导确认)。现在温度类效果会按 128 灯珠铺满整条链。",
+                            ),
                         )
                         .size(theme::size::LABEL)
                         .color(warn())
@@ -3417,9 +3474,9 @@ if !prof.calibrated {
                         match eng.set_yielded(true, &sentinel) {
                             Ok(()) => {
                                 sentinel_after = Some(true);
-                                Some("已让给校准,rgb-tool 现在可以用".to_string())
+                                Some(i18n::tr("已让给校准,rgb-tool 现在可以用").to_string())
                             }
-                            Err(e) => Some(format!("让给校准失败：{e}")),
+                            Err(e) => Some(i18n::trf("让给校准失败：{}", &[&e])),
                         }
                     }
                     RgbAction::Yielded(false) => {
@@ -3430,15 +3487,15 @@ if !prof.calibrated {
                                 // Take the handle back right now instead of
                                 // waiting for the render tick.
                                 Some(match eng.take_device() {
-                                    Ok(()) => "已重新接管灯光控制器".to_string(),
+                                    Ok(()) => i18n::tr("已重新接管灯光控制器").to_string(),
                                     Err(e) => e,
                                 })
                             }
-                            Err(e) => Some(format!("取消让出失败：{e}")),
+                            Err(e) => Some(i18n::trf("取消让出失败：{}", &[&e])),
                         }
                     }
                     RgbAction::Release => Some(match eng.release() {
-                        Ok(()) => "已把灯交回主板（可点「恢复灯效」重新接管）".to_string(),
+                        Ok(()) => i18n::tr("已把灯交回主板（可点「恢复灯效」重新接管）").to_string(),
                         Err(e) => e,
                     }),
                     RgbAction::Resume => {
@@ -3450,16 +3507,16 @@ if !prof.calibrated {
                             Ok(()) => {
                                 sentinel_after = Some(false);
                                 Some(match eng.take_device() {
-                                    Ok(()) => "已恢复灯效并重新接管控制器".to_string(),
-                                    Err(e) => format!("恢复灯效失败：{e}"),
+                                    Ok(()) => i18n::tr("已恢复灯效并重新接管控制器").to_string(),
+                                    Err(e) => i18n::trf("恢复灯效失败：{}", &[&e]),
                                 })
                             }
-                            Err(e) => Some(format!("恢复灯效失败：{e}")),
+                            Err(e) => Some(i18n::trf("恢复灯效失败：{}", &[&e])),
                         }
                     }
                     RgbAction::Recover => {
                         eng.recover();
-                        Some("已清除连续失败状态，下一拍重试".to_string())
+                        Some(i18n::tr("已清除连续失败状态，下一拍重试").to_string())
                     }
                     RgbAction::Pulse(i) => {
                         eng.pulse = Some((i, Instant::now() + Duration::from_secs(3)));
@@ -3488,7 +3545,7 @@ if !prof.calibrated {
         let tk = theme::t();
         theme::panel_frame().show(ui, |ui| {
             ui.set_width(ui.available_width());
-            theme::section(ui, "配色方案", Some("05"));
+            theme::section(ui, i18n::tr("配色方案"), Some("05"));
             ui.add_space(theme::space::HALF);
             let current = theme::theme_id();
             if let Some(picked) = theme::theme_switcher(ui, &current) {
@@ -3499,14 +3556,17 @@ if !prof.calibrated {
                     // Re-apply Visuals so egui's own widgets (sliders, text
                     // edits, collapsing headers) follow the new palette too.
                     refresh_style(ui.ctx());
-                    self.toast = Some((save_toast(cfg, format!("配色已切换到 {picked}")), Instant::now()));
+                    self.toast = Some((
+                        save_toast(cfg, i18n::trf("配色已切换到 {}", &[&picked])),
+                        Instant::now(),
+                    ));
                 }
             }
             ui.add_space(theme::space::COL);
             // Global zoom — the single knob for "字太小" / "字太大". It scales
             // everything (text, rows, spacing) on top of the OS DPI factor and
             // takes effect the moment it is clicked.
-            theme::section(ui, "界面缩放", None);
+            theme::section(ui, i18n::tr("界面缩放"), None);
             ui.add_space(theme::space::HALF);
             ui.horizontal(|ui| {
                 for z in [1.0, 1.2, 1.4, 1.6, 1.8, 2.0] {
@@ -3518,40 +3578,71 @@ if !prof.calibrated {
                 }
             });
             ui.label(theme::micro(
-                &format!("当前 {:.0}% · 放大所有文字与间距,改完立即生效", cfg.ui_scale * 100.0),
+                &i18n::trf(
+                    "当前 {}% · 放大所有文字与间距,改完立即生效",
+                    &[&format!("{:.0}", cfg.ui_scale * 100.0)],
+                ),
                 tk.line_dim,
             ));
             ui.add_space(theme::space::COL);
-            theme::section(ui, "质感与动效", None);
+            theme::section(ui, i18n::tr("语言"), None);
+            ui.add_space(theme::space::HALF);
+            {
+                let cur = cfg.language.clone();
+                ui.horizontal(|ui| {
+                    for (code, label) in [
+                        ("", i18n::tr("自动（跟随系统）")),
+                        ("zh", i18n::tr("中文")),
+                        ("en", "English"),
+                    ] {
+                        let on = if cur.is_empty() { code.is_empty() } else { cur == code };
+                        if theme::chip(ui, label, on).clicked() && !on {
+                            cfg.language = code.to_string();
+                            i18n::set_language(effective_lang(cfg));
+                            let msg = match cfg.save() {
+                                Ok(()) => i18n::tr("语言设置已保存").to_string(),
+                                Err(e) => i18n::trf("语言设置保存失败：{}", &[&e]),
+                            };
+                            self.toast = Some((msg, Instant::now()));
+                            ui.ctx().send_viewport_cmd(egui::ViewportCommand::Title(
+                                i18n::tr("fan-tune · 风扇调校").to_string(),
+                            ));
+                            ui.ctx().request_repaint();
+                        }
+                    }
+                });
+            }
+            ui.add_space(theme::space::COL);
+            theme::section(ui, i18n::tr("质感与动效"), None);
             ui.add_space(theme::space::HALF);
             ui.horizontal(|ui| {
                 let grain = theme::grain_on();
-                if theme::chip(ui, "纸感", grain)
-                    .on_hover_text("舞台的两层质感:极淡静态噪点 + 蓝图坐标纸网格。全部静态绘制,不影响性能")
+                if theme::chip(ui, i18n::tr("纸感"), grain)
+                    .on_hover_text(i18n::tr("舞台的两层质感:极淡静态噪点 + 蓝图坐标纸网格。全部静态绘制,不影响性能"))
                     .clicked()
                 {
                     theme::GRAIN.store(!grain, Ordering::Relaxed);
                 }
                 let reduce = theme::reduce_motion();
-                if theme::chip(ui, "减少动效", reduce)
-                    .on_hover_text("冻结风扇图标旋转、取消切换视图时的扫描转场(数字照常刷新)")
+                if theme::chip(ui, i18n::tr("减少动效"), reduce)
+                    .on_hover_text(i18n::tr("冻结风扇图标旋转、取消切换视图时的扫描转场(数字照常刷新)"))
                     .clicked()
                 {
                     theme::REDUCE_MOTION.store(!reduce, Ordering::Relaxed);
                 }
             });
             ui.label(theme::micro(
-                "动效只在窗口可见且前台时才跑;托盘/后台时整机降到 1fps",
+                i18n::tr("动效只在窗口可见且前台时才跑;托盘/后台时整机降到 1fps"),
                 tk.line_dim,
             ));
             ui.add_space(theme::space::COL);
-            theme::section(ui, "功耗显示", None);
+            theme::section(ui, i18n::tr("功耗显示"), None);
             ui.add_space(theme::space::HALF);
             ui.horizontal(|ui| {
                 let mut show = cfg.show_power_estimates;
                 if ui
-                    .checkbox(&mut show, theme::micro("显示估算功耗", tk.fg_soft))
-                    .on_hover_text("在左栏 POWER 块显示估算的内存/硬盘/主板/风扇功耗与整机估算；实测 CPU/GPU 始终显示")
+                    .checkbox(&mut show, theme::micro(i18n::tr("显示估算功耗"), tk.fg_soft))
+                    .on_hover_text(i18n::tr("在左栏 POWER 块显示估算的内存/硬盘/主板/风扇功耗与整机估算；实测 CPU/GPU 始终显示"))
                     .changed()
                 {
                     cfg.show_power_estimates = show;
@@ -3559,9 +3650,9 @@ if !prof.calibrated {
                         save_toast(
                             cfg,
                             if show {
-                                "已显示估算功耗".to_string()
+                                i18n::tr("已显示估算功耗").to_string()
                             } else {
-                                "已隐藏估算功耗".to_string()
+                                i18n::tr("已隐藏估算功耗").to_string()
                             },
                         ),
                         Instant::now(),
@@ -3569,19 +3660,19 @@ if !prof.calibrated {
                 }
             });
             ui.add_space(theme::space::COL);
-            theme::section(ui, "排版", None);
+            theme::section(ui, i18n::tr("排版"), None);
             ui.add_space(theme::space::HALF);
             ui.horizontal(|ui| {
-                ui.label(theme::micro("拉丁/数字", tk.muted));
+                ui.label(theme::micro(i18n::tr("拉丁/数字"), tk.muted));
                 ui.add_space(theme::space::HALF);
                 ui.label(theme::label("GEIST MONO · Light/Regular/Medium/SemiBold", tk.fg_soft));
             });
             ui.horizontal(|ui| {
-                ui.label(theme::micro("中文回退", tk.muted));
+                ui.label(theme::micro(i18n::tr("中文回退"), tk.muted));
                 ui.add_space(theme::space::HALF);
                 let font_label = match theme::cjk_font_name() {
-                    Some(n) => format!("{n}（系统/随程序 fonts/ 字体）"),
-                    None => "未找到（可把字体放到 exe 旁 fonts/）".to_string(),
+                    Some(n) => i18n::trf("{}（系统/随程序 fonts/ 字体）", &[&n]),
+                    None => i18n::tr("未找到（可把字体放到 exe 旁 fonts/）").to_string(),
                 };
                 ui.label(theme::label(
                     &font_label,
@@ -3620,12 +3711,12 @@ if !prof.calibrated {
         if cfg.channels.is_empty() {
             // `sanitize` guarantees seven channels, but a racing reload / hand
             // edit must not let this panel index past the end.
-            theme::section(ui, "曲线编辑", None);
-            ui.label(theme::micro("当前配置没有可用通道", tk.line_dim));
+            theme::section(ui, i18n::tr("曲线编辑"), None);
+            ui.label(theme::micro(i18n::tr("当前配置没有可用通道"), tk.line_dim));
             return;
         }
         let ch = self.selected_fan.min(cfg.channels.len() - 1);
-        theme::section(ui, "曲线编辑", Some(&format!("CH {ch:02}")));
+        theme::section(ui, i18n::tr("曲线编辑"), Some(&format!("CH {ch:02}")));
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing = egui::vec2(2.0, 2.0);
             // channel picker — clicking a card's name also selects,
@@ -3633,7 +3724,7 @@ if !prof.calibrated {
             for i in 0..self.nct.fan_count().min(cfg.channels.len()) {
                 let name = channel_display_name(&cfg.channels[i]);
                 if theme::chip_raw(ui, &name, self.selected_fan == i, tk.fg_soft)
-                    .on_hover_text("点这里切换要编辑的通道")
+                    .on_hover_text(i18n::tr("点这里切换要编辑的通道"))
                     .clicked()
                 {
                     self.selected_fan = i;
@@ -3642,7 +3733,7 @@ if !prof.calibrated {
         });
         let c = &mut cfg.channels[ch];
         ui.horizontal(|ui| {
-            ui.label(theme::micro("温度源", tk.muted));
+            ui.label(theme::micro(i18n::tr("温度源"), tk.muted));
             egui::ComboBox::from_id_salt("src")
                 .selected_text(&c.source)
                 .width(180.0)
@@ -3653,7 +3744,7 @@ if !prof.calibrated {
                         }
                     }
                 });
-            ui.label(theme::micro("双击添加 · 拖动调整 · 右键删除", tk.line_dim));
+            ui.label(theme::micro(i18n::tr("双击添加 · 拖动调整 · 右键删除"), tk.line_dim));
         });
 
         let (resp, painter) = ui.allocate_painter(
@@ -3832,9 +3923,9 @@ if !prof.calibrated {
         let name = channel_display_name(&cfg.channels[i]);
         self.toast = Some((
             if ok {
-                format!("{name} 已恢复 BIOS 自动")
+                i18n::trf("{} 已恢复 BIOS 自动", &[&name])
             } else {
-                format!("{name} 本会话未接管过")
+                i18n::trf("{} 本会话未接管过", &[&name])
             },
             Instant::now(),
         ));
@@ -3890,9 +3981,9 @@ impl eframe::App for App {
                 _ => cfg.profile,
             };
             let msg = match cfg.profile {
-                FanProfile::Standard => "已切回标准模式".to_string(),
-                FanProfile::Gaming => "游戏模式：曲线按 +5°C 提前响应".to_string(),
-                FanProfile::Server => "服务器模式：缓跟随（限速+迟滞+平滑）".to_string(),
+                FanProfile::Standard => i18n::tr("已切回标准模式").to_string(),
+                FanProfile::Gaming => i18n::tr("游戏模式：曲线按 +5°C 提前响应").to_string(),
+                FanProfile::Server => i18n::tr("服务器模式：缓跟随（限速+迟滞+平滑）").to_string(),
             };
             self.toast = Some((save_toast(&cfg, msg), Instant::now()));
         }
@@ -4049,7 +4140,7 @@ impl eframe::App for App {
                 match g.as_ref() {
                     Some(eng) => (
                         true,
-                        format!("已接管 · {} 段", eng.profile().segments.len()),
+                        i18n::trf("已接管 · {} 段", &[&eng.profile().segments.len()]),
                     ),
                     None => (false, self.rgb_note.clone()),
                 }
@@ -4084,33 +4175,42 @@ impl eframe::App for App {
                 .filter(|c| c.managed() && matches!(c.mode, FanMode::Budget))
                 .count();
             Some(vec![
-                "FAN-TUNE · 风扇调校台 · SELF-TEST".to_string(),
-                format!("RING0 后端 ·················· {chip}"),
-                format!("风扇通道 ···················· {fans:02}"),
-                format!(
+                i18n::tr("FAN-TUNE · 风扇调校台 · SELF-TEST").to_string(),
+                i18n::trf("RING0 后端 ·················· {}", &[&chip]),
+                i18n::trf("风扇通道 ···················· {}", &[&format!("{fans:02}")]),
+                i18n::trf(
                     "温度源 ······················ NCT {} · NVME {} · GPU {}",
-                    reading.temps.len(),
-                    snap.drives.len(),
-                    if snap.gpus.is_empty() { "无" } else { "在线" }
+                    &[
+                        &reading.temps.len(),
+                        &snap.drives.len(),
+                        &if snap.gpus.is_empty() {
+                            i18n::tr("无")
+                        } else {
+                            i18n::tr("在线")
+                        },
+                    ],
                 ),
-                format!(
+                i18n::trf(
                     "控制档位 ···················· {}",
-                    match cfg.profile {
-                        FanProfile::Standard => "标准",
-                        FanProfile::Gaming => "游戏",
-                        FanProfile::Server => "服务器",
-                    }
+                    &[&match cfg.profile {
+                        FanProfile::Standard => i18n::tr("标准"),
+                        FanProfile::Gaming => i18n::tr("游戏"),
+                        FanProfile::Server => i18n::tr("服务器"),
+                    }],
                 ),
-                format!(
+                i18n::trf(
                     "闭环预算 ···················· {}",
-                    if armed > 0 {
-                        format!("{armed} 通道 ARMED")
+                    &[&if armed > 0 {
+                        i18n::trf("{} 通道 ARMED", &[&armed])
                     } else {
-                        "未启用".to_string()
-                    }
+                        i18n::tr("未启用").to_string()
+                    }],
                 ),
-                format!("调色板 ······················ {}", theme::theme_id().to_uppercase()),
-                "自检完成 ····················· LIVE".to_string(),
+                i18n::trf(
+                    "调色板 ······················ {}",
+                    &[&theme::theme_id().to_uppercase()],
+                ),
+                i18n::tr("自检完成 ····················· LIVE").to_string(),
             ])
         } else {
             None
@@ -4148,7 +4248,7 @@ impl eframe::App for App {
                             theme::track::WORDMARK,
                         ));
                         ui.add_space(theme::space::COL);
-                        for (v, num, name) in View::ALL {
+                        for (v, num, name) in View::all() {
                             if theme::chip(ui, &format!("{num} {name}"), self.view == v).clicked() {
                                 self.switch_view(v, animating);
                             }
@@ -4221,30 +4321,30 @@ impl eframe::App for App {
                             for (p, label, tip) in [
                                 (
                                     FanProfile::Standard,
-                                    "标准",
-                                    "每条通道按自己的曲线 / 手动 / 自动运行",
+                                    i18n::tr("标准"),
+                                    i18n::tr("每条通道按自己的曲线 / 手动 / 自动运行"),
                                 ),
                                 (
                                     FanProfile::Gaming,
-                                    "游戏",
-                                    "更早响应：曲线按“温度 +5°C”提前拉\n（偏移量 gaming_temp_offset 可在 fantune.json 调整）",
+                                    i18n::tr("游戏"),
+                                    i18n::tr("更早响应：曲线按“温度 +5°C”提前拉\n（偏移量 gaming_temp_offset 可在 fantune.json 调整）"),
                                 ),
                                 (
                                     FanProfile::Server,
-                                    "服务器",
-                                    "长期稳定优先：限速 3%/s + 迟滞 3°C + 平滑\n通道温度 ≥85°C 时强制 100%（server_guard_c 可调）",
+                                    i18n::tr("服务器"),
+                                    i18n::tr("长期稳定优先：限速 3%/s + 迟滞 3°C + 平滑\n通道温度 ≥85°C 时强制 100%（server_guard_c 可调）"),
                                 ),
                             ] {
                                 let on = cfg.profile == p;
                                 if theme::chip(ui, label, on).on_hover_text(tip).clicked() && !on {
                                     cfg.profile = p;
                                     let msg = match p {
-                                        FanProfile::Standard => "已切回标准模式".to_string(),
+                                        FanProfile::Standard => i18n::tr("已切回标准模式").to_string(),
                                         FanProfile::Gaming => {
-                                            "游戏模式：曲线按 +5°C 提前响应".to_string()
+                                            i18n::tr("游戏模式：曲线按 +5°C 提前响应").to_string()
                                         }
                                         FanProfile::Server => {
-                                            "服务器模式：缓跟随（限速+迟滞+平滑）".to_string()
+                                            i18n::tr("服务器模式：缓跟随（限速+迟滞+平滑）").to_string()
                                         }
                                     };
                                     self.toast = Some((save_toast(&cfg, msg), Instant::now()));
@@ -4316,11 +4416,11 @@ impl eframe::App for App {
                         );
                         ui.add_space(theme::space::UNIT);
                         ui.label(theme::micro(
-                            "笔记本/便携设备：默认只监测不控速（风扇由主板 EC 控制，写错寄存器风险高）",
+                            i18n::tr("笔记本/便携设备：默认只监测不控速（风扇由主板 EC 控制，写错寄存器风险高）"),
                             warn(),
                         ));
-                        if theme::chip(ui, "仍然启用（风险自负）", false)
-                            .on_hover_text("解锁所有风扇写入。仅在确认本机 SuperIO 寄存器安全时使用")
+                        if theme::chip(ui, i18n::tr("仍然启用（风险自负）"), false)
+                            .on_hover_text(i18n::tr("解锁所有风扇写入。仅在确认本机 SuperIO 寄存器安全时使用"))
                             .clicked()
                         {
                             enable = true;
@@ -4330,7 +4430,10 @@ impl eframe::App for App {
             if enable {
                 cfg.allow_laptop_fan_control = true;
                 crate::config::apply_laptop_lockout(&cfg);
-                let msg = save_toast(&cfg, "已允许在便携设备上控制风扇（风险自负）".into());
+                let msg = save_toast(
+                    &cfg,
+                    i18n::tr("已允许在便携设备上控制风扇（风险自负）").to_string(),
+                );
                 self.toast = Some((msg, Instant::now()));
                 glog("laptop fan control enabled by user");
             }
@@ -4397,7 +4500,7 @@ impl eframe::App for App {
                         if max_duty >= 90.0 { hot() } else { accent() },
                     ),
                     (
-                        "POWER · 实测".to_string(),
+                        i18n::tr("POWER · 实测").to_string(),
                         measured
                             .total_w
                             .map(|w| format!("{w:.0}"))
@@ -4476,19 +4579,21 @@ impl eframe::App for App {
                                 ui.allocate_exact_size(egui::vec2(10.0, 10.0), egui::Sense::hover());
                             theme::reg_cross(ui.painter(), cross_r.center(), 5.0, tk.mark);
                             ui.add_space(theme::space::UNIT);
-                            if theme::chip(ui, "收起", false)
-                                .on_hover_text("等同于点击右上角 X：收起到托盘（任务栏不留图标；点右下角托盘图标回来），控制循环继续运行。要真正退出请用托盘菜单的“退出”")
+                            if theme::chip(ui, i18n::tr("收起"), false)
+                                .on_hover_text(i18n::tr("等同于点击右上角 X：收起到托盘（任务栏不留图标；点右下角托盘图标回来），控制循环继续运行。要真正退出请用托盘菜单的“退出”"))
                                 .clicked()
                             {
                                 self.hidden.store(true, Ordering::Relaxed);
                                 ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
                             }
-                            if theme::chip(ui, "保存配置", false).clicked() {
-                                self.toast =
-                                    Some((save_toast(&cfg, "配置已保存".into()), Instant::now()));
+                            if theme::chip(ui, i18n::tr("保存配置"), false).clicked() {
+                                self.toast = Some((
+                                    save_toast(&cfg, i18n::tr("配置已保存").into()),
+                                    Instant::now(),
+                                ));
                             }
-                            if theme::chip(ui, "恢复 BIOS", false)
-                                .on_hover_text("所有通道交回主板，不再写入")
+                            if theme::chip(ui, i18n::tr("恢复 BIOS"), false)
+                                .on_hover_text(i18n::tr("所有通道交回主板，不再写入"))
                                 .clicked()
                             {
                                 // Transition against the shared current value so
@@ -4497,8 +4602,8 @@ impl eframe::App for App {
                                 let _ = self.change_override(OverrideChoice::Restore);
                                 self.restore_all_auto(&mut cfg, &mut ovr);
                             }
-                            if theme::chip(ui, "静音", ovr == FanOverride::Quiet)
-                                .on_hover_text("覆盖：所有通道 40%·再点一次取消")
+                            if theme::chip(ui, i18n::tr("静音"), ovr == FanOverride::Quiet)
+                                .on_hover_text(i18n::tr("覆盖：所有通道 40%·再点一次取消"))
                                 .clicked()
                             {
                                 // Transition against the shared current value
@@ -4517,15 +4622,15 @@ impl eframe::App for App {
                                 );
                                 self.toast = Some((
                                     if new == FanOverride::Quiet {
-                                        "静音模式：所有通道 40%".into()
+                                        i18n::tr("静音模式：所有通道 40%").into()
                                     } else {
-                                        "已取消静音，恢复常规控制".into()
+                                        i18n::tr("已取消静音，恢复常规控制").into()
                                     },
                                     Instant::now(),
                                 ));
                             }
-                            if theme::chip(ui, "全速", ovr == FanOverride::Full)
-                                .on_hover_text("覆盖：所有通道 100%·再点一次取消")
+                            if theme::chip(ui, i18n::tr("全速"), ovr == FanOverride::Full)
+                                .on_hover_text(i18n::tr("覆盖：所有通道 100%·再点一次取消"))
                                 .clicked()
                             {
                                 let (old, new) = self.change_override(OverrideChoice::Full);
@@ -4540,9 +4645,9 @@ impl eframe::App for App {
                                 );
                                 self.toast = Some((
                                     if new == FanOverride::Full {
-                                        "全速散热：所有通道 100%".into()
+                                        i18n::tr("全速散热：所有通道 100%").into()
                                     } else {
-                                        "已取消全速，恢复常规控制".into()
+                                        i18n::tr("已取消全速，恢复常规控制").into()
                                     },
                                     Instant::now(),
                                 ));
@@ -4670,14 +4775,14 @@ impl eframe::App for App {
                             .map(|r| (r.name.clone(), r.celsius, r.floating))
                             .collect()
                     };
-                    theme::section(ui, "温度", Some(&format!("{:02}", temp_rows.len())));
+                    theme::section(ui, i18n::tr("温度"), Some(&format!("{:02}", temp_rows.len())));
                     for (name, t, floating) in &temp_rows {
                         // A floating pin is not a reading, it is wire noise: drop
                         // it to the dimmest token and say so, rather than
                         // colouring a number that means nothing.
                         let color = if *floating { tk.mark } else { temp_color(*t) };
                         let label = if *floating {
-                            format!("{name} 悬空")
+                            i18n::trf("{} 悬空", &[&name])
                         } else {
                             name.clone()
                         };
@@ -4721,7 +4826,7 @@ impl eframe::App for App {
                                 ui.add_space(16.0);
                                 ui.add(
                                     egui::Label::new(theme::micro(
-                                        &format!("传感器 {sensors}"),
+                                        &i18n::trf("传感器 {}", &[&sensors]),
                                         tk.line_dim,
                                     ))
                                     .wrap_mode(egui::TextWrapMode::Truncate),
@@ -4731,13 +4836,13 @@ impl eframe::App for App {
                         }
                         if !d.ext.is_empty() {
                             let fields = &d.ext;
-                            let life = fields.iter().find(|(k, _)| k == "寿命").and_then(|(_, v)| {
+                            let life = fields.iter().find(|(k, _)| k == crate::nvme::FIELD_LIFE).and_then(|(_, v)| {
                                 v.trim_end_matches('%').trim().parse::<f32>().ok()
                             });
                             let smart = fields
                                 .iter()
-                                .filter(|(k, _)| k != "寿命")
-                                .map(|(k, v)| format!("{k} {v}"))
+                                .filter(|(k, _)| k != crate::nvme::FIELD_LIFE)
+                                .map(|(k, v)| format!("{} {v}", crate::nvme::field_label(k)))
                                 .collect::<Vec<_>>()
                                 .join(" · ");
                             ui.horizontal(|ui| {
@@ -4759,7 +4864,10 @@ impl eframe::App for App {
                                     );
                                     theme::bar_at(ui.painter(), bar, life, fill);
                                     ui.add_space(theme::space::HALF);
-                                    ui.label(theme::micro(&format!("余量 {life:.0}%"), tk.line_dim));
+                                    ui.label(theme::micro(
+                                        &i18n::trf("余量 {}%", &[&format!("{life:.0}")]),
+                                        tk.line_dim,
+                                    ));
                                 }
                                 if !smart.is_empty() {
                                     // never let a long SMART string widen the
@@ -4779,9 +4887,9 @@ impl eframe::App for App {
                     // GPU: temp row + load/VRAM bars + power footnote
                     for g in &snap.gpu_samples {
                         let label = if snap.gpu_samples.len() > 1 {
-                            format!("显卡 {}", g.index)
+                            i18n::trf("显卡 {}", &[&g.index])
                         } else {
-                            "显卡".to_string()
+                            i18n::tr("显卡").to_string()
                         };
                         let temp = g.temp_c;
                         let util = g.util_pct;
@@ -4813,7 +4921,10 @@ impl eframe::App for App {
                                 );
                                 theme::bar_at(ui.painter(), bar, u, tk.load_color(u));
                             });
-                            ui.label(theme::micro(&format!("负载 {u:.0}%"), tk.line_dim));
+                            ui.label(theme::micro(
+                                &i18n::trf("负载 {}%", &[&format!("{u:.0}")]),
+                                tk.line_dim,
+                            ));
                         }
                         if let (Some(used), Some(total)) = (g.vram_used_mb, g.vram_total_mb) {
                             if total > 0.0 {
@@ -4827,7 +4938,14 @@ impl eframe::App for App {
                                     theme::bar_at(ui.painter(), bar, pct, tk.load_color(pct));
                                 });
                                 ui.label(theme::micro(
-                                    &format!("显存 {pct:.0}% · {used:.0} / {total:.0} MB"),
+                                    &i18n::trf(
+                                        "显存 {}% · {} / {} MB",
+                                        &[
+                                            &format!("{pct:.0}"),
+                                            &format!("{used:.0}"),
+                                            &format!("{total:.0}"),
+                                        ],
+                                    ),
                                     tk.line_dim,
                                 ));
                             }
@@ -4835,7 +4953,7 @@ impl eframe::App for App {
                         if let Some(t) = g.mem_temp_c {
                             sensor_row(
                                 ui,
-                                "显存温度",
+                                i18n::tr("显存温度"),
                                 &format!("{t:.1} °C"),
                                 temp_color(t),
                                 RowIcon::None,
@@ -4844,7 +4962,7 @@ impl eframe::App for App {
                         if let Some(f) = g.fan_pct {
                             sensor_row(
                                 ui,
-                                "GPU 风扇",
+                                i18n::tr("GPU 风扇"),
                                 &format!("{f:.0} %"),
                                 tk.line_dim,
                                 RowIcon::None,
@@ -4855,26 +4973,26 @@ impl eframe::App for App {
                     // colour + "估" suffix) so real readings are never confused
                     // with modelled ones.
                     ui.add_space(theme::space::HALF);
-                    theme::section(ui, "功耗", Some("POWER"));
+                    theme::section(ui, i18n::tr("功耗"), Some("POWER"));
                     match snap.cpu_power.package_w {
                         Some(w) => {
                             sensor_row(
                                 ui,
-                                "CPU 封装",
+                                i18n::tr("CPU 封装"),
                                 &format!("{w:.1} W"),
                                 tk.fg_soft,
                                 RowIcon::Chip(tk.mark),
                             );
                         }
                         None => {
-                            sensor_row(ui, "CPU 封装", "—", tk.line_dim, RowIcon::Chip(tk.line_dim));
+                            sensor_row(ui, i18n::tr("CPU 封装"), "—", tk.line_dim, RowIcon::Chip(tk.line_dim));
                         }
                     }
                     if let Some(w) = snap.cpu_power.cores_w {
-                        sensor_row(ui, "CPU 核心", &format!("{w:.1} W"), tk.fg_soft, RowIcon::None);
+                        sensor_row(ui, i18n::tr("CPU 核心"), &format!("{w:.1} W"), tk.fg_soft, RowIcon::None);
                     }
                     if let Some(w) = snap.cpu_power.dram_w {
-                        sensor_row(ui, "CPU 内存域", &format!("{w:.1} W"), tk.fg_soft, RowIcon::None);
+                        sensor_row(ui, i18n::tr("CPU 内存域"), &format!("{w:.1} W"), tk.fg_soft, RowIcon::None);
                     }
                     let gpu_power_rows = snap
                         .gpu_samples
@@ -4886,9 +5004,9 @@ impl eframe::App for App {
                             continue;
                         };
                         let label = if gpu_power_rows > 1 {
-                            format!("显卡 {} 功耗", g.index)
+                            i18n::trf("显卡 {} 功耗", &[&g.index])
                         } else {
-                            "GPU 功耗".to_string()
+                            i18n::tr("GPU 功耗").to_string()
                         };
                         let value = match g.power_limit_w {
                             Some(limit) if limit > 0.0 => format!("{p:.1} / {limit:.0} W"),
@@ -4898,7 +5016,7 @@ impl eframe::App for App {
                     }
                     sensor_row(
                         ui,
-                        "实测合计",
+                        i18n::tr("实测合计"),
                         &measured
                             .total_w
                             .map(|w| format!("{w:.1} W"))
@@ -4910,16 +5028,29 @@ impl eframe::App for App {
                         },
                         RowIcon::None,
                     )
-                    .on_hover_text("CPU 封装 + 显卡整卡功耗，只累加实际读到的项");
+                    .on_hover_text(i18n::tr("CPU 封装 + 显卡整卡功耗，只累加实际读到的项"));
                     if let Some(est) = estimate {
-                        ui.label(theme::micro("估算值 · 仅供参考", tk.line_dim));
+                        ui.label(theme::micro(i18n::tr("估算值 · 仅供参考"), tk.line_dim));
                         for (name, w) in &est.parts {
-                            if name == "CPU" || name == "显卡" {
+                            if name == crate::power::PART_CPU || name == crate::power::PART_GPU {
                                 continue; // already shown above as measurements
                             }
+                            let part_label = if name == crate::power::PART_GPU {
+                                i18n::tr(crate::power::PART_GPU)
+                            } else if name == crate::power::PART_RAM {
+                                i18n::tr(crate::power::PART_RAM)
+                            } else if name == crate::power::PART_DRIVE {
+                                i18n::tr(crate::power::PART_DRIVE)
+                            } else if name == crate::power::PART_BOARD {
+                                i18n::tr(crate::power::PART_BOARD)
+                            } else if name == crate::power::PART_FANS {
+                                i18n::tr(crate::power::PART_FANS)
+                            } else {
+                                name.as_str()
+                            };
                             sensor_row(
                                 ui,
-                                &format!("{name}（估）"),
+                                &i18n::trf("{}（估）", &[&part_label]),
                                 &format!("{w:.1} W"),
                                 tk.line_dim,
                                 RowIcon::None,
@@ -4927,28 +5058,28 @@ impl eframe::App for App {
                         }
                         sensor_row(
                             ui,
-                            "整机 DC（估）",
+                            i18n::tr("整机 DC（估）"),
                             &format!("{:.1} W", est.estimated_w),
                             tk.line_dim,
                             RowIcon::None,
                         )
-                        .on_hover_text("含已测 CPU/显卡与其余部件估算（power::estimate_platform）");
+                        .on_hover_text(i18n::tr("含已测 CPU/显卡与其余部件估算（power::estimate_platform）"));
                         sensor_row(
                             ui,
-                            "墙插（估）",
+                            i18n::tr("墙插（估）"),
                             &format!("{:.1} W", est.wall_w),
                             tk.line_dim,
                             RowIcon::None,
                         )
-                        .on_hover_text("含电源损耗估算（按 80Plus Gold 约 90% 效率折算）");
+                        .on_hover_text(i18n::tr("含电源损耗估算（按 80Plus Gold 约 90% 效率折算）"));
                     }
                     ui.add_space(theme::space::HALF);
-                    theme::section(ui, "系统", None);
+                    theme::section(ui, i18n::tr("系统"), None);
                     // CPU load + RAM, each with an inline utilisation bar
                     let cpu_color = tk.load_color(sys.cpu_load);
                     sensor_row(
                         ui,
-                        "CPU 负载",
+                        i18n::tr("CPU 负载"),
                         &format!("{:.1} %", sys.cpu_load),
                         cpu_color,
                         RowIcon::Chip(tk.mark),
@@ -4964,7 +5095,7 @@ impl eframe::App for App {
                     let ram_color = tk.load_color(sys.ram_load);
                     sensor_row(
                         ui,
-                        "内存占用",
+                        i18n::tr("内存占用"),
                         &format!("{:.1}% {:.0} / {:.0} GB", sys.ram_load, sys.ram_used, sys.ram_total),
                         ram_color,
                         RowIcon::Drive(tk.mark),
@@ -4978,7 +5109,7 @@ impl eframe::App for App {
                         theme::bar_at(ui.painter(), bar, sys.ram_load, ram_color);
                     });
                     ui.add_space(theme::space::UNIT);
-                    theme::section(ui, "风扇", Some(&format!("{:02}", reading.fans_rpm.len())));
+                    theme::section(ui, i18n::tr("风扇"), Some(&format!("{:02}", reading.fans_rpm.len())));
                     for (i, rpm) in reading.fans_rpm.iter().enumerate() {
                         let duty = reading.controls_pct.get(i).copied().flatten().unwrap_or(0.0);
                         let rpm_s = rpm.map(|v| format!("{v:.0}")).unwrap_or_else(|| "—".into());
@@ -4987,7 +5118,7 @@ impl eframe::App for App {
                             .channels
                             .get(i)
                             .map(channel_display_name)
-                            .unwrap_or_else(|| format!("通道 {i}"));
+                            .unwrap_or_else(|| i18n::trf("通道 {}", &[&i]));
                         // a stopped fan is a dim row, not a coloured one
                         let live = rpm.unwrap_or(0.0) > 100.0;
                         let color = if live { tk.fg_soft } else { tk.line_dim };
@@ -5037,7 +5168,7 @@ impl eframe::App for App {
                     // ("VCore?") misfired on several pins and read as wrong data,
                     // so the whole thing is a collapsed reference list now
                     egui::CollapsingHeader::new(theme::micro(
-                        &format!("电压 · {} 路", reading.voltages.len()),
+                        &i18n::trf("电压 · {} 路", &[&reading.voltages.len()]),
                         tk.muted,
                     ))
                     .id_salt("voltages")
@@ -5123,8 +5254,8 @@ impl eframe::App for App {
                     if let Some(rows) = capability.as_deref() {
                         theme::panel_frame().show(ui, |ui| {
                             ui.set_width(ui.available_width());
-                            theme::section(ui, "开始使用", Some("GETTING STARTED"));
-                            ui.label(theme::label("这台机器上程序目前能读到的东西：", tk.fg_soft));
+                            theme::section(ui, i18n::tr("开始使用"), Some("GETTING STARTED"));
+                            ui.label(theme::label(i18n::tr("这台机器上程序目前能读到的东西："), tk.fg_soft));
                             for row in rows {
                                 ui.horizontal(|ui| {
                                     let mark_color = if row.ok { accent() } else { theme::t().line_dim };
@@ -5145,13 +5276,13 @@ impl eframe::App for App {
                             }
                             ui.add_space(theme::space::HALF);
                             ui.label(theme::label(
-                                "在你把某条通道设为「交给本程序」（并从「自动」改成曲线/手动）之前，程序不会写任何风扇寄存器。",
+                                i18n::tr("在你把某条通道设为「交给本程序」（并从「自动」改成曲线/手动）之前，程序不会写任何风扇寄存器。"),
                                 tk.fg_soft,
                             ));
-                            if theme::chip(ui, "知道了", false).clicked() {
+                            if theme::chip(ui, i18n::tr("知道了"), false).clicked() {
                                 cfg.first_run_done = true;
                                 self.toast = Some((
-                                    save_toast(&cfg, "开始使用提示已关闭".into()),
+                                    save_toast(&cfg, i18n::tr("开始使用提示已关闭").into()),
                                     Instant::now(),
                                 ));
                             }
@@ -5160,7 +5291,7 @@ impl eframe::App for App {
                     }
                     theme::section(
                         ui,
-                        "风扇通道",
+                        i18n::tr("风扇通道"),
                         Some(&format!("{:02}", shown)),
                     );
                     for i in 0..shown {
@@ -5240,7 +5371,7 @@ impl eframe::App for App {
                                             egui::TextEdit::singleline(buf)
                                                 .desired_width(140.0)
                                                 .font(theme::Weight::Medium.font(theme::size::BODY))
-                                                .hint_text("通道名称"),
+                                                .hint_text(i18n::tr("通道名称")),
                                         );
                                         if resp.lost_focus() {
                                             rename_commit = Some(buf.trim().to_string());
@@ -5261,7 +5392,7 @@ impl eframe::App for App {
                                                 0.4,
                                             ))
                                             .interact(egui::Sense::click())
-                                            .on_hover_text("单击选中 • 双击改名");
+                                            .on_hover_text(i18n::tr("单击选中 • 双击改名"));
                                         if name_resp.clicked() {
                                             self.selected_fan = i;
                                         }
@@ -5269,44 +5400,46 @@ impl eframe::App for App {
                                             self.rename = Some((i, c.label.clone()));
                                         }
                                         ui.add_space(theme::space::HALF);
-                                        if theme::chip(ui, "改名", false)
-                                            .on_hover_text("给这个通道起个名字(双击名称也可以)")
+                                        if theme::chip(ui, i18n::tr("改名"), false)
+                                            .on_hover_text(i18n::tr("给这个通道起个名字(双击名称也可以)"))
                                             .clicked()
                                         {
                                             self.rename = Some((i, c.label.clone()));
                                         }
                                         if i < fans
-                                            && theme::chip(ui, "识别", false)
-                                                .on_hover_text(
-                                                    "让这个通道满速转 3 秒,靠听/看确认它到底是哪个风扇;\
-                                                     结束后自动交还给原设定(不写入的通道直接还回 BIOS)",
-                                                )
+                                            && theme::chip(ui, i18n::tr("识别"), false)
+                                                .on_hover_text(i18n::tr(
+                                                    "让这个通道满速转 3 秒,靠听/看确认它到底是哪个风扇;结束后自动交还给原设定(不写入的通道直接还回 BIOS)",
+                                                ))
                                                 .clicked()
                                         {
                                             *self.pulse.lock().unwrap_or_else(|e| e.into_inner()) =
                                                 Some((i, Instant::now() + Duration::from_secs(3)));
                                             self.toast = Some((
-                                                format!("{display_name}:满速 3 秒 —— 注意听/看是哪一个"),
+                                                i18n::trf(
+                                                    "{}:满速 3 秒 —— 注意听/看是哪一个",
+                                                    &[&display_name],
+                                                ),
                                                 Instant::now(),
                                             ));
                                         }
                                         if i >= fans {
-                                            theme::chip_raw(ui, "本机无此通道", false, theme::t().muted)
-                                                .on_hover_text(
+                                            theme::chip_raw(ui, i18n::tr("本机无此通道"), false, theme::t().muted)
+                                                .on_hover_text(i18n::tr(
                                                     "检测到的芯片没有这么多风扇通道:这些通道的寄存器属于别的功能,程序不会写它们。",
-                                                );
+                                                ));
                                         }
                                         if empty_channel {
-                                            theme::chip_raw(ui, "空接口", false, theme::t().muted)
-                                                .on_hover_text(
+                                            theme::chip_raw(ui, i18n::tr("空接口"), false, theme::t().muted)
+                                                .on_hover_text(i18n::tr(
                                                     "累计采样 ≥60 次、转速始终为 0,且读到过 ≥40% 占空——大概率未接风扇",
-                                                );
+                                                ));
                                         }
                                         if !c.enabled {
-                                            theme::chip_raw(ui, "未启用·不写入", false, theme::t().warn)
-                                                .on_hover_text(
+                                            theme::chip_raw(ui, i18n::tr("未启用·不写入"), false, theme::t().warn)
+                                                .on_hover_text(i18n::tr(
                                                     "enabled = false:程序完全不碰这个通道(曲线、手动、一键全速/静音、安全兜底都不写),风扇只由 BIOS 控制。要交给我们管,把它改成 true(改完点保存)。",
-                                                );
+                                                ));
                                         }
                                         if safe {
                                             // Inverted solid block: the staging
@@ -5318,19 +5451,19 @@ impl eframe::App for App {
                                                 warn(),
                                             )
                                             .on_hover_text(
-                                                "温度源连续失效，已进入安全占空兜底（控制循环持续写入该占空）",
+                                                i18n::tr("温度源连续失效，已进入安全占空兜底（控制循环持续写入该占空）"),
                                             );
                                         } else if fail_counting {
-                                            theme::chip_raw(ui, "温度源异常（计数中）", false, warn())
-                                                .on_hover_text(
+                                            theme::chip_raw(ui, i18n::tr("温度源异常（计数中）"), false, warn())
+                                                .on_hover_text(i18n::tr(
                                                     "温度源失效，连续失败计数尚未到切换安全占空的阈值",
-                                                );
+                                                ));
                                         }
                                         if write_fail {
-                                            theme::chip_raw(ui, "写入失败", false, hot())
-                                                .on_hover_text(
+                                            theme::chip_raw(ui, i18n::tr("写入失败"), false, hot())
+                                                .on_hover_text(i18n::tr(
                                                     "硬件拒绝了占空写入——风扇当前未受本程序控制",
-                                                );
+                                                ));
                                         }
                                     }
                                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -5351,10 +5484,10 @@ impl eframe::App for App {
                                                     c.mode = want;
                                                 }
                                             };
-                                            pick(ui, FanMode::Curve, "曲线");
-                                            pick(ui, FanMode::Budget, "预算");
-                                            pick(ui, FanMode::Manual, "手动");
-                                            pick(ui, FanMode::Auto, "自动");
+                                            pick(ui, FanMode::Curve, i18n::tr("曲线"));
+                                            pick(ui, FanMode::Budget, i18n::tr("预算"));
+                                            pick(ui, FanMode::Manual, i18n::tr("手动"));
+                                            pick(ui, FanMode::Auto, i18n::tr("自动"));
                                         }
                                         mode_now = c.mode;
                                     });
@@ -5427,8 +5560,14 @@ impl eframe::App for App {
                                         );
                                     }
                                     bar_resp.on_hover_text(match target {
-                                        Some(t) => format!("实际 {duty:.0}% · 目标 {t:.0}% · 细线 = 近 96 秒轨迹"),
-                                        None => format!("实际 {duty:.0}% · 当前无目标 · 细线 = 近 96 秒轨迹"),
+                                        Some(t) => i18n::trf(
+                                            "实际 {}% · 目标 {}% · 细线 = 近 96 秒轨迹",
+                                            &[&format!("{duty:.0}"), &format!("{t:.0}")],
+                                        ),
+                                        None => i18n::trf(
+                                            "实际 {}% · 当前无目标 · 细线 = 近 96 秒轨迹",
+                                            &[&format!("{duty:.0}")],
+                                        ),
                                     });
                                     // the recent duty trace rides the track:
                                     // ~96 s of history as a single hairline
@@ -5455,8 +5594,8 @@ impl eframe::App for App {
                                     );
                                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                                         if driven
-                                            && theme::chip(ui, "应用", false)
-                                                .on_hover_text("立即把当前设置写入风扇(控制循环每 2 秒也会自动写)")
+                                            && theme::chip(ui, i18n::tr("应用"), false)
+                                                .on_hover_text(i18n::tr("立即把当前设置写入风扇(控制循环每 2 秒也会自动写)"))
                                                 .clicked()
                                         {
                                             apply_now = true;
@@ -5474,8 +5613,11 @@ impl eframe::App for App {
                                         ui.add_space(theme::space::COL);
                                         ui.label(theme::micro(
                                             &match target {
-                                                Some(t) => format!("目标 {t:.0}%"),
-                                                None => "目标 —".to_string(),
+                                                Some(t) => i18n::trf(
+                                                    "目标 {}%",
+                                                    &[&format!("{t:.0}")],
+                                                ),
+                                                None => i18n::tr("目标 —").to_string(),
                                             },
                                             theme::t().muted,
                                         ));
@@ -5493,7 +5635,7 @@ impl eframe::App for App {
                                 if let FanMode::Manual = cfg.channels[i].mode {
                                     ui.horizontal(|ui| {
                                         let c = &mut cfg.channels[i];
-                                        ui.label(theme::micro("占空比", theme::t().muted));
+                                        ui.label(theme::micro(i18n::tr("占空比"), theme::t().muted));
                                         let dragged = ui
                                             .add(
                                                 egui::Slider::new(&mut c.manual_duty, 0.0..=100.0)
@@ -5515,7 +5657,7 @@ impl eframe::App for App {
                                 if let FanMode::Budget = cfg.channels[i].mode {
                                     ui.horizontal(|ui| {
                                         let c = &mut cfg.channels[i];
-                                        ui.label(theme::micro("预算", theme::t().muted));
+                                        ui.label(theme::micro(i18n::tr("预算"), theme::t().muted));
                                         let dragged = ui
                                             .add(
                                                 egui::Slider::new(&mut c.budget_c, 40.0..=95.0)
@@ -5534,7 +5676,7 @@ impl eframe::App for App {
                                         }
                                     });
                                     ui.label(theme::micro(
-                                        "温度停在预算内,转速用刚好够的;低于预算的热是免费的(不吵)",
+                                        i18n::tr("温度停在预算内,转速用刚好够的;低于预算的热是免费的(不吵)"),
                                         theme::t().line_dim,
                                     ));
                                 }
@@ -5546,25 +5688,40 @@ impl eframe::App for App {
                                     let c = &cfg.channels[i];
                                     let mut knobs: Vec<String> = Vec::new();
                                     if c.budget_c > 0.0 {
-                                        knobs.push(format!("预算 {:.0}°C", c.budget_c));
+                                        knobs.push(i18n::trf(
+                                            "预算 {}°C",
+                                            &[&format!("{:.0}", c.budget_c)],
+                                        ));
                                     }
                                     if !c.sources.is_empty() {
-                                        knobs.push(format!("多源×{}", c.sources.len()));
+                                        knobs.push(i18n::trf("多源×{}", &[&c.sources.len()]));
                                     }
                                     if c.hysteresis_c > 0.0 {
-                                        knobs.push(format!("迟滞 {:.0}°", c.hysteresis_c));
+                                        knobs.push(i18n::trf(
+                                            "迟滞 {}°",
+                                            &[&format!("{:.0}", c.hysteresis_c)],
+                                        ));
                                     }
                                     if c.ramp_up_pct_s > 0.0 {
-                                        knobs.push(format!("升 {:.0}%/s", c.ramp_up_pct_s));
+                                        knobs.push(i18n::trf(
+                                            "升 {}%/s",
+                                            &[&format!("{:.0}", c.ramp_up_pct_s)],
+                                        ));
                                     }
                                     if c.ramp_down_pct_s > 0.0 {
-                                        knobs.push(format!("降 {:.0}%/s", c.ramp_down_pct_s));
+                                        knobs.push(i18n::trf(
+                                            "降 {}%/s",
+                                            &[&format!("{:.0}", c.ramp_down_pct_s)],
+                                        ));
                                     }
                                     if c.ema_alpha < 0.999 {
-                                        knobs.push(format!("平滑 {:.0}%", (1.0 - c.ema_alpha) * 100.0));
+                                        knobs.push(i18n::trf(
+                                            "平滑 {}%",
+                                            &[&format!("{:.0}", (1.0 - c.ema_alpha) * 100.0)],
+                                        ));
                                     }
                                     if c.spin_up {
-                                        knobs.push("助推".to_string());
+                                        knobs.push(i18n::tr("助推").to_string());
                                     }
                                     // registration tail: index + lifetime peak
                                     // RPM, straight from the sampler. Kept very
@@ -5583,9 +5740,12 @@ impl eframe::App for App {
                                         format!(" · REG{i:02}")
                                     };
                                     if knobs.is_empty() {
-                                        format!("算法设置 · 默认{reg_tag}")
+                                        i18n::trf("算法设置 · 默认{}", &[&reg_tag])
                                     } else {
-                                        format!("算法设置 · {}{reg_tag}", knobs.join(" · "))
+                                        i18n::trf(
+                                            "算法设置 · {}{}",
+                                            &[&knobs.join(" · "), &reg_tag],
+                                        )
                                     }
                                 };
 egui::CollapsingHeader::new(theme::tracked_fitted(
@@ -5604,21 +5764,21 @@ egui::CollapsingHeader::new(theme::tracked_fitted(
                                 .show(ui, |ui| {
                                     let c = &mut cfg.channels[i];
                                     ui.label(theme::micro(
-                                        "通道绑定(这块主板这个接口是什么)",
+                                        i18n::tr("通道绑定(这块主板这个接口是什么)"),
                                         theme::t().line_dim,
                                     ));
                                     ui.horizontal(|ui| {
-                                        ui.checkbox(&mut c.enabled, theme::micro("交给本程序", theme::t().fg_soft))
-                                            .on_hover_text(
+                                        ui.checkbox(&mut c.enabled, theme::micro(i18n::tr("交给本程序"), theme::t().fg_soft))
+                                            .on_hover_text(i18n::tr(
                                                 "勾上 = 按下面的模式/曲线控制它。取消勾选 = 程序完全不写这个通道(泵、或不想动的东西),交给 BIOS。",
-                                            );
-                                        ui.checkbox(&mut c.protected, theme::micro("保护", theme::t().fg_soft))
-                                            .on_hover_text(
+                                            ));
+                                        ui.checkbox(&mut c.protected, theme::micro(i18n::tr("保护"), theme::t().fg_soft))
+                                            .on_hover_text(i18n::tr(
                                                 "勾上 = 一键全速/静音、以及温度源失效兜底都不会碰它,只有它自己的模式/曲线会写它。给水泵这类不能随便降速的部件用。",
-                                            );
+                                            ));
                                     });
                                     ui.label(theme::micro(
-                                        "温度源(多选;未选则沿用单一来源)",
+                                        i18n::tr("温度源(多选;未选则沿用单一来源)"),
                                         theme::t().line_dim,
                                     ));
                                     ui.horizontal_wrapped(|ui| {
@@ -5636,52 +5796,52 @@ egui::CollapsingHeader::new(theme::tracked_fitted(
                                     });
                                     if c.sources.is_empty() {
                                         ui.label(theme::micro(
-                                            &format!("单一来源:{}", c.source),
+                                            &i18n::trf("单一来源:{}", &[&c.source]),
                                             theme::t().line_dim,
                                         ));
                                     }
                                     ui.add_space(theme::space::HALF);
                                     ui.horizontal(|ui| {
-                                        ui.label(theme::micro("多源合成", theme::t().muted));
+                                        ui.label(theme::micro(i18n::tr("多源合成"), theme::t().muted));
                                         let mut pick = |ui: &mut egui::Ui, want: SourceCombine, label: &str| {
                                             if theme::chip(ui, label, c.combine == want).clicked() {
                                                 c.combine = want;
                                             }
                                         };
-                                        pick(ui, SourceCombine::Max, "取最大");
-                                        pick(ui, SourceCombine::Avg, "取平均");
+                                        pick(ui, SourceCombine::Max, i18n::tr("取最大"));
+                                        pick(ui, SourceCombine::Avg, i18n::tr("取平均"));
                                     });
                                     ui.horizontal(|ui| {
-                                        ui.label(theme::micro("迟滞", theme::t().muted));
+                                        ui.label(theme::micro(i18n::tr("迟滞"), theme::t().muted));
                                         ui.add(
                                             egui::Slider::new(&mut c.hysteresis_c, 0.0..=10.0)
                                                 .suffix(" °C")
                                                 .fixed_decimals(1),
                                         );
-                                        ui.label(theme::micro("0 = 关闭", theme::t().line_dim));
+                                        ui.label(theme::micro(i18n::tr("0 = 关闭"), theme::t().line_dim));
                                     });
                                     ui.horizontal(|ui| {
-                                        ui.label(theme::micro("升速限制", theme::t().muted));
+                                        ui.label(theme::micro(i18n::tr("升速限制"), theme::t().muted));
                                         ui.add(
                                             egui::Slider::new(&mut c.ramp_up_pct_s, 0.0..=200.0)
                                                 .suffix(" %/s")
                                                 .fixed_decimals(0),
                                         );
-                                        ui.label(theme::micro("0 = 不限", theme::t().line_dim));
+                                        ui.label(theme::micro(i18n::tr("0 = 不限"), theme::t().line_dim));
                                     });
                                     ui.horizontal(|ui| {
-                                        ui.label(theme::micro("降速限制", theme::t().muted));
+                                        ui.label(theme::micro(i18n::tr("降速限制"), theme::t().muted));
                                         ui.add(
                                             egui::Slider::new(&mut c.ramp_down_pct_s, 0.0..=200.0)
                                                 .suffix(" %/s")
                                                 .fixed_decimals(0),
                                         );
-                                        ui.label(theme::micro("0 = 不限", theme::t().line_dim));
+                                        ui.label(theme::micro(i18n::tr("0 = 不限"), theme::t().line_dim));
                                     });
                                     // slider shows smoothing %; alpha = 1 - pct/100
                                     let mut smooth = ((1.0 - c.ema_alpha.clamp(0.1, 1.0)) * 100.0).round();
                                     ui.horizontal(|ui| {
-                                        ui.label(theme::micro("EMA 平滑", theme::t().muted));
+                                        ui.label(theme::micro(i18n::tr("EMA 平滑"), theme::t().muted));
                                         if ui
                                             .add(
                                                 egui::Slider::new(&mut smooth, 0.0..=90.0)
@@ -5701,7 +5861,7 @@ egui::CollapsingHeader::new(theme::tracked_fitted(
                                     });
                                     ui.checkbox(
                                         &mut c.spin_up,
-                                        theme::micro("启动助推(从静止启动时短暂 100%)", theme::t().fg_soft),
+                                        theme::micro(i18n::tr("启动助推(从静止启动时短暂 100%)"), theme::t().fg_soft),
                                     );
                                 });
                             });
@@ -5747,9 +5907,9 @@ egui::CollapsingHeader::new(theme::tracked_fitted(
                             self.rename = None;
                             self.toast = Some((
                                 if v.is_empty() {
-                                    format!("已清除 {name} 的别名")
+                                    i18n::trf("已清除 {} 的别名", &[&name])
                                 } else {
-                                    format!("通道已命名为 {v}")
+                                    i18n::trf("通道已命名为 {}", &[&v])
                                 },
                                 Instant::now(),
                             ));
@@ -6290,5 +6450,220 @@ mod tests {
         // another channel's deletion leaves it valid
         assert_eq!(curve_edit_after_delete(edit, 2, 2), edit);
         assert_eq!(curve_edit_after_delete(None, 0, 0), None);
+    }
+
+    #[test]
+    fn effective_lang_maps_config_codes_and_defaults_to_system() {
+        let mut cfg = AppConfig::default();
+        cfg.language = "zh".into();
+        assert_eq!(effective_lang(&cfg), i18n::Lang::Zh);
+        cfg.language = "en".into();
+        assert_eq!(effective_lang(&cfg), i18n::Lang::En);
+        cfg.language.clear();
+        assert_eq!(effective_lang(&cfg), i18n::detect_system_language());
+        // An unknown value behaves like the empty default.
+        cfg.language = "klingon".into();
+        assert_eq!(effective_lang(&cfg), i18n::detect_system_language());
+    }
+
+    /// Guard against a user-facing Chinese string slipping past `i18n::tr`.
+    ///
+    /// Scans the production part (before the test module) of every file that
+    /// carries UI/CLI text for string literals containing CJK. Allowed:
+    /// - the literal is the argument of `i18n::tr(...)` or `i18n::trf(...)`;
+    /// - the line is a log call (glog / dlog / log.* / eprintln);
+    /// - the explicit whitelist below (canonical data keys translated at their
+    ///   display sites, const display tables, and factory profile content that
+    ///   is file content by design).
+    #[test]
+    fn user_facing_chinese_strings_are_wrapped_in_i18n() {
+        const WHITELIST: &[(&str, &str, &str)] = &[
+            // ChipSpec name/note fields are const table data; `detect` and
+            // `set_control_raw` wrap them with i18n::tr when shown.
+            ("src/nct.rs", "name: \"未知型号（与其他芯片同 id/rev）\"", "ChipSpec display key, translated at use site"),
+            ("src/nct.rs", "note: \"这颗芯片的 id", "ChipSpec display key, translated at use site"),
+            ("src/nct.rs", "name: \"NCT668x（EC 空间访问）\"", "ChipSpec display key, translated at use site"),
+            ("src/nct.rs", "note: \"这一代芯片", "ChipSpec display key, translated at use site"),
+            ("src/nct.rs", "name: \"无风扇控制寄存器的老芯片\"", "ChipSpec display key, translated at use site"),
+            ("src/nct.rs", "note: \"这颗芯片没有", "ChipSpec display key, translated at use site"),
+            // Output names are const table data; messages and the panel wrap
+            // them via controller::output_name / i18n::tr.
+            ("src/rgb/controller.rs", "name: \"ARGB 通道 1\"", "Output display key, translated at use site"),
+            ("src/rgb/controller.rs", "name: \"ARGB 通道 2\"", "Output display key, translated at use site"),
+            // Factory profile content: written into fantune-rgb.json and kept
+            // as data (the brief allows these to stay Chinese).
+            ("src/rgb/profile.rs", "Segment::new(\"ARGB 通道 1（待识别）\"", "factory profile content"),
+            ("src/rgb/profile.rs", "Segment::new(\"ARGB 通道 2（待识别）\"", "factory profile content"),
+            ("src/rgb/profile.rs", "board: \"铭瑄 B760M", "factory profile content"),
+            // Canonical field keys: cached language-neutral and translated at
+            // display time through nvme::field_label.
+            ("src/nvme.rs", "pub const FIELD_LIFE", "canonical field key, translated by field_label"),
+            ("src/nvme.rs", "pub const FIELD_POWER_ON", "canonical field key, translated by field_label"),
+            ("src/nvme.rs", "pub const FIELD_WRITTEN", "canonical field key, translated by field_label"),
+        ];
+        const FILES: &[&str] = &[
+            "src/ui/mod.rs",
+            "src/ui/theme.rs",
+            "src/config.rs",
+            "src/nct.rs",
+            "src/driver.rs",
+            "src/nvme.rs",
+            "src/rgb/mod.rs",
+            "src/rgb/controller.rs",
+            "src/rgb/effects.rs",
+            "src/rgb/profile.rs",
+            "src/rgb/transport.rs",
+            "src/bin/rgb-tool.rs",
+        ];
+
+        fn is_cjk(c: char) -> bool {
+            ('\u{4e00}'..='\u{9fff}').contains(&c)
+        }
+        fn strip_tests(text: &str) -> &str {
+            let mut offset = 0usize;
+            let mut lines = text.split_inclusive('\n').peekable();
+            while let Some(line) = lines.next() {
+                if line.trim() == "#[cfg(test)]" {
+                    if lines.peek().is_some_and(|n| n.trim_start().starts_with("mod ")) {
+                        return &text[..offset];
+                    }
+                }
+                offset += line.len();
+            }
+            text
+        }
+
+        let mut leftovers: Vec<String> = Vec::new();
+        for rel in FILES {
+            let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(rel);
+            let text = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{rel}: {e}"));
+            let production = strip_tests(&text);
+            let bytes = production.as_bytes();
+            let mut i = 0usize;
+            while i < bytes.len() {
+                // line comment
+                if bytes[i] == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+                    while i < bytes.len() && bytes[i] != b'\n' {
+                        i += 1;
+                    }
+                    continue;
+                }
+                // block comment
+                if bytes[i] == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
+                    i += 2;
+                    while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                        i += 1;
+                    }
+                    i = (i + 2).min(bytes.len());
+                    continue;
+                }
+                // raw string r"..." / r#"..."#
+                if bytes[i] == b'r' && i + 1 < bytes.len() && (bytes[i + 1] == b'"' || bytes[i + 1] == b'#') {
+                    let mut j = i + 1;
+                    let mut hashes = 0usize;
+                    while j < bytes.len() && bytes[j] == b'#' {
+                        hashes += 1;
+                        j += 1;
+                    }
+                    if j < bytes.len() && bytes[j] == b'"' {
+                        let quote_pos = j;
+                        let start = j + 1;
+                        j += 1;
+                        while j < bytes.len() {
+                            let is_end = bytes[j] == b'"'
+                                && (0..hashes).all(|k| j + 1 + k < bytes.len() && bytes[j + 1 + k] == b'#');
+                            if is_end {
+                                break;
+                            }
+                            j += 1;
+                        }
+                        let end = j.min(bytes.len());
+                        let lit = &production[start..end];
+                        if lit.chars().any(is_cjk) {
+                            check_literal(rel, production, quote_pos, &lit, WHITELIST, &mut leftovers);
+                        }
+                        i = (j + 1 + hashes).min(bytes.len());
+                        continue;
+                    }
+                }
+                // normal string
+                if bytes[i] == b'"' {
+                    let quote_pos = i;
+                    let start = i + 1;
+                    let mut j = i + 1;
+                    while j < bytes.len() {
+                        if bytes[j] == b'\\' {
+                            j += 2;
+                            continue;
+                        }
+                        if bytes[j] == b'"' {
+                            break;
+                        }
+                        j += 1;
+                    }
+                    let end = j.min(bytes.len());
+                    let lit = &production[start..end];
+                    if lit.chars().any(is_cjk) {
+                        check_literal(rel, production, quote_pos, &lit, WHITELIST, &mut leftovers);
+                    }
+                    i = (j + 1).min(bytes.len());
+                    continue;
+                }
+                // char literal / lifetime
+                if bytes[i] == b'\'' {
+                    if i + 2 < bytes.len() && bytes[i + 2] == b'\'' {
+                        i += 3;
+                        continue;
+                    }
+                    if i + 3 < bytes.len() && bytes[i + 1] == b'\\' && bytes[i + 3] == b'\'' {
+                        i += 4;
+                        continue;
+                    }
+                }
+                i += 1;
+            }
+        }
+
+        fn check_literal(
+            rel: &str,
+            text: &str,
+            quote_pos: usize,
+            lit: &str,
+            whitelist: &[(&str, &str, &str)],
+            leftovers: &mut Vec<String>,
+        ) {
+            let before = text[..quote_pos].trim_end();
+            if before.ends_with("tr(") || before.ends_with("trf(") {
+                return;
+            }
+            let line_start = text[..quote_pos].rfind('\n').map_or(0, |p| p + 1);
+            let line_end = text[quote_pos..].find('\n').map_or(text.len(), |p| quote_pos + p);
+            let line = &text[line_start..line_end];
+            // Look back to the previous statement boundary so a multi-line
+            // `glog(&format!(...))` argument is recognised too.
+            let ctx_start = text[..quote_pos]
+                .rfind(';')
+                .map_or(quote_pos.saturating_sub(1500), |p| p + 1)
+                .max(quote_pos.saturating_sub(1500));
+            let ctx = &text[ctx_start..line_end];
+            let log_context = ctx.contains("glog(")
+                || ctx.contains("dlog(")
+                || ctx.contains("log.")
+                || ctx.contains("eprintln!");
+            if log_context {
+                return;
+            }
+            if whitelist.iter().any(|(f, needle, _)| *f == rel && line.contains(needle)) {
+                return;
+            }
+            let line_no = text[..quote_pos].matches('\n').count() + 1;
+            leftovers.push(format!("{rel}:{line_no}: {:?}", lit.chars().take(60).collect::<String>()));
+        }
+
+        assert!(
+            leftovers.is_empty(),
+            "unwrapped user-facing Chinese literals:\n  {}",
+            leftovers.join("\n  ")
+        );
     }
 }

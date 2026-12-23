@@ -562,6 +562,16 @@ pub struct PlatformEstimate {
     pub wall_w: f32,
 }
 
+// Canonical part keys for `PlatformEstimate::parts`. Kept language-neutral
+// (the UI translates them at display time) so comparisons stay stable when
+// the UI language switches.
+pub const PART_CPU: &str = "CPU";
+pub const PART_GPU: &str = "显卡";
+pub const PART_RAM: &str = "内存";
+pub const PART_DRIVE: &str = "硬盘";
+pub const PART_BOARD: &str = "主板";
+pub const PART_FANS: &str = "风扇";
+
 // Coefficients — conservative, industry-common magnitudes; each cites its
 // basis. No real part here reaches the saturation ceiling; the caps exist so
 // absurd/NaN config values cannot poison the sum.
@@ -676,12 +686,12 @@ pub fn estimate_platform(inputs: &EstimateInputs) -> PlatformEstimate {
     };
 
     let parts = vec![
-        ("CPU".to_string(), cpu),
-        ("显卡".to_string(), gpu),
-        ("内存".to_string(), ram),
-        ("硬盘".to_string(), drive_w),
-        ("主板".to_string(), board),
-        ("风扇".to_string(), fans),
+        (PART_CPU.to_string(), cpu),
+        (PART_GPU.to_string(), gpu),
+        (PART_RAM.to_string(), ram),
+        (PART_DRIVE.to_string(), drive_w),
+        (PART_BOARD.to_string(), board),
+        (PART_FANS.to_string(), fans),
     ];
     let estimated_w: f32 = parts.iter().map(|(_, w)| *w).sum();
     let wall_w = estimated_w / PSU_EFFICIENCY;

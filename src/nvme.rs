@@ -24,6 +24,7 @@
 //! (stornvme wants read access for protocol queries) and handled by the
 //! fallback chain instead of being treated as "the stack rejects this".
 
+use crate::i18n;
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -1102,15 +1103,32 @@ fn parse_smart_full(text: &str) -> SmartOut {
     }
     if let Some(v) = used {
         // smartctl reports wear used; expose what is left of the rated life
-        out.fields.push(("寿命".into(), format!("{:.0}%", (100.0 - v).clamp(0.0, 100.0))));
+        out.fields.push((FIELD_LIFE.into(), format!("{:.0}%", (100.0 - v).clamp(0.0, 100.0))));
     }
     if let Some(v) = hours {
-        out.fields.push(("通电".into(), format!("{} h", v.max(0.0) as u64)));
+        out.fields.push((FIELD_POWER_ON.into(), format!("{} h", v.max(0.0) as u64)));
     }
     if let Some(v) = written {
-        out.fields.push(("写入".into(), v));
+        out.fields.push((FIELD_WRITTEN.into(), v));
     }
     out
+}
+
+/// Canonical keys of smartctl's extended fields (see `parse_smart_full`).
+/// They stay language-neutral in the cached data so a runtime language switch
+/// needs no re-probe; [`field_label`] translates them at display time.
+pub const FIELD_LIFE: &str = "寿命";
+pub const FIELD_POWER_ON: &str = "通电";
+pub const FIELD_WRITTEN: &str = "写入";
+
+/// User-facing label for an extended-field key, translated at display time.
+pub fn field_label(key: &str) -> &str {
+    match key {
+        FIELD_LIFE => i18n::tr(FIELD_LIFE),
+        FIELD_POWER_ON => i18n::tr(FIELD_POWER_ON),
+        FIELD_WRITTEN => i18n::tr(FIELD_WRITTEN),
+        other => other,
+    }
 }
 
 /// Last-known (model, serial) per probe slot. A drive that went silent this

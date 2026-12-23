@@ -15,6 +15,7 @@
 //!   what makes a static or slow-changing effect free (the change detection
 //!   lives in [`super::RgbEngine`]).
 
+use crate::i18n;
 use super::transport::{Device, OpenError};
 
 /// One controllable output on the controller.
@@ -80,6 +81,12 @@ pub const RGB12_2: Output = Output {
 
 /// Everything the controller exposes on this board.
 pub const OUTPUTS: [Output; 4] = [ARGB1, ARGB2, RGB12_1, RGB12_2];
+
+/// Display name of an output, translated at the call site (the const table
+/// keeps the Chinese source keys so the default UI stays unchanged).
+pub fn output_name(out: &Output) -> &'static str {
+    i18n::tr(out.name)
+}
 
 /// Registers the frame commit writes `0x01` to (mode of both ARGB chains plus
 /// their commits).
