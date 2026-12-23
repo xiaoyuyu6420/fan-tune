@@ -23,3 +23,8 @@ driver/*.bin
 .zcode/
 _ui_shot*.png
 *_out*.txt
+
+# release bundles and the task XML `fan-tune.exe install` writes next to a
+# repo-local exe
+*.zip
+fan-tune-task.xml

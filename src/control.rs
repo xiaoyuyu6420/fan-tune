@@ -120,6 +120,7 @@ pub struct PassInput<'a> {
     pub has_data: bool,
 }
 
+#[cfg(test)]
 impl PassInput<'static> {
     /// Nothing has been read yet: what a caller passes while warming up.
     pub fn empty() -> PassInput<'static> {
@@ -269,12 +270,15 @@ impl ControlPass {
         }
     }
 
-    /// The last duty the hardware accepted for a channel.
+    /// The last duty the hardware accepted for a channel. Test-only: the
+    /// callers read the per-channel state from [`PassOutput`] each tick.
+    #[cfg(test)]
     pub fn last_written(&self, index: usize) -> Option<f32> {
         self.last_written.get(index).copied().flatten()
     }
 
-    /// Whether a channel is in the safe-duty fallback.
+    /// Whether a channel is in the safe-duty fallback (test-only, see above).
+    #[cfg(test)]
     pub fn in_safe_mode(&self, index: usize) -> bool {
         self.safe_mode.get(index).copied().unwrap_or(false)
     }

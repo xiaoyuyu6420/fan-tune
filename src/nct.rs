@@ -1,3 +1,4 @@
+//! Portions derived from LibreHardwareMonitor (MPL-2.0) — see NOTICE.md.
 //! Nuvoton NCT6779D..NCT6799D SuperIO: detection (LPC PnP space) + hardware
 //! monitor register access (banked EC space via ISA index/data ports).
 //! Register maps ported from LibreHardwareMonitor Nct677X.cs / LpcIO.cs (0.9.5).

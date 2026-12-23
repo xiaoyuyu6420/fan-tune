@@ -340,6 +340,7 @@ fn local_utc_offset_secs() -> i64 {
 fn cmd_daemon() {
     let log = Log::new("fan-tune.log");
     log.info(&format!("daemon starting, pid={}", std::process::id()));
+    log.info(&format!("host: {}", smbios::read().summary()));
     // clear any stale handover sentinel left by a crashed takeover
     let _ = std::fs::remove_file(driver::stop_sentinel_path());
 

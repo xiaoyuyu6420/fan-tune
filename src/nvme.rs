@@ -1113,13 +1113,6 @@ fn parse_smart_full(text: &str) -> SmartOut {
     out
 }
 
-/// Historical shape of [`parse_smart_full`]: None when there is no
-/// temperature (the old call sites skipped such drives entirely).
-fn parse_smart(text: &str, index: usize) -> Option<(usize, f32, String, Vec<(String, String)>)> {
-    let out = parse_smart_full(text);
-    out.temp.map(|t| (index, t, out.model, out.fields))
-}
-
 /// Last-known (model, serial) per probe slot. A drive that went silent this
 /// round keeps its remembered identity, so its slot — and therefore every
 /// drive behind it — stays put.
@@ -1148,6 +1141,7 @@ fn rank_slots(parsed: &[SmartOut], remembered: &mut Vec<(String, String)>) -> Ve
         .collect();
     stable_ranks(&keys)
 }
+
 
 /// One smartctl pass per drive: temperature, model, plus the extended health
 /// fields shown under each drive row. Returns
@@ -1275,12 +1269,11 @@ Media and Data Integrity Errors:    0
 
     #[test]
     fn parses_real_smartctl_sample() {
-        let (idx, temp, model, fields) = parse_smart(SAMPLE, 2).expect("temperature present");
-        assert_eq!(idx, 2);
-        assert!((temp - 55.0).abs() < 0.01);
-        assert_eq!(model, "ZHITAI TiPlus7100 1TB");
+        let out = parse_smart_full(SAMPLE);
+        assert!((out.temp.expect("temperature present") - 55.0).abs() < 0.01);
+        assert_eq!(out.model, "ZHITAI TiPlus7100 1TB");
         assert_eq!(
-            fields,
+            out.fields,
             vec![
                 ("寿命".to_string(), "86%".to_string()), // 100 - 14 used
                 ("通电".to_string(), "13773 h".to_string()),
@@ -1298,8 +1291,6 @@ Media and Data Integrity Errors:    0
         assert_eq!(out.serial, "12345_ABC");
         assert!(out.temp.is_none());
         assert!(out.fields.is_empty());
-        // the historical wrapper still skips temperature-less drives
-        assert!(parse_smart("Percentage Used: 14%\n", 0).is_none());
     }
 
     #[test]

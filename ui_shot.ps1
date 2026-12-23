@@ -68,11 +68,11 @@ if ($r.L -gt -30000 -and $w -gt 0) {
   $g2 = [System.Drawing.Graphics]::FromImage($crop)
   $g2.DrawImage($bmp, (New-Object System.Drawing.Rectangle(0,0,$w,$hh)), (New-Object System.Drawing.Rectangle($r.L, $r.T, $w, $hh)), [System.Drawing.GraphicsUnit]::Pixel)
   $g2.Dispose()
-  $crop.Save('C:\Users\67217\Desktop\fan-tune\_ui_shot.png', [System.Drawing.Imaging.ImageFormat]::Png)
+  $crop.Save((Join-Path $PSScriptRoot '_ui_shot.png'), [System.Drawing.Imaging.ImageFormat]::Png)
   $crop.Dispose()
   Write-Host ("saved _ui_shot.png ({0}x{1})" -f $w, $hh)
 } else {
-  $bmp.Save('C:\Users\67217\Desktop\fan-tune\_ui_shot.png', [System.Drawing.Imaging.ImageFormat]::Png)
+  $bmp.Save((Join-Path $PSScriptRoot '_ui_shot.png'), [System.Drawing.Imaging.ImageFormat]::Png)
   Write-Host "window not restorable; saved full virtual screen instead"
 }
 $bmp.Dispose()

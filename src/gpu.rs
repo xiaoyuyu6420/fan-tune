@@ -1,3 +1,4 @@
+//! Portions derived from LibreHardwareMonitor (MPL-2.0) — see NOTICE.md.
 //! GPU telemetry backends, in-process where possible.
 //!
 //! Backend priority chain — the first backend that yields at least one device

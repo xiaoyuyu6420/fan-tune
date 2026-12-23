@@ -1,3 +1,4 @@
+//! Portions derived from LibreHardwareMonitor (MPL-2.0) — see NOTICE.md.
 //! CPU power via RAPL MSRs and a whole-platform draw estimate.
 //!
 //! Two halves:

@@ -1,3 +1,4 @@
+//! Portions derived from LibreHardwareMonitor (MPL-2.0) — see NOTICE.md.
 //! CPU temperature, per vendor:
 //!
 //! * **Intel**: per-logical-processor via IA32_THERM_STATUS (MSR 0x19C). The

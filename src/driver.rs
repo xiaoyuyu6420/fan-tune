@@ -1,3 +1,4 @@
+//! Portions derived from LibreHardwareMonitor (MPL-2.0) — see NOTICE.md.
 //! Ring-0 access for the fan/sensor chip: I/O port access (the SuperIO
 //! protocol), MSR reads and AMD SMN reads. Two backends behind one API:
 //!
