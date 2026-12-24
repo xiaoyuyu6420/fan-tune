@@ -1,0 +1,65 @@
+name: 主板支持报告 / Board support report
+description: 报告一块未支持或支持异常的主板，请附上 fan-tune.exe doctor 的完整输出（Report a motherboard that fan-tune does not support, or supports incorrectly.）
+title: "[board] "
+labels: ["board-report"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        感谢反馈！提交前请先停掉 fan-tune 的 GUI / daemon，然后在管理员终端运行 `fan-tune.exe doctor`，把**完整输出**贴到下面。
+
+        Please stop the fan-tune GUI/daemon first, run `fan-tune.exe doctor` in an elevated terminal, and paste the **complete** output below.
+
+  - type: input
+    id: motherboard
+    attributes:
+      label: 主板型号 / Motherboard model
+      description: 厂牌 + 型号，例如 ASUS B650M-PLUS、MSI B760M MORTAR WIFI。
+      placeholder: ASUS B650M-PLUS
+    validations:
+      required: true
+
+  - type: input
+    id: chip
+    attributes:
+      label: 芯片型号 / Super I/O chip model
+      description: 填 `fan-tune.exe doctor` 的 `== super i/o ==` 段落里报告的芯片名（Nuvoton NCTxxxx 或 ITE ITxxxx）；未检测到就填 not detected。
+      placeholder: Nuvoton NCT6798D
+    validations:
+      required: true
+
+  - type: textarea
+    id: doctor
+    attributes:
+      label: fan-tune.exe doctor 输出 / doctor output
+      description: 完整粘贴，不要只贴芯片那一行。运行前请退出 GUI 和 daemon（doctor 需要拿到硬件锁）。
+      render: shell
+    validations:
+      required: true
+
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: 现象 / What happened
+      description: 例如 GUI 显示的芯片 / 温度 / 转速不对、风扇不跟随、doctor 报错等。
+      placeholder: 我希望能控制 CPU 风扇，但 GUI 提示找不到支持的芯片……
+    validations:
+      required: false
+
+  - type: input
+    id: windows
+    attributes:
+      label: Windows 版本 / Windows version
+      placeholder: Windows 11 25H2 x64
+    validations:
+      required: false
+
+  - type: checkboxes
+    id: checklist
+    attributes:
+      label: 确认 / Checklist
+      options:
+        - label: 已退出 GUI / daemon 后再运行 fan-tune.exe doctor（I closed the GUI/daemon before running doctor）
+          required: true
+        - label: 上面粘贴的是 doctor 的完整输出（The doctor output above is complete）
+          required: true

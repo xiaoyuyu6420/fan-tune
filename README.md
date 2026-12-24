@@ -1,5 +1,15 @@
 # fan-tune
 
+[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
+[![Platform: Windows](https://img.shields.io/badge/Platform-Windows-0078D6.svg)](#requirements)
+[![Release: v0.3.0](https://img.shields.io/badge/release-v0.3.0-blue.svg)](https://github.com/xiaoyuyu6420/fan-tune/releases/tag/v0.3.0)
+
+**A free, open-source (MIT) Windows fan controller and hardware monitor: temperature curves, closed-loop thermal budget, whole-machine power readout and ARGB lighting in one app.**
+
+- **Fan control** — per channel: `Auto`, fixed `Manual` duty, a draggable temperature `Curve`, or a closed-loop `Budget` thermostat that holds a temperature ceiling at the lowest duty that works.
+- **Hardware monitoring** — CPU / GPU / drive temperatures and power, board fan RPM and PWM duty, board temperatures and voltages, RAM usage and a whole-machine power estimate.
+- **ARGB lighting** — the ENE 6k7750 controller over WinUSB (no kernel driver), with temperature / duty / status-driven effects, diffusion presets and a calibration tool.
+
 fan-tune is a free, open-source (MIT) fan controller and hardware monitor for Windows. It reads temperatures, fan speeds, voltages and power draw, controls motherboard fans through temperature curves or a closed-loop temperature budget, and drives the ENE 6k7750 addressable-RGB controller found on some Maxsun boards. It runs as a desktop window, a tray resident, or a headless background daemon.
 
 The scope is deliberately narrow: fan control works only on the SuperIO chips listed under [Supported hardware](#supported-hardware) — the Nuvoton NCT6779D–NCT6799D family (plus NCT6701D), and the experimental Nuvoton NCT668x and ITE IT87xx families; lights only on the ENE 6k7750; and the sensor readers only on the hardware named there. If your machine is not covered, `fan-tune.exe doctor` is the place to start.
