@@ -27,6 +27,7 @@
 use std::time::Instant;
 
 use crate::algo::{channel_hottest, Engine, ServerGuard, SAFE_DUTY, SOURCE_FAIL_LIMIT};
+use crate::chip::Chip;
 use crate::config::{AppConfig, FanChannelConfig, FanMode, FanProfile};
 use crate::nct::{Nct, FAN_COUNT};
 
@@ -53,6 +54,18 @@ impl FanWriter for Nct {
     }
     fn restore_auto(&self, index: usize) -> bool {
         Nct::restore_auto(self, index)
+    }
+}
+
+impl FanWriter for Chip {
+    fn fan_count(&self) -> usize {
+        Chip::fan_count(self)
+    }
+    fn set_duty_pct(&self, index: usize, pct: f32) -> Result<(), String> {
+        Chip::set_duty_pct(self, index, pct)
+    }
+    fn restore_auto(&self, index: usize) -> bool {
+        Chip::restore_auto(self, index)
     }
 }
 impl<T: FanWriter + ?Sized> FanWriter for std::sync::Arc<T> {

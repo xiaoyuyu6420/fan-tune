@@ -27,14 +27,14 @@
 
 fan-tune 是一个 Windows 风扇控制 + 硬件监测程序（MIT 许可，开源免费）：
 
-- **风扇控制**：只支持 Nuvoton NCT6779D–NCT6799D 系列（含 NCT6701D）这一代 SuperIO 芯片（完整表格见 §7.2）；按通道手动、曲线或恒温“预算”控速。
+- **风扇控制**：支持 Nuvoton NCT6779D–NCT6799D 系列（含 NCT6701D），以及**实验性**（按 LibreHardwareMonitor 寄存器表移植、未在真机验证）的 Nuvoton NCT668x 与 ITE IT87xx 两类 SuperIO 芯片（完整表格与说明见 §7.2）；按通道手动、曲线或恒温“预算”控速。
 - **硬件监测**：CPU 温度（Intel 每逻辑核心 / AMD Zen Tctl）、CPU 封装功耗（RAPL）、显卡（NVML / ADL / IGCL / nvidia-smi）、NVMe/SATA 硬盘温度与健康、主板风扇转速/占空、电压、CPU 占用、内存占用、SMBIOS 机器信息。
 - **功耗读数**：实测 CPU 封装与显卡整卡功耗，另附内存/硬盘/主板/风扇/整机/墙插的估算。
 - **灯效**：只支持 ENE 6k7750（部分铭瑄主板的 ARGB 控制器）；不支持显卡灯、内存灯等其它灯光。
 - **界面**：中英双语，10 套配色（5 组色板 × 深/浅），可调缩放，DirectX/Vulkan 与 OpenGL 双渲染后端。
 - **运行前提**：Windows 10 1709 及以上 / Windows 11（x64）；`fan-tune.exe` 需要管理员权限（清单强制）；需要安装一次 PawnIO 驱动（<https://pawnio.eu>）。不需要其它运行时。
 
-> 芯片检测不会猜。表里没有的芯片，`fan-tune.exe doctor` 会报告读到的 id/revision，GUI 不会启动风扇会话；监测读取本身不依赖芯片表（CPU/GPU/硬盘/SMBIOS 各走各的路径）。
+> 芯片检测不会猜。表里没有的芯片，`fan-tune.exe doctor` 会报告 Nuvoton 与 ITE 各自读到的 id/revision（以及 ITE 探测错误），GUI 不会启动风扇会话；监测读取本身不依赖芯片表（CPU/GPU/硬盘/SMBIOS 各走各的路径）。
 
 ---
 
@@ -259,11 +259,15 @@ fan-tune.exe uninstall   # 删除 FanTune 与旧任务 FanCurveDaemon
 - **AMD Zen 温度**：读 SMN `THM_TCON_CUR_TMP`（0x00059800）得到整包 Tctl（与 BIOS 风扇曲线、片上风扇控制器反应的是同一个值；不套用个别型号的 Tdie 修正）。**按 LibreHardwareMonitor/PawnIO 模块移植，未在真实 AMD 硬件上验证**；没有 `AMDFamily17.bin` 或读不到时返回空，不猜 0 °C。
 - CPU 功耗见 §6.2。
 
-### 7.2 风扇芯片（Nuvoton SuperIO）
+### 7.2 风扇芯片（SuperIO：Nuvoton / ITE）
 
-寄存器表移植自 LibreHardwareMonitor（Nct677X.cs / LpcIO.cs）。检测流程：探测 LPC 配置口 0x2E 与 0x4E → 进配置模式读 id/revision → 查表 → 让 PawnIO 模块发现 BAR → 激活逻辑设备 0x0B → 读 BAR（读两次比对，失败时按只读探测已知固定基址 0x290/0xA00/0x800/0x500/0x250/0xA20/0x228/0xFF00）并校验 Nuvoton 厂商 ID 0x5CA3。
+寄存器表移植自 LibreHardwareMonitor master @ 7da52322f125211eb1a0f2a57b09dcb73333a1b1（`Nct677X.cs` / `IT87XX.cs` / `LpcIO.cs` / `RawSuperIoRegister.cs`）。检测顺序是先 Nuvoton、再 ITE（`src/chip.rs` 的 `Chip::detect`），两者共用一个 `Chip` 句柄。
 
-**可驱动芯片与通道数**（程序固定按 7 通道建模；芯片实际通道数之外的通道寄存器属于别的功能，**写操作一律拒绝**，界面也只显示真实通道）：
+#### Nuvoton NCT6779D–NCT6799D（bank 访问）
+
+检测流程：探测 LPC 配置口 0x2E 与 0x4E → 进配置模式读 id/revision → 查表 → 让 PawnIO 模块发现 BAR → 激活逻辑设备 0x0B → 读 BAR（读两次比对，失败时按只读探测已知固定基址 0x290/0xA00/0x800/0x500/0x250/0xA20/0x228/0xFF00）并校验 Nuvoton 厂商 ID 0x5CA3。
+
+**可驱动芯片与通道数**（程序固定按 7 通道建模；芯片可写通道数之外的通道寄存器属于别的功能，**写操作一律拒绝**，界面也只显示真实通道）：
 
 | 芯片 | 风扇通道 | 芯片 | 风扇通道 |
 |---|---|---|---|
@@ -277,19 +281,49 @@ fan-tune.exe uninstall   # 删除 FanTune 与旧任务 FanCurveDaemon
 **能认出来但故意不驱动**（报出芯片名与原因，不会硬写错寄存器）：
 
 - **NCT6771F / NCT6776F / NCT610XD**：没有可写的风扇控制寄存器（只能读转速）。
-- **NCT6683D / NCT6687D/R**：走 EC 空间访问（page/index/data 另一套协议 + 手动控速握手时序），本程序只实现了 6779D..6799D 的 bank 访问。
-- **id/revision 歧义的芯片**（NCT6796DS / NCT6686D / NCT6799D）：与另一颗不同芯片共用相同 id/revision，只凭寄存器分不出来，而两者风扇寄存器不同；需要主板型号白名单，目前不做，因此拒绝驱动。
+- **id/revision 歧义的芯片**（NCT6799D / NCT6796DS，0xD8/0x02）：与另一颗不同芯片共用相同 id/revision，只凭寄存器分不出来，而两者风扇寄存器不同；需要主板型号白名单，目前不做，因此拒绝驱动。
 
-不在表里的 id/revision 不会被猜测，`detect` 会报出读到的 `id ... rev ...` 并失败。
+不在表里的 id/revision 不会被猜测，`detect` 会报出读到的 `id ... rev ...` 并失败（`Chip::detect` 会把 Nuvoton 与 ITE 两边的错误一起报出）。
 
-**读取内容与过滤**：
+**读取内容与过滤（NCT6779D–NCT6799D）**：
 
 - 温度槽位由 BIOS 路由寄存器决定真实探针（运行时解析一次并缓存；解析失败不缓存）：`SYSTIN`、`CPUTIN`、`AUXTIN0`–`AUXTIN4`、`TSENSOR`、`PECI_0 (CPU)`、`PECI_1`、`PCH_CPU`、`VIRTUAL`。
 - 丢弃规则：端口事务失败（不是 0 °C，直接无读数）；`0xFF`（总线空闲/EC 卡死）或解码值超出 −55..125 °C；CPU 侧探针（`PECI*`、`CPUTIN`、`PCH_CPU`）读数 ≤ 0 °C（物理上不可能）；环境探针（`SYSTIN`、`AUXTIN*`）读数 > 90 °C（浮空引脚）。被丢弃的槽位在界面里灰显为“悬浮”，不进控制列表。
 - 同一探针被多个槽位路由时只取第一个；显示列表另行去重。
 - 风扇转速：13 位计数，`1,350,000 / count` RPM；计数 ≥ 0x1FFF 记 0 RPM；计数 < 0x15 视为无读数；读失败也是无读数（不会误报停转触发自旋）。
 - 电压：16 路，`0.008 × raw` V，只显示 > 0 的项，慢档刷新（其余时间复用缓存）。
-- 温度源 key：`nct:<探针名>`，例如 `nct:PECI_0 (CPU)`、`nct:SYSTIN`。
+- 温度源 key：`nct:<探针名>`，例如 `nct:PECI_0 (CPU)`、`nct:SYSTIN`（NCT668x / ITE 的芯片温度也用同一 `nct:` 前缀）。
+
+#### Nuvoton NCT668x（实验性：按 LibreHardwareMonitor 寄存器表移植、未在真机验证）
+
+- 型号：NCT6683D（0xC7/0x32）、NCT6686D（0xD4/0x40、0xD4/0x41）、NCT6687D（0xD5/0x92）。17 个转速槽位、8 个可写控制通道；程序固定按 7 通道建模，通道卡片只显示前 7 个控制通道（传感器列表显示全部 17 个转速槽位）。
+- 访问：ESIO page 窗口（`base+4` page、`base+5` index、`base+6` data；访问前等 page 释放，500 ms 超时后强制写 0xFF 释放，每次访问完再把 page 写回 0xFF）。检测走与 NCT677x 相同的 SuperIO 配置口，但不碰 0x28 的 IO 空间锁。
+- 温度：11 个固定寄存器对（0x100–0x114 偶数），无路由，名称 `Temperature #1`…`Temperature #11`；整数 °C + 下一字节 bit7 的 0.5 °C。整数为 0xFF 或结果超出 −55..125 °C 记为悬浮，不进控制列表。
+- 风扇：17 个槽位中只有 0x852（第 17 槽）是 13 位计数（`1,350,000 / count`），其余 16 个读 `(high << 8) | low` 直接当 RPM；NCT6687D 在 0x852 上把 0xFF/0xF8 记为 0 RPM。
+- 电压：14 对寄存器，`0.001 × (16 × high + (low >> 4))`，索引 0 / 1 / 4 再分别乘 12 / 5 / 2。
+- 控制：`0xA01=0x80` → 等 50 ms → 写 `0xA00` 的通道位 → 写 `0xA28+i` 命令 → `0xA01=0x40` → 等 50 ms；恢复时按保存的原 mode 位与命令写回。确认 id 和基址后做一次性初始化：`0x180` bit7 与 `0x1BB`–`0x1BF`（写 0x61–0x65）。读到的控制占空是 `值 / 2.55` 取整，不判断自动/手动位。
+- 与 NCT6687D 同 id/revision 的 MSI NCT6687D-R 未实现（芯片表里 0xD5/0x92 只匹配 NCT6687D，无单独条目）。
+
+#### ITE IT87xx（实验性：按 LibreHardwareMonitor 寄存器表移植、未在真机验证）
+
+- 检测：0x2E 与 0x4E 两对配置口轮询；用 IT87 legacy 进入序列（0x87、0x01、0x55，再按端口写 0x55 或 0xAA），0x4E 若已能读到 chip id 就不再进入；`0x20`/`0x21` 读 id/revision 后查表；选 LDN 0x04 读基址 0x60（读两次比对），选 GPIO LDN 0x07 读 0x62（IT8705F 为 LDN 0x05 的 0x60）；基址需 ≥ 0x100 且 `(addr & 0xF007) == 0`；运行时校验 vendor id 0x58 ∈ {0x90, 0x7F} 与配置寄存器 bit 0x10（IT8655E/IT8665E 例外）。
+- 运行时窗口：`base+5` 写寄存器号、`base+6` 读写数据；除 IT8688E 外回读索引确认。
+- 可驱动型号与可写通道数（= `Controls.Length`，括号内为转速槽位数）：
+
+| 可写通道 | 型号（转速槽位） |
+|---|---|
+| 2 | IT8631E (2)、IT8638E (2) |
+| 3 | IT8655E (3)、IT87952E (3)、IT8705F (3)、IT8712F (5)、IT8716F (5)、IT8718F (5)、IT8720F (5)、IT8721F (5)、IT8726F (5)、IT8728F (5)、IT8792E (3)、IT8771E (5)、IT8772E (5)、IT8790E (5) |
+| 4 | IT8613E (5) |
+| 5 | IT8620E (5)、IT8686E (6)、IT8688E (6) |
+| 6 | IT8625E (6)、IT8628E (6)、IT8665E (6)、IT8689E (6)、IT8696E (6) |
+
+- 温度：`Temperature #1`…，整数 °C；只有原始值 1..126 有效，其余记为悬浮、不进控制列表。
+- 风扇：有 16 位计数时按 `1,350,000 / (count × 2)` 换算（`count ≤ 0x3F` 无读数，`0xFFFF` 记 0）；没有 16 位计数（IT8705F rev < 3、IT8712F rev < 8）时用 8 位计数并读 0x0B 的分频。IT8665E / IT8625E 的第 6 个风扇使用备用寄存器。
+- 电压：13 个寄存器，电压增益随芯片不同（0.0109–0.016）。
+- 控制：第一次写某通道前保存原 `FAN_PWM_CTRL_REG`（含 bit7 自动位）、`FAN_PWM_CTRL_EXT_REG` 和 index < 3 的 `FAN_MAIN_CTRL_REG (0x13)` 位；写入清 bit7（IT8689E 固定写 0x7F），有 ext 寄存器写 `duty`（0..255），无 ext 的写 `duty >> 1`；`restore_auto` 写回原值，失败时保留存档。
+- 通道上限是 `Controls.Length`：IT8686E / IT8688E 为 6 转速 / 5 控制，IT8613E 为 5 / 4，超出可写通道数的 index 一律拒绝。
+- 温度源 key：`nct:Temperature #1` 之类。
 
 ### 7.3 显卡
 
@@ -471,7 +505,7 @@ JSON 枚举拼写必须完全一致（区分大小写）：
 3. `== ring-0 ==`：PawnIO 是否可用、`environment_hint()` 的具体原因（见 §12.1）、`LpcIO.bin` / `IntelMSR.bin` / `AMDFamily17.bin` / `WinRing0x64.sys` 是否在 exe 旁。
 4. `== gpus ==`：后端来源（`Nvml`/`Adl`/`Igcl`/`NvidiaSmi`/`None`）与每张卡的索引、名称、厂商、温度、功耗/上限、占用、风扇、显存。
 5. `== drives ==`：存储来源摘要（如 `native-logpage ×2`）与每块盘的索引、型号、序列号后四位、总线、温度及来源、额定最大功耗。
-6. `== super i/o ==`：驱动打开失败/芯片未检测时打印原因并结束；成功则打印芯片名、通道数、基址、每通道转速与占空、温度、电压、CPU 功耗（间隔 1.1 秒两次采样）、CPU 温度。
+6. `== super i/o ==`：驱动打开失败/芯片未检测时打印原因并结束；成功则打印芯片名、通道数、基址、`support` 行（`experimental (not verified on real hardware)` / `verified on real hardware`）、每通道转速与占空、温度、电压、CPU 功耗（间隔 1.1 秒两次采样）、CPU 温度。
 
 ---
 
@@ -570,9 +604,10 @@ WinUSB 一个接口同时只能被一个句柄占用。GUI 运行时持有控制
 
 ### 12.2 芯片相关
 
-- **检测不到支持的芯片**：GUI 弹错误并把硬件交给 headless daemon（若可启动）后退出；`doctor` 的 `chip: not detected — ...` 会给出读到 id/rev 列表或 BAR 校验失败原因。没有受支持的芯片时风扇控制不可用，监测读取不受影响但 GUI 不开风扇会话。
-- **检测到但被拒绝**：报芯片名与原因（只读 / EC 空间 / id 歧义），不会写寄存器。
-- **多出来的通道**：芯片实际风扇数之外的通道一律拒绝写入，所以 5/6 风扇芯片的第 6/7 通道不会误写别的功能。
+- **检测不到支持的芯片**：GUI 弹错误并把硬件交给 headless daemon（若可启动）后退出；`doctor` 的 `chip: not detected — ...` 会给出 Nuvoton 与 ITE 两边的错误（读到的 id/rev、ITE 探测失败原因或 BAR 校验失败原因）。没有受支持的芯片时风扇控制不可用，监测读取不受影响但 GUI 不开风扇会话。
+- **检测到但被拒绝**：报芯片名与原因（只读 / id 歧义），不会写寄存器。
+- **实验性芯片**：ITE IT87xx 与 NCT668x 的 GUI 顶栏、daemon 日志、CLI 和 `doctor` 的 `support` 行都会标明「未在真机验证」；使用前先以 `doctor` 的读数是否合理为准。
+- **多出来的通道**：芯片可写通道数之外的通道一律拒绝写入，所以 5/6 风扇芯片的第 6/7 通道不会误写别的功能。
 
 ### 12.3 温度/风扇异常
 
@@ -683,7 +718,9 @@ cargo test nvml_live -- --ignored --nocapture
 | `src/config.rs` | 配置模型/默认值/修复/备份/笔记本锁。 |
 | `src/algo.rs` | 曲线引擎、迟滞/限速/EMA、Budget、Server 守卫、档案。 |
 | `src/control.rs` | GUI/daemon 共用的单次控制 `ControlPass`、新鲜度、安全占空、写失败。 |
-| `src/nct.rs` | Nuvoton 寄存器表、检测、通道数、BIOS 原值侧车。 |
+| `src/nct.rs` | Nuvoton NCT677x / NCT668x 寄存器表、检测、通道数、BIOS 原值侧车。 |
+| `src/chip.rs` | 统一 SuperIO `Chip` 句柄（Nuvoton 或 ITE），CLI、daemon、GUI、`doctor` 共用。 |
+| `src/ite.rs` | ITE IT87xx 寄存器表、检测、通道数、BIOS 原值。 |
 | `src/driver.rs` | PawnIO/WinRing0 后端、硬件锁、服务管理、环境诊断。 |
 | `src/cpu.rs` | Intel 核心温度 / AMD Zen Tctl。 |
 | `src/gpu.rs` | NVML → ADL → IGCL → nvidia-smi、稳定显卡索引。 |
@@ -698,6 +735,7 @@ cargo test nvml_live -- --ignored --nocapture
 | `tools/` | `check-build-env.ps1`、`fetch-driver-assets.ps1`、`verify-manifest.ps1`。 |
 | `driver/` | PawnIO 模块许可；运行时二进制资产（不入 git）。 |
 | `docs/budget-mode-design.md` | Budget 模式设计文档。 |
+| `docs/dev/chip-upstream-notes.md` | LibreHardwareMonitor 上游资料笔记（ITE IT87xx / NCT668x 寄存器表）。 |
 | `examples/fantune.example.json` | 示例配置（来自作者机器，需自行核对）。 |
 | `refs/vendor/` | 参考源码（LibreHardwareMonitor、SignalRGB 插件等）。 |
 | `.github/workflows/ci.yml` | CI 与发布打包。 |
@@ -708,7 +746,7 @@ cargo test nvml_live -- --ignored --nocapture
 
 fan-tune 本体为 **MIT** 许可（见 `LICENSE`）。第三方素材与各自条款完整列在 **`NOTICE.md`**，要点：
 
-- **LibreHardwareMonitor（MPL-2.0）**：寄存器表、PawnIO 协议、AMD SMN/Tctl 解码、RAPL 单位解码、ADL/IGCL 绑定移植/参考自其源码；涉及 `src/nct.rs`、`src/driver.rs`、`src/cpu.rs`、`src/power.rs`、`src/gpu.rs`，这些部分的条款为 MPL-2.0（`refs/vendor/LHM-LICENSE`）。
+- **LibreHardwareMonitor（MPL-2.0）**：寄存器表（`Nct677X.cs` / `IT87XX.cs` / `LpcIO.cs` / `RawSuperIoRegister.cs`，master @ 7da52322f125211eb1a0f2a57b09dcb73333a1b1）、PawnIO 协议、AMD SMN/Tctl 解码、RAPL 单位解码、ADL/IGCL 绑定移植/参考自其源码；涉及 `src/nct.rs`、`src/ite.rs`、`src/driver.rs`、`src/cpu.rs`、`src/power.rs`、`src/gpu.rs`，这些部分的条款为 MPL-2.0（`refs/vendor/LHM-LICENSE`）。
 - **PawnIO 模块（LGPL-2.1）**：`LpcIO.bin`、`IntelMSR.bin`、`AMDFamily17.bin`，见 `driver/PAWNIO-MODULES-LICENSE.txt`；源码库不跟踪二进制，由 `tools/fetch-driver-assets.ps1` 从 LibreHardwareMonitor v0.9.5 下载并校验 SHA-256。PawnIO 驱动本身不随包分发，需自行从 <https://pawnio.eu> 安装。
 - **WinRing0x64.sys（OpenLibSys 1.2.0，BSD 风格）**：仅可选兜底后端使用；不随包、不自动下载（Windows 封禁、Defender 会报毒）；仅供了解协议的头文件在 `refs/vendor/OlsIoctl.h`。
 - **ENE 6k7750 协议**：来自社区 SignalRGB 插件（`refs/vendor/Maxsun_ENE_Chip_6k7750.js`），只转写了少量协议常量，该插件代码不编译、不随包。
@@ -722,6 +760,6 @@ fan-tune 本体为 **MIT** 许可（见 `LICENSE`）。第三方素材与各自�
 - 不要同时手动运行两个控制者（例如又开 GUI 又命令行跑 `daemon`）；正常路径已由硬件锁与哨兵保护，但没必要制造竞争。
 - 控速有风险：错误的通道/寄存器映射可能让风扇停转或常满。首次在某台机器上使用，先确认 `doctor` 的芯片/通道/温度读数合理，再逐条通道启用；水泵等关键部件用 `enabled: false` 或 `protected: true` 保护。
 - 不要用强杀代替正常退出/维护哨兵；不要在系统更新或驱动安装进行中反复重启程序。
-- 从 v0.1.0 升级不要沿用旧 `fantune.json`（作者个人配置）；使用 v0.2 的中性默认重新配置。
+- 从 v0.1.0 升级不要沿用旧 `fantune.json`（作者个人配置）；使用当前版本的中性默认重新配置。
 - 灯效与其它灯控软件（SignalRGB、主板灯控等）不要同时接管同一个控制器；需要交给其它软件时用“还灯给系统”或“让给校准”，或者重启。
 - 本程序不提供任何硬件超频、风扇曲线之外的控制或固件刷写功能。

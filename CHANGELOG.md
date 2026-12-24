@@ -7,6 +7,27 @@ and this project follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-24
+
+### Added
+
+- **ITE IT87xx support (experimental)** — detection on the 0x2E/0x4E config port pairs with the IT87 legacy enter/exit sequence and a per-chip register map ported from LibreHardwareMonitor's `IT87XX.cs` / `LpcIO.cs` (master @ 7da52322f125211eb1a0f2a57b09dcb73333a1b1). 25 chips: IT8613E, IT8620E, IT8625E, IT8628E, IT8631E, IT8638E, IT8655E, IT8665E, IT8686E, IT8688E, IT8689E, IT8696E, IT8705F, IT8712F, IT8716F, IT8718F, IT8720F, IT8721F, IT8726F, IT8728F, IT8771E, IT8772E, IT8790E, IT8792E, IT87952E. Per-chip temperature and voltage tables, 16-bit and 8-bit fan counters, PWM duty read/write with BIOS-original capture and restore, and the writable channel cap (`Controls.Length`: 2–6 channels). **Experimental: ported from the LibreHardwareMonitor register tables, not verified on real hardware.**
+- **Nuvoton NCT668x support (experimental)** — NCT6683D (0xC7/0x32), NCT6686D (0xD4/0x40, 0xD4/0x41) and NCT6687D (0xD5/0x92) reached through the Nuvoton ESIO page window (`base+4` page, `base+5` index, `base+6` data): 11 fixed temperature pairs, 17 tachometer slots (only 0x852 uses the 13-bit counter; the other 16 read `(high << 8) | low` directly as RPM), 14 voltage pairs, and 8 writable PWM controls using the 0xA01 request/complete handshake (0x80 → 50 ms → 0xA00 channel bit + 0xA28+i command → 0x40 → 50 ms). The one-time constructor initialisation (0x180 bit 7, 0x1BB–0x1BF) runs only after the id and runtime base are confirmed. **Experimental: ported from the LibreHardwareMonitor register tables, not verified on real hardware.** The MSI NCT6687D-R variant (same id/revision; no separate chip-table entry) is not implemented.
+- **Unified SuperIO `Chip` handle** (`src/chip.rs`) — `Chip::detect` probes Nuvoton first, then ITE; the CLI, daemon, GUI and `doctor` all talk to the chip through it. `Chip::is_experimental()` marks every ITE IT87xx chip and NCT6683D/NCT6686D/NCT6687D.
+- **Experimental-support notices** — the GUI chip line appends `实验性芯片支持：未在真机验证` / “Experimental chip support: not verified on real hardware”, the daemon log and CLI print the same warning, and `doctor` gained a `support:` line (`experimental (not verified on real hardware)` / `verified on real hardware`).
+- **`docs/dev/chip-upstream-notes.md`** — the LibreHardwareMonitor source notes (paths, line numbers, register tables, NCT6687D-R differences) the two families were ported from.
+
+### Changed
+
+- **NCT6686D is now driven** — id 0xD4 / rev 0x40 and 0x41 map to NCT6686D instead of the ambiguous-refusal placeholder; NCT6683D and NCT6687D (previously refused as “EC space access”) are driven through the ESIO path. The only remaining ambiguous id/revision is 0xD8/0x02 (NCT6799D / NCT6796DS).
+- `NctReading`'s `fans_rpm` and `controls_pct` are now `ChannelSlots` (at least 7 entries, up to 17 tachometer slots / 8 controls); out-of-range reads return `None` instead of panicking, and PWM reads/writes are capped at `ChipSpec::controls` rather than the tachometer count. The captured BIOS-originals array (`fan-tune-originals.json`) is sized for 17 slots instead of 7.
+- Detection error text now reports both Nuvoton and ITE results; the GUI/SuperIO error strings were updated for the two families (`src/i18n.rs`).
+- README and `USAGE.zh-CN.md` updated: supported-hardware tables (Nuvoton NCT677x, NCT668x and ITE IT87xx, with the experimental marking), monitoring/control scope, repository layout and licensing notes.
+
+### Fixed
+
+- A recognised-but-unusable chip on the first SuperIO config port (read-only or ambiguous id) aborted detection without probing the other config port; the refusal is now kept and returned only when no drivable chip answers on either port.
+
 ## [0.2.0] - 2026-12-23
 
 ### Added
@@ -64,6 +85,7 @@ and this project follows [Semantic Versioning](https://semver.org/).
 
 First public release.
 
-[Unreleased]: https://github.com/xiaoyuyu6420/fan-tune/compare/v0.2.0...HEAD
+[Unreleased]: https://github.com/xiaoyuyu6420/fan-tune/compare/v0.3.0...HEAD
+[0.3.0]: https://github.com/xiaoyuyu6420/fan-tune/releases/tag/v0.3.0
 [0.2.0]: https://github.com/xiaoyuyu6420/fan-tune/releases/tag/v0.2.0
 [0.1.0]: https://github.com/xiaoyuyu6420/fan-tune/releases/tag/v0.1.0

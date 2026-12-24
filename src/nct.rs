@@ -1,7 +1,13 @@
 //! Portions derived from LibreHardwareMonitor (MPL-2.0) — see NOTICE.md.
+//! Source: LibreHardwareMonitor master @ 7da52322f125211eb1a0f2a57b09dcb73333a1b1,
+//! `LibreHardwareMonitorLib/Hardware/Motherboard/Lpc/Nct677X.cs`,
+//! `.../Lpc/LpcIO.cs` and `.../KernelDriver/RawSuperIoRegister.cs`.
+//!
 //! Nuvoton NCT6779D..NCT6799D SuperIO: detection (LPC PnP space) + hardware
-//! monitor register access (banked EC space via ISA index/data ports).
-//! Register maps ported from LibreHardwareMonitor Nct677X.cs / LpcIO.cs (0.9.5).
+//! monitor register access through the banked index/data window.
+//! NCT6683D / NCT6686D / NCT6687D: the same SuperIO detection, with monitor
+//! registers reached through the Nuvoton ESIO page window (base+4 page,
+//! base+5 index, base+6 data) — see [`AccessKind::Ec`].
 
 use crate::driver::Driver;
 use crate::i18n;
@@ -11,6 +17,44 @@ use crate::i18n;
 /// extra channels have no hardware and their registers belong to something
 /// else, so writes above [`Nct::fan_count`] are refused (see `set_control_raw`).
 pub const FAN_COUNT: usize = 7;
+
+/// Largest tachometer slot count of any supported profile (NCT668x exposes
+/// 17 fan slots while only 8 of them have a PWM control channel). The
+/// per-instance `initial` array is sized from this rather than from
+/// [`FAN_COUNT`], which is the application's fixed channel width.
+pub const MAX_FAN_SLOTS: usize = 17;
+
+/// How a chip's runtime monitor registers are reached.
+///
+/// The two families share the SuperIO configuration space but not their
+/// runtime window: the LPC family switches a 256-byte bank by writing 0x4E
+/// through the index port, while the NCT668x family opens one 256-byte ESIO
+/// "page" at base+4 and must release it back to 0xFF after every access.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum AccessKind {
+    /// NCT6779D..NCT6799D: banked index/data (bank select 0x4E at base+5).
+    Lpc,
+    /// NCT6683D / NCT6686D / NCT6687D: Nuvoton ESIO page window
+    /// (page at base+4, index at base+5, data at base+6).
+    Ec,
+}
+
+/// NCT668x-only register table. Kept next to [`ChipSpec`] instead of adding
+/// columns to every LPC chip.
+pub struct EcSpec {
+    /// Fixed temperature pairs (no source routing): the integer is at `r`,
+    /// bit 7 of `r+1` is the 0.5 °C bit.
+    temps: &'static [u16],
+    /// Fan registers that use the 13-bit counter formula; all remaining fan
+    /// slots read `(high << 8) | low` directly as RPM.
+    fan_count: &'static [u16],
+    /// Per-control PWM request register (the shared 0xA01 on this family).
+    request: &'static [u16],
+    /// 14 voltage pairs (high at `r`, low nibble at `r+1`).
+    voltages: &'static [u16],
+    /// NCT6687D: a 0xFF/0xF8 reading on a count slot means "no fan" -> 0 rpm.
+    zero_if_absent: bool,
+}
 
 /// One chip's register map. Adding a motherboard means adding data here, not
 /// code: every access in this file goes through the spec.
@@ -22,7 +66,13 @@ pub struct ChipSpec {
     pub usable: bool,
     /// Why it is not usable — shown to the user verbatim.
     pub note: &'static str,
+    /// Which runtime access path this chip needs.
+    pub access: AccessKind,
     pub fans: usize,
+    /// Writable control (PWM) channels. `fans` counts tachometer slots;
+    /// NCT668x has 17 fan slots but only 8 controls, so writes and reads of
+    /// the PWM registers are bounded by this, not by `fans`.
+    pub controls: usize,
     /// 13-bit tach counters (bank 4)
     rpm: &'static [u16],
     /// current PWM output duty, read back (mirror register)
@@ -36,6 +86,8 @@ pub struct ChipSpec {
     temps: &'static [(u16, u16, i32, u16)],
     /// voltage registers, V = 0.008 x raw
     voltages: &'static [u16],
+    /// NCT668x ESIO-only tables; `None` for the LPC family.
+    ec: Option<&'static EcSpec>,
 }
 
 // ---------- shared by the whole NCT6779D..6799D family ----------
@@ -92,6 +144,46 @@ static TEMPS_6779: [(u16, u16, i32, u16); 7] = [
     (0x150, 0x151, 7, 0x622),
 ];
 
+// ---------- NCT6683D / NCT6686D / NCT6687D (EC / ESIO family) ----------
+// LHM Nct677X.cs:506-507 (Fans=17, Controls=8), :522-535 (11 temperature
+// pairs), :550-571 (fan slots; only 0x852 is a 13-bit count), :95-102 (PWM
+// tables), :537-551 (voltage pairs).
+static EC_TEMPS: [u16; 11] = [
+    0x100, 0x102, 0x104, 0x106, 0x108, 0x10A, 0x10C, 0x10E, 0x110, 0x112, 0x114,
+];
+static EC_FANS: [u16; 17] = [
+    0x140, 0x142, 0x144, 0x146, 0x148, 0x14A, 0x14C, 0x14E, 0x150, 0x152, 0x154, 0x156, 0x158,
+    0x15A, 0x15C, 0x15E, 0x852,
+];
+static EC_PWM_OUT: [u16; 8] = [
+    0x160, 0x161, 0x162, 0x163, 0x164, 0x165, 0x166, 0x167,
+];
+static EC_PWM_CMD: [u16; 8] = [
+    0xA28, 0xA29, 0xA2A, 0xA2B, 0xA2C, 0xA2D, 0xA2E, 0xA2F,
+];
+static EC_MODE: [u16; 8] = [0xA00; 8];
+static EC_REQUEST: [u16; 8] = [0xA01; 8];
+static EC_VOLT: [u16; 14] = [
+    0x120, 0x122, 0x124, 0x126, 0x128, 0x12A, 0x12C, 0x12E, 0x130, 0x13A, 0x13E, 0x136, 0x138,
+    0x13C,
+];
+static EC_FAN_COUNT: [u16; 1] = [0x852];
+
+static EC_668X: EcSpec = EcSpec {
+    temps: &EC_TEMPS,
+    fan_count: &EC_FAN_COUNT,
+    request: &EC_REQUEST,
+    voltages: &EC_VOLT,
+    zero_if_absent: false,
+};
+static EC_6687D: EcSpec = EcSpec {
+    temps: &EC_TEMPS,
+    fan_count: &EC_FAN_COUNT,
+    request: &EC_REQUEST,
+    voltages: &EC_VOLT,
+    zero_if_absent: true,
+};
+
 // ---------- chips we can drive ----------
 macro_rules! spec {
     ($name:expr, $fans:expr, $pwm:expr, $temps:expr) => {
@@ -99,13 +191,36 @@ macro_rules! spec {
             name: $name,
             usable: true,
             note: "",
+            access: AccessKind::Lpc,
             fans: $fans,
+            controls: $fans,
             rpm: &FAM_RPM,
             pwm_out: $pwm,
             pwm_cmd: &FAM_CMD,
             mode: &FAM_MODE,
             temps: $temps,
             voltages: &FAM_VOLT,
+            ec: None,
+        }
+    };
+}
+
+macro_rules! ec_spec {
+    ($name:expr, $ec:expr) => {
+        ChipSpec {
+            name: $name,
+            usable: true,
+            note: "",
+            access: AccessKind::Ec,
+            fans: 17,
+            controls: 8,
+            rpm: &EC_FANS,
+            pwm_out: &EC_PWM_OUT,
+            pwm_cmd: &EC_PWM_CMD,
+            mode: &EC_MODE,
+            temps: &[],
+            voltages: &[],
+            ec: Some($ec),
         }
     };
 }
@@ -121,6 +236,9 @@ static SP_6796DR: ChipSpec = spec!("NCT6796D-R", 7, &PWM_OUT_A, &TEMPS_8);
 static SP_6797D: ChipSpec = spec!("NCT6797D", 7, &PWM_OUT_B, &TEMPS_8);
 static SP_6798D: ChipSpec = spec!("NCT6798D", 7, &PWM_OUT_B, &TEMPS_9);
 static SP_6701D: ChipSpec = spec!("NCT6701D", 7, &PWM_OUT_A, &TEMPS_8);
+static SP_6683D: ChipSpec = ec_spec!("NCT6683D", &EC_668X);
+static SP_6686D: ChipSpec = ec_spec!("NCT6686D", &EC_668X);
+static SP_6687D: ChipSpec = ec_spec!("NCT6687D", &EC_6687D);
 
 // ---------- recognised, but not drivable ----------
 /// Two chips answer the same id/revision and only the motherboard model tells
@@ -130,38 +248,31 @@ static SP_AMBIGUOUS: ChipSpec = ChipSpec {
     usable: false,
     note: "这颗芯片的 id/版本与另一颗不同芯片完全相同，只凭寄存器无法区分（需要主板型号白名单）。\
            两者风扇寄存器不同，写错可能戳到别的功能，所以这里不驱动。",
+    access: AccessKind::Lpc,
     fans: 0,
+    controls: 0,
     rpm: &FAM_RPM,
     pwm_out: &PWM_OUT_A,
     pwm_cmd: &FAM_CMD,
     mode: &FAM_MODE,
     temps: &TEMPS_8,
     voltages: &FAM_VOLT,
-};
-static SP_EC_SPACE: ChipSpec = ChipSpec {
-    name: "NCT668x（EC 空间访问）",
-    usable: false,
-    note: "这一代芯片的风扇/温度寄存器走 EC 空间（page/index/data，另一套读写协议），\
-           且手动控速需要额外的握手时序。本程序目前只实现了 6779D..6799D 那套 bank 访问。",
-    fans: 0,
-    rpm: &FAM_RPM,
-    pwm_out: &PWM_OUT_A,
-    pwm_cmd: &FAM_CMD,
-    mode: &FAM_MODE,
-    temps: &TEMPS_8,
-    voltages: &FAM_VOLT,
+    ec: None,
 };
 static SP_READONLY: ChipSpec = ChipSpec {
     name: "无风扇控制寄存器的老芯片",
     usable: false,
     note: "这颗芯片没有可写的风扇控制寄存器（只能读转速），本程序是控速工具，因此不驱动它。",
+    access: AccessKind::Lpc,
     fans: 0,
+    controls: 0,
     rpm: &FAM_RPM,
     pwm_out: &PWM_OUT_A,
     pwm_cmd: &FAM_CMD,
     mode: &FAM_MODE,
     temps: &TEMPS_8,
     voltages: &FAM_VOLT,
+    ec: None,
 };
 
 /// (device id at config reg 0x20, revision at 0x21) -> spec.
@@ -179,7 +290,7 @@ static CHIPS: &[ChipMatch] = &[
     ChipMatch { id: 0xC3, rev: 0x30, rev_mask: 0xF0, spec: &SP_READONLY }, // NCT6776F
     ChipMatch { id: 0xC4, rev: 0x50, rev_mask: 0xF0, spec: &SP_READONLY }, // NCT610XD
     ChipMatch { id: 0xC5, rev: 0x60, rev_mask: 0xF0, spec: &SP_6779D },
-    ChipMatch { id: 0xC7, rev: 0x32, rev_mask: 0xFF, spec: &SP_EC_SPACE }, // NCT6683D
+    ChipMatch { id: 0xC7, rev: 0x32, rev_mask: 0xFF, spec: &SP_6683D }, // NCT6683D
     ChipMatch { id: 0xC8, rev: 0x03, rev_mask: 0xFF, spec: &SP_6791D },
     ChipMatch { id: 0xC9, rev: 0x11, rev_mask: 0xFF, spec: &SP_6792D },
     ChipMatch { id: 0xC9, rev: 0x13, rev_mask: 0xFF, spec: &SP_6792DA },
@@ -189,9 +300,9 @@ static CHIPS: &[ChipMatch] = &[
     ChipMatch { id: 0xD4, rev: 0x2A, rev_mask: 0xFF, spec: &SP_6796DR },
     ChipMatch { id: 0xD4, rev: 0x2B, rev_mask: 0xFF, spec: &SP_6798D },
     ChipMatch { id: 0xD4, rev: 0x51, rev_mask: 0xFF, spec: &SP_6797D },
-    ChipMatch { id: 0xD4, rev: 0x40, rev_mask: 0xFF, spec: &SP_AMBIGUOUS }, // 6686D / 6796DS
-    ChipMatch { id: 0xD4, rev: 0x41, rev_mask: 0xFF, spec: &SP_AMBIGUOUS },
-    ChipMatch { id: 0xD5, rev: 0x92, rev_mask: 0xFF, spec: &SP_EC_SPACE },  // NCT6687D/R
+    ChipMatch { id: 0xD4, rev: 0x40, rev_mask: 0xFF, spec: &SP_6686D }, // NCT6686D
+    ChipMatch { id: 0xD4, rev: 0x41, rev_mask: 0xFF, spec: &SP_6686D }, // NCT6686D
+    ChipMatch { id: 0xD5, rev: 0x92, rev_mask: 0xFF, spec: &SP_6687D },  // NCT6687D (not the MSI 6687DR)
     ChipMatch { id: 0xD8, rev: 0x02, rev_mask: 0xFF, spec: &SP_AMBIGUOUS }, // 6799D / 6796DS
     ChipMatch { id: 0xD8, rev: 0x06, rev_mask: 0xFF, spec: &SP_6701D },
 ];
@@ -204,8 +315,9 @@ fn lookup_chip(id: u8, rev: u8) -> Option<&'static ChipSpec> {
 }
 
 /// Vendor ID registers: the same pair answers on every 6779D..6799D chip.
-/// (The older 610XD and the EC-space 668x family use different ones — those
-/// chips are recognised as unsupported before this is ever read.)
+/// The older 610XD and the NCT668x family use different checks — NCT668x is
+/// identified by its chip id above and `IsNuvotonVendor()` returns true by
+/// chip enum (Nct677X.cs:1320-1326), so these registers are never read for it.
 const VENDOR_ID_HIGH: u16 = 0x804F;
 const VENDOR_ID_LOW: u16 = 0x004F;
 const NUVOTON_VENDOR_ID: u16 = 0x5CA3;
@@ -270,8 +382,9 @@ pub struct Nct<D: PortIo + Clone = Driver> {
     /// Register map of the chip that answered detection.
     spec: &'static ChipSpec,
     /// Original (mode, pwm duty) per channel, captured before first override —
-    /// used to hand control back to the BIOS.
-    initial: std::sync::Mutex<[Option<(u8, u8)>; FAN_COUNT]>,
+    /// used to hand control back to the BIOS. Sized for the widest profile
+    /// (NCT668x: 8 controls, 17 fan slots) rather than the app's 7 channels.
+    initial: std::sync::Mutex<[Option<(u8, u8)>; MAX_FAN_SLOTS]>,
     /// The sidecar (`originals_path()`) is read exactly once per instance:
     /// after the first `load_originals` the in-memory `initial` is the source
     /// of truth, and re-reading the file on every duty write would put a disk
@@ -316,14 +429,81 @@ pub struct TempReading {
     pub floating: bool,
 }
 
-#[derive(Default, Clone)]
+/// A fixed slot array whose read index is total: out-of-range reads return
+/// `None` instead of panicking. `controls_pct` has only `ChipSpec::controls`
+/// entries on NCT668x (8) while callers such as the CLI's `read` walk the
+/// 17-entry `fans_rpm` list and index both by the same `i`; a missing control
+/// is "no duty reading", not a crash.
+#[derive(Clone, Debug)]
+pub struct ChannelSlots(Vec<Option<f32>>);
+
+impl ChannelSlots {
+    fn filled(n: usize) -> Self {
+        Self(vec![None; n])
+    }
+}
+
+impl Default for ChannelSlots {
+    fn default() -> Self {
+        Self::filled(FAN_COUNT)
+    }
+}
+
+impl std::ops::Deref for ChannelSlots {
+    type Target = [Option<f32>];
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for ChannelSlots {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.0
+    }
+}
+
+impl std::ops::Index<usize> for ChannelSlots {
+    type Output = Option<f32>;
+    fn index(&self, index: usize) -> &Self::Output {
+        static NONE: Option<f32> = None;
+        self.0.get(index).unwrap_or(&NONE)
+    }
+}
+
+impl std::ops::IndexMut<usize> for ChannelSlots {
+    fn index_mut(&mut self, index: usize) -> &mut Self::Output {
+        &mut self.0[index]
+    }
+}
+
+#[derive(Clone)]
 pub struct NctReading {
-    pub fans_rpm: [Option<f32>; FAN_COUNT],
-    pub controls_pct: [Option<f32>; FAN_COUNT],
+    /// One entry per tachometer slot. Sized `max(chip fans, FAN_COUNT)` so
+    /// existing chips still expose the fixed 7-slot shape while NCT668x can
+    /// report all 17 slots.
+    pub fans_rpm: ChannelSlots,
+    /// One entry per writable control channel (`ChipSpec::controls`), again
+    /// at least `FAN_COUNT` wide.
+    pub controls_pct: ChannelSlots,
     pub temps: Vec<(String, f32)>,
     pub voltages: Vec<(String, f32)>,
     /// every temperature slot, floating (filtered-out) readings included
     pub detailed_temps: Vec<TempReading>,
+}
+
+impl Default for NctReading {
+    /// The original fixed-width shape: other chip families (and the UI's
+    /// pre-first-reading seed) rely on `default()` being indexable for the
+    /// app's seven channels.
+    fn default() -> Self {
+        NctReading {
+            fans_rpm: ChannelSlots::filled(FAN_COUNT),
+            controls_pct: ChannelSlots::filled(FAN_COUNT),
+            temps: Vec::new(),
+            voltages: Vec::new(),
+            detailed_temps: Vec::new(),
+        }
+    }
 }
 
 impl Nct<Driver> {
@@ -333,6 +513,10 @@ impl Nct<Driver> {
     /// reason instead of being poked with the wrong registers.
     pub fn detect(driver: Driver) -> Result<Nct<Driver>, String> {
         let mut seen: Vec<String> = Vec::new();
+        // A recognised-but-unusable chip explains itself, but must not stop
+        // detection on the other config port (dual-SuperIO boards): keep the
+        // refusal and only return it if no drivable chip was found.
+        let mut refusal: Option<String> = None;
         for reg_port in [0x2Eu16, 0x4E] {
             let driver = driver.clone();
             let val_port = reg_port + 1;
@@ -357,15 +541,19 @@ impl Nct<Driver> {
             };
             if !spec.usable {
                 let _ = driver.write_io_port(reg_port, 0xAA);
-                return Err(i18n::trf(
-                    "检测到 {}（id 0x{} rev 0x{}），但本程序不能驱动它：\n{}",
-                    &[
-                        &i18n::tr(spec.name),
-                        &format!("{id:02X}"),
-                        &format!("{rev:02X}"),
-                        &i18n::tr(spec.note),
-                    ],
-                ));
+                if refusal.is_none() {
+                    refusal = Some(i18n::trf(
+                        "检测到 {}（id 0x{} rev 0x{}），但本程序不能驱动它：\n{}",
+                        &[
+                            &i18n::tr(spec.name),
+                            &format!("{id:02X}"),
+                            &format!("{rev:02X}"),
+                            &i18n::tr(spec.note),
+                        ],
+                    ));
+                }
+                seen.push(format!("id 0x{id:02X} rev 0x{rev:02X}"));
+                continue;
             }
             // The chip answered and we have a map for it: let the PawnIO module
             // discover the I/O BARs. Until it has, the module denies every
@@ -403,11 +591,14 @@ impl Nct<Driver> {
             let _ = driver.write_io_port(reg_port, 0x61);
             let bar_hi2 = driver.read_io_port(val_port);
             let verify = ((bar_hi2 as u16) << 8) | bar_lo2 as u16;
-            // disable the IO space lock (register 0x28 bit 4)
-            let _ = driver.write_io_port(reg_port, 0x28);
-            let options = driver.read_io_port(val_port);
-            if options & 0x10 != 0 {
-                let _ = driver.write_io_port(val_port, options & !0x10);
+            // disable the IO space lock (register 0x28 bit 4). LHM only does
+            // this for the NCT679x family — the NCT668x path never touches 0x28.
+            if spec.access == AccessKind::Lpc {
+                let _ = driver.write_io_port(reg_port, 0x28);
+                let options = driver.read_io_port(val_port);
+                if options & 0x10 != 0 {
+                    let _ = driver.write_io_port(val_port, options & !0x10);
+                }
             }
             // exit configuration mode
             let _ = driver.write_io_port(reg_port, 0xAA);
@@ -418,6 +609,23 @@ impl Nct<Driver> {
                 ));
             }
             let port = if bar & 0x07 == 0x05 { bar & 0xFFF8 } else { bar };
+            if spec.access == AccessKind::Ec {
+                // LpcIO.cs:528-537 IsInvalidRuntimeBase: an NCT668x with an
+                // invalid window is rejected outright. This also gates the
+                // one-time constructor writes below — no probe candidate, no
+                // config-space-only probe ever reaches them.
+                if port < 0x100 || (port & 0xF007) != 0 {
+                    return Err(i18n::trf(
+                        "检测到 {} 但运行时基址非法：0x{:04X}",
+                        &[&i18n::tr(spec.name), &format!("{:04X}", port)],
+                    ));
+                }
+                let nct = Nct { driver: driver.clone(), port, spec, initial: std::sync::Mutex::new(std::array::from_fn(|_| None)), originals_loaded: std::sync::Once::new(), io: std::sync::Arc::new(std::sync::Mutex::new(())), slow: Default::default(), originals: std::path::PathBuf::new() };
+                // id + base confirmed: the only place the NCT668x init
+                // sequence (0x180 bit7, 0x1BB..0x1BF voltage enable) runs.
+                nct.init_ec_registers();
+                return Ok(nct);
+            }
             let nct = Nct { driver: driver.clone(), port, spec, initial: std::sync::Mutex::new(std::array::from_fn(|_| None)), originals_loaded: std::sync::Once::new(), io: std::sync::Arc::new(std::sync::Mutex::new(())), slow: Default::default(), originals: std::path::PathBuf::new() };
             if nct.vendor_ok() {
                 return Ok(nct);
@@ -469,6 +677,9 @@ impl Nct<Driver> {
                 }
             }
         }
+        if let Some(msg) = refusal {
+            return Err(msg);
+        }
         Err(i18n::trf(
             "0x2E/0x4E 上都没有找到支持的 Nuvoton 芯片。读到的 id/rev：{}",
             &[&if seen.is_empty() {
@@ -481,18 +692,40 @@ impl Nct<Driver> {
 
 }
 
-impl<D: PortIo + Clone> Nct<D> {    /// Register read with a bank cache.
+impl<D: PortIo + Clone> Nct<D> {
+    /// Register read — dispatches on the chip's access kind.
     ///
-    /// Selecting the bank is half of what one register costs, so callers that
-    /// touch many registers keep a cache and walk their accesses in bank order
-    /// (see `read_all`). Single accesses pass `&mut None` and pay the full
-    /// price, which is what the old code did for every register.
+    /// LPC chips: banked read with a bank cache. Selecting the bank is half of
+    /// what one register costs, so callers that touch many registers keep a
+    /// cache and walk their accesses in bank order (see `read_all`).
+    ///
+    /// EC chips (NCT668x): the ESIO page window. It cannot reuse the bank
+    /// cache — the page is released to 0xFF after every single access, and a
+    /// cached "current page" would read the wrong page.
     ///
     /// `None` = the transaction failed (a port write was refused or the data
     /// read failed). A bank select that fails poisons everything after it, so
     /// the failure propagates instead of surfacing as a plausible-looking 0.
     #[inline]
     fn read_reg_cached(&self, addr: u16, bank: &mut Option<u8>) -> Option<u8> {
+        match self.spec.access {
+            AccessKind::Lpc => self.read_lpc_reg_cached(addr, bank),
+            AccessKind::Ec => self.read_ec_reg(addr),
+        }
+    }
+
+    #[inline]
+    fn write_reg_cached(&self, addr: u16, value: u8, bank: &mut Option<u8>) -> Result<(), String> {
+        match self.spec.access {
+            AccessKind::Lpc => self.write_lpc_reg_cached(addr, value, bank),
+            AccessKind::Ec => self.write_ec_reg(addr, value),
+        }
+    }
+
+    /// LPC (NCT677x) banked read — the original path, unchanged.
+    #[inline]
+    fn read_lpc_reg_cached(&self, addr: u16, bank: &mut Option<u8>) -> Option<u8> {
+        debug_assert_eq!(self.spec.access, AccessKind::Lpc);
         let idx = self.port + 5;
         let dat = self.port + 6;
         let want = (addr >> 8) as u8;
@@ -506,7 +739,8 @@ impl<D: PortIo + Clone> Nct<D> {    /// Register read with a bank cache.
     }
 
     #[inline]
-    fn write_reg_cached(&self, addr: u16, value: u8, bank: &mut Option<u8>) -> Result<(), String> {
+    fn write_lpc_reg_cached(&self, addr: u16, value: u8, bank: &mut Option<u8>) -> Result<(), String> {
+        debug_assert_eq!(self.spec.access, AccessKind::Lpc);
         let idx = self.port + 5;
         let dat = self.port + 6;
         let want = (addr >> 8) as u8;
@@ -517,6 +751,93 @@ impl<D: PortIo + Clone> Nct<D> {    /// Register read with a bank cache.
         }
         self.driver.write_io_port(idx, (addr & 0xFF) as u8)?;
         self.driver.write_io_port(dat, value)
+    }
+
+    /// NCT668x ESIO page access (RawSuperIoRegister.cs:152-203):
+    /// poll base+4 until the previous page is released (0xFF); after 500 ms
+    /// force-release it, then select the page, access index/data, and always
+    /// write 0xFF back to base+4 in a finally-style step.
+    #[inline]
+    fn wait_ec_page_release(&self) -> bool {
+        debug_assert_eq!(self.spec.access, AccessKind::Ec);
+        let start = std::time::Instant::now();
+        loop {
+            match self.driver.read_io_port_checked(self.port + 4) {
+                None => return false, // a failed read is a failed transaction
+                Some(0xFF) => return true,
+                Some(_) => {
+                    if start.elapsed() >= std::time::Duration::from_millis(500) {
+                        // Timed out: force the page free, like LHM does.
+                        return self.driver.write_io_port(self.port + 4, 0xFF).is_ok();
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
+            }
+        }
+    }
+
+    #[inline]
+    fn read_ec_reg(&self, addr: u16) -> Option<u8> {
+        debug_assert_eq!(self.spec.access, AccessKind::Ec);
+        if !self.wait_ec_page_release() {
+            return None;
+        }
+        if self.driver.write_io_port(self.port + 4, (addr >> 8) as u8).is_err() {
+            return None;
+        }
+        let value = (|| {
+            self.driver.write_io_port(self.port + 5, (addr & 0xFF) as u8).ok()?;
+            self.driver.read_io_port_checked(self.port + 6)
+        })();
+        // "finally": give the page back even when the transaction failed.
+        // A refused release makes the whole transaction a failure.
+        let released = self.driver.write_io_port(self.port + 4, 0xFF).is_ok();
+        if released {
+            value
+        } else {
+            None
+        }
+    }
+
+    #[inline]
+    fn write_ec_reg(&self, addr: u16, value: u8) -> Result<(), String> {
+        debug_assert_eq!(self.spec.access, AccessKind::Ec);
+        if !self.wait_ec_page_release() {
+            return Err(i18n::trf(
+                "ESIO 页端口 0x{:04X} 未释放",
+                &[&format!("{:04X}", self.port + 4)],
+            ));
+        }
+        self.driver.write_io_port(self.port + 4, (addr >> 8) as u8)?;
+        let mut result = self.driver.write_io_port(self.port + 5, (addr & 0xFF) as u8);
+        if result.is_ok() {
+            result = self.driver.write_io_port(self.port + 6, value);
+        }
+        let released = self.driver.write_io_port(self.port + 4, 0xFF);
+        result.and(released)
+    }
+
+    /// The NCT668x constructor-time initialisation (Nct677X.cs:583-595):
+    /// 0x180 bit7 and the five SIO voltage enable registers. Deliberately not
+    /// called from `detect()`'s candidates — only once, after id + base are
+    /// confirmed (see `Nct::detect`).
+    fn init_ec_registers(&self) {
+        debug_assert_eq!(self.spec.access, AccessKind::Ec);
+        let _io = self.io.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(data) = self.read_ec_reg(0x180) {
+            if data & 0x80 == 0 {
+                let _ = self.write_ec_reg(0x180, data | 0x80);
+            }
+        }
+        for (reg, value) in [
+            (0x1BBu16, 0x61u8),
+            (0x1BC, 0x62),
+            (0x1BD, 0x63),
+            (0x1BE, 0x64),
+            (0x1BF, 0x65),
+        ] {
+            let _ = self.write_ec_reg(reg, value);
+        }
     }
 
     /// Unchecked single read — 0 on failure. Only for probe/detection paths
@@ -586,6 +907,9 @@ impl<D: PortIo + Clone> Nct<D> {    /// Register read with a bank cache.
     /// missing, which trips the safe-duty fallback — "blow, don't cook" —
     /// instead of quietly steering from a fictional temperature.
     fn read_temp_block(&self, bank: &mut Option<u8>) -> (Vec<(String, f32)>, Vec<TempReading>) {
+        if self.spec.access == AccessKind::Ec {
+            return self.read_ec_temp_block();
+        }
         let mut temps: Vec<(String, f32)> = Vec::new();
         let mut detailed: Vec<TempReading> = Vec::new();
         // dedupe by probe: first slot wins
@@ -653,6 +977,38 @@ impl<D: PortIo + Clone> Nct<D> {    /// Register read with a bank cache.
         (temps, detailed)
     }
 
+    /// NCT668x temperatures: fixed register pairs, no source routing.
+    /// Nct677X.cs:901-908: `(sbyte)integer + 0.5 * (fractional >> 7)`.
+    /// The same validity rules as the LPC block are kept: a failed
+    /// transaction publishes nothing, an all-ones integer byte and values
+    /// outside -55..=125 °C are shown as floating and stay out of the control
+    /// list.
+    fn read_ec_temp_block(&self) -> (Vec<(String, f32)>, Vec<TempReading>) {
+        let ec = self.spec.ec.expect("Ec access kind requires an EcSpec");
+        let mut temps: Vec<(String, f32)> = Vec::new();
+        let mut detailed: Vec<TempReading> = Vec::new();
+        for (slot, reg) in ec.temps.iter().enumerate() {
+            let name = format!("Temperature #{}", slot + 1);
+            // TryReadPair: both bytes must arrive, otherwise there is no row.
+            let (Some(int_byte), Some(frac_byte)) =
+                (self.read_ec_reg(*reg), self.read_ec_reg(*reg + 1))
+            else {
+                continue;
+            };
+            let t = (int_byte as i8) as f32 + 0.5 * ((frac_byte >> 7) & 1) as f32;
+            let untrusted = int_byte == 0xFF || !(-55.0..=125.0).contains(&t);
+            detailed.push(TempReading {
+                name: name.clone(),
+                celsius: t,
+                floating: untrusted,
+            });
+            if !untrusted {
+                temps.push((name, t));
+            }
+        }
+        (temps, detailed)
+    }
+
     /// Temperatures only — what the control loop needs. Skips the PWM mirrors,
     /// the tachometers and the voltages, which is most of the port traffic.
     pub fn read_temps(&self) -> Vec<(String, f32)> {
@@ -665,24 +1021,34 @@ impl<D: PortIo + Clone> Nct<D> {    /// Register read with a bank cache.
     /// is display-only and a third of the reads.
     pub fn read_all(&self, slow: bool) -> NctReading {
         let _io = self.io.lock().unwrap_or_else(|e| e.into_inner());
-        let mut r = NctReading::default();
+        let mut r = NctReading {
+            fans_rpm: ChannelSlots::filled(self.spec.fans.max(FAN_COUNT)),
+            controls_pct: ChannelSlots::filled(self.spec.controls.max(FAN_COUNT)),
+            ..Default::default()
+        };
         let mut bank: Option<u8> = None;
 
-        // bank 0: the PWM mirrors — a failed mirror read is reported as "no
-        // reading" rather than 0 %, which would mean "fan forced off"
-        for i in 0..self.spec.fans {
+        // PWM mirrors: a failed mirror read is reported as "no reading"
+        // rather than 0 %, which would mean "fan forced off". The limit is
+        // the chip's control count, not its tachometer count.
+        for i in 0..self.spec.controls {
             r.controls_pct[i] = self
                 .read_reg_cached(self.spec.pwm_out[i], &mut bank)
-                .map(|v| v as f32 / 2.55);
+                .map(|v| match self.spec.access {
+                    AccessKind::Lpc => v as f32 / 2.55,
+                    // Nct677X.cs:1110-1123: NCT668x reports the rounded
+                    // percentage and never looks at an auto/manual bit.
+                    AccessKind::Ec => (v as f32 / 2.55).round(),
+                });
         }
 
-        // temperatures (bank-ordered inside)
+        // temperatures (bank-ordered inside; fixed pairs on NCT668x)
         let (temps, detailed) = self.read_temp_block(&mut bank);
         r.temps = temps;
         r.detailed_temps = detailed;
 
-        // bank 4: 13-bit tachometers — a failed read is no tachometer data,
-        // not a stopped fan (0 rpm would panic the spin-up logic)
+        // tachometers — a failed read is no tachometer data, not a stopped
+        // fan (0 rpm would panic the spin-up logic)
         for i in 0..self.spec.fans {
             let reg = self.spec.rpm[i];
             let (Some(high), Some(low)) = (
@@ -692,25 +1058,25 @@ impl<D: PortIo + Clone> Nct<D> {    /// Register read with a bank cache.
                 r.fans_rpm[i] = None;
                 continue;
             };
-            let count = ((high as u32) << 5) | (low as u32 & 0x1F);
-            r.fans_rpm[i] = if count >= 0x1FFF {
-                Some(0.0)
-            } else if count >= 0x15 {
-                Some(1_350_000.0 / count as f32)
-            } else {
-                None
-            };
+            r.fans_rpm[i] = self.decode_fan_rpm(i, high, low);
         }
 
-        // bank 4: voltages — refreshed on the slow tick, reused in between
+        // voltages — refreshed on the slow tick, reused in between
         if slow {
-            let mut v = Vec::with_capacity(self.spec.voltages.len());
-            for (i, reg) in self.spec.voltages.iter().enumerate() {
-                let volts = 0.008 * self.read_reg_cached(*reg, &mut bank).unwrap_or(0) as f32;
-                if volts > 0.0 {
-                    v.push((format!("Vin #{i}"), volts));
+            let v = match self.spec.access {
+                AccessKind::Lpc => {
+                    let mut v = Vec::with_capacity(self.spec.voltages.len());
+                    for (i, reg) in self.spec.voltages.iter().enumerate() {
+                        let volts =
+                            0.008 * self.read_reg_cached(*reg, &mut bank).unwrap_or(0) as f32;
+                        if volts > 0.0 {
+                            v.push((format!("Vin #{i}"), volts));
+                        }
+                    }
+                    v
                 }
-            }
+                AccessKind::Ec => self.read_ec_voltages(&mut bank),
+            };
             if let Ok(mut c) = self.slow.lock() {
                 c.voltages = v.clone();
             }
@@ -722,7 +1088,79 @@ impl<D: PortIo + Clone> Nct<D> {    /// Register read with a bank cache.
         r
     }
 
+    /// Turn one tachometer pair into RPM.
+    ///
+    /// LPC (NCT677x): 13-bit counter, `1.35e6 / count`.
+    /// EC (NCT668x): only the slot whose register is listed in
+    /// `EcSpec::fan_count` (0x852, index 16) uses the 13-bit formula; the
+    /// other 16 slots are plain `(high << 8) | low` RPM. NCT6687D treats
+    /// 0xFF/0xF8 on a count slot as "no fan" (Nct677X.cs:1045-1108).
+    fn decode_fan_rpm(&self, index: usize, high: u8, low: u8) -> Option<f32> {
+        match self.spec.access {
+            AccessKind::Lpc => {
+                let count = ((high as u32) << 5) | (low as u32 & 0x1F);
+                if count >= 0x1FFF {
+                    Some(0.0)
+                } else if count >= 0x15 {
+                    Some(1_350_000.0 / count as f32)
+                } else {
+                    None
+                }
+            }
+            AccessKind::Ec => {
+                let ec = self.spec.ec.expect("Ec access kind requires an EcSpec");
+                if ec.fan_count.contains(&self.spec.rpm[index]) {
+                    if ec.zero_if_absent && high == 0xFF && low == 0xF8 {
+                        return Some(0.0);
+                    }
+                    let count = ((high as u32) << 5) | (low as u32 & 0x1F);
+                    if count >= 0x1FFF {
+                        Some(0.0)
+                    } else if count >= 0x15 {
+                        Some(1_350_000.0 / count as f32)
+                    } else {
+                        None
+                    }
+                } else {
+                    Some((((high as u32) << 8) | low as u32) as f32)
+                }
+            }
+        }
+    }
+
+    /// NCT668x voltages: `0.001 * (16*high + (low >> 4))`, with ×12 on
+    /// index 0, ×5 on index 1 and ×2 on index 4 (Nct677X.cs:807-823).
+    fn read_ec_voltages(&self, bank: &mut Option<u8>) -> Vec<(String, f32)> {
+        let ec = self.spec.ec.expect("Ec access kind requires an EcSpec");
+        let mut v = Vec::with_capacity(ec.voltages.len());
+        for (i, reg) in ec.voltages.iter().enumerate() {
+            let (Some(high), Some(low)) = (
+                self.read_reg_cached(*reg, bank),
+                self.read_reg_cached(*reg + 1, bank),
+            ) else {
+                continue;
+            };
+            let mut volts = 0.001 * (16.0 * high as f32 + (low >> 4) as f32);
+            volts *= match i {
+                0 => 12.0,
+                1 => 5.0,
+                4 => 2.0,
+                _ => 1.0,
+            };
+            if volts > 0.0 {
+                v.push((format!("Vin #{i}"), volts));
+            }
+        }
+        v
+    }
+
     pub fn vendor_ok(&self) -> bool {
+        if self.spec.access == AccessKind::Ec {
+            // Nct677X.cs:1320-1326: IsNuvotonVendor() returns true by chip
+            // enum for NCT6683D/6686D/6687D — they do not answer the
+            // 0x804F/0x004F = 0x5CA3 vendor ID read.
+            return true;
+        }
         ((self.read_reg(VENDOR_ID_HIGH) as u16) << 8 | self.read_reg(VENDOR_ID_LOW) as u16)
             == NUVOTON_VENDOR_ID
     }
@@ -731,10 +1169,12 @@ impl<D: PortIo + Clone> Nct<D> {    /// Register read with a bank cache.
         self.port
     }
 
-    /// How many fans the detected chip actually has. Channels at or above this
-    /// index have no hardware: their registers belong to other functions.
+    /// How many control channels the detected chip actually has. Channels at
+    /// or above this index have no writable hardware: their registers belong
+    /// to other functions (NCT668x has 17 tachometer slots but 8 controls).
+    /// This is also what the UI/control engine treat as the channel count.
     pub fn fan_count(&self) -> usize {
-        self.spec.fans
+        self.spec.controls
     }
 
     /// Chip name of the detected spec (for the UI / logs).
@@ -757,12 +1197,12 @@ impl<D: PortIo + Clone> Nct<D> {    /// Register read with a bank cache.
     /// chain's last stop above the driver, and a write the kernel did not
     /// perform means the fan is not being controlled.
     pub fn set_control_raw(&self, index: usize, duty: u8) -> Result<(), String> {
-        if index >= self.spec.fans {
+        if index >= self.spec.controls {
             // Refusing here is a safety property, not an error path: above the
-            // chip's fan count those registers belong to other functions.
+            // chip's control count those registers belong to other functions.
             return Err(i18n::trf(
                 "通道 {} 在 {} 上不存在（本机共 {} 个风扇通道）",
-                &[&index, &i18n::tr(self.spec.name), &self.spec.fans],
+                &[&index, &i18n::tr(self.spec.name), &self.spec.controls],
             ));
         }
         // Sidecar IO happens before the io lock: the file is read exactly
@@ -770,6 +1210,9 @@ impl<D: PortIo + Clone> Nct<D> {    /// Register read with a bank cache.
         // not sit inside the lock that serializes every register transaction.
         self.load_originals();
         let _io = self.io.lock().unwrap_or_else(|e| e.into_inner());
+        if self.spec.access == AccessKind::Ec {
+            return self.set_ec_control(index, duty);
+        }
         // Prefer a persisted original from an earlier process: this channel may
         // already be in software mode (previous run, previous build), in which
         // case capturing now would record our own duty as the "BIOS original".
@@ -788,21 +1231,115 @@ impl<D: PortIo + Clone> Nct<D> {    /// Register read with a bank cache.
         Ok(())
     }
 
+    /// NCT668x manual-mode write (Nct677X.cs:728-753). Called with `self.io`
+    /// already held.
+    ///
+    /// The EC only latches a new command inside a request/complete handshake:
+    /// 0xA01=0x80 -> 50 ms -> set the channel's bit in 0xA00 -> write
+    /// 0xA28+index -> 0xA01=0x40 -> 50 ms. Sending the command directly
+    /// without that handshake is ignored by the EC.
+    fn set_ec_control(&self, index: usize, duty: u8) -> Result<(), String> {
+        debug_assert_eq!(self.spec.access, AccessKind::Ec);
+        let mode_reg = self.spec.mode[index];
+        let cmd_reg = self.spec.pwm_cmd[index];
+        let req_reg = self.ec_request_reg(index);
+        // Save the original control bit and PWM command (only once). The
+        // saved "mode" byte is just the channel's bit, like LHM's
+        // _initialFanControlMode: restore merges it back into the current
+        // 0xA00 byte instead of overwriting other channels' bits.
+        {
+            let mut g = self.initial.lock().unwrap_or_else(|e| e.into_inner());
+            if g[index].is_none() {
+                let mode = self.read_ec_reg(mode_reg).ok_or_else(|| {
+                    i18n::trf(
+                        "读取 NCT668x 风扇控制模式寄存器 0x{:03X} 失败",
+                        &[&format!("{:03X}", mode_reg)],
+                    )
+                })?;
+                let cmd = self.read_ec_reg(cmd_reg).ok_or_else(|| {
+                    i18n::trf(
+                        "读取 NCT668x 风扇 PWM 命令寄存器 0x{:03X} 失败",
+                        &[&format!("{:03X}", cmd_reg)],
+                    )
+                })?;
+                g[index] = Some((mode & (1u8 << index), cmd));
+                let snapshot = *g;
+                self.persist_originals(&snapshot);
+            }
+        }
+        let mut mode = self.read_ec_reg(mode_reg).ok_or_else(|| {
+            i18n::trf(
+                "读取 NCT668x 风扇控制模式寄存器 0x{:03X} 失败",
+                &[&format!("{:03X}", mode_reg)],
+            )
+        })?;
+        mode |= 1u8 << index;
+        self.write_ec_reg(req_reg, 0x80)?;
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        self.write_ec_reg(mode_reg, mode)?;
+        self.write_ec_reg(cmd_reg, duty)?;
+        self.write_ec_reg(req_reg, 0x40)?;
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        Ok(())
+    }
+
+    /// The per-control PWM request register (0xA01 on all three chips).
+    fn ec_request_reg(&self, index: usize) -> u16 {
+        self.spec
+            .ec
+            .expect("Ec access kind requires an EcSpec")
+            .request[index]
+    }
+
+    /// NCT668x restore (Nct677X.cs:1499-1515): read 0xA00, clear this
+    /// channel's bit, OR the saved bit back, write it, then the same
+    /// request/complete handshake around the saved PWM command. Note the
+    /// order differs from `set_ec_control` (mode first, then request), as in
+    /// the reference. Called with `self.io` already held.
+    fn restore_ec_control(&self, index: usize, saved_mode_bit: u8, saved_cmd: u8) -> bool {
+        debug_assert_eq!(self.spec.access, AccessKind::Ec);
+        let mode_reg = self.spec.mode[index];
+        let req_reg = self.ec_request_reg(index);
+        let Some(mode) = self.read_ec_reg(mode_reg) else {
+            return false;
+        };
+        let restored_mode = (mode & !(1u8 << index)) | saved_mode_bit;
+        if self.write_ec_reg(mode_reg, restored_mode).is_err() {
+            return false;
+        }
+        if self.write_ec_reg(req_reg, 0x80).is_err() {
+            return false;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        if self.write_ec_reg(self.spec.pwm_cmd[index], saved_cmd).is_err() {
+            return false;
+        }
+        if self.write_ec_reg(req_reg, 0x40).is_err() {
+            return false;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        true
+    }
+
     /// Hand the channel back to BIOS control by restoring the registers that
     /// were active before our first override. Returns false if we never
     /// touched this channel (nothing to restore) or the restore writes failed
     /// — in which case the captured originals are kept, because the channel
     /// is still in software mode and a later attempt must try again.
     pub fn restore_auto(&self, index: usize) -> bool {
-        if index >= self.spec.fans {
+        if index >= self.spec.controls {
             return false;
         }
         self.load_originals();
         let _io = self.io.lock().unwrap_or_else(|e| e.into_inner());
         let mut g = self.initial.lock().unwrap_or_else(|e| e.into_inner());
         if let Some((m, p)) = g[index] {
-            let restored = self.write_reg(self.spec.mode[index], m).is_ok()
-                && self.write_reg(self.spec.pwm_cmd[index], p).is_ok();
+            let restored = if self.spec.access == AccessKind::Ec {
+                self.restore_ec_control(index, m, p)
+            } else {
+                self.write_reg(self.spec.mode[index], m).is_ok()
+                    && self.write_reg(self.spec.pwm_cmd[index], p).is_ok()
+            };
             if !restored {
                 return false;
             }
@@ -859,15 +1396,15 @@ impl<D: PortIo + Clone> Nct<D> {    /// Register read with a bank cache.
                 return;
             }
             let Ok(mut g) = self.initial.lock() else { return };
-            for (i, e) in saved.orig.into_iter().enumerate().take(FAN_COUNT) {
-                if g[i].is_none() {
+            for (i, e) in saved.orig.into_iter().enumerate().take(MAX_FAN_SLOTS) {
+                if i < g.len() && g[i].is_none() {
                     g[i] = e;
                 }
             }
         });
     }
 
-    fn persist_originals(&self, g: &[Option<(u8, u8)>; FAN_COUNT]) {
+    fn persist_originals(&self, g: &[Option<(u8, u8)>; MAX_FAN_SLOTS]) {
         let file = OriginalsFile {
             boot: boot_stamp(),
             orig: g.to_vec(),
@@ -967,22 +1504,39 @@ mod tests {
                 continue;
             }
             assert!(s.note.is_empty());
-            assert!(s.fans > 0 && s.fans <= FAN_COUNT);
-            for (what, len) in [
-                ("rpm", s.rpm.len()),
-                ("pwm_out", s.pwm_out.len()),
-                ("pwm_cmd", s.pwm_cmd.len()),
-                ("mode", s.mode.len()),
+            assert!(s.fans > 0 && s.fans <= MAX_FAN_SLOTS);
+            assert!(s.controls > 0 && s.controls <= s.fans);
+            for (what, len, need) in [
+                ("rpm", s.rpm.len(), s.fans),
+                ("pwm_out", s.pwm_out.len(), s.controls),
+                ("pwm_cmd", s.pwm_cmd.len(), s.controls),
+                ("mode", s.mode.len(), s.controls),
             ] {
                 assert!(
-                    len >= s.fans,
-                    "{}: {what} has {len} registers for {} fans",
-                    s.name,
-                    s.fans
+                    len >= need,
+                    "{}: {what} has {len} registers for {need} slots",
+                    s.name
                 );
             }
-            assert!(s.temps.len() >= 7, "{}: too few temperature slots", s.name);
-            assert_eq!(s.voltages.len(), 16);
+            match s.access {
+                AccessKind::Lpc => {
+                    assert!(s.temps.len() >= 7, "{}: too few temperature slots", s.name);
+                    assert_eq!(s.voltages.len(), 16);
+                    assert!(s.ec.is_none());
+                }
+                AccessKind::Ec => {
+                    // NCT668x: 17 fan slots, 8 controls, fixed temperature
+                    // pairs and the ESIO-only tables.
+                    assert_eq!(s.fans, 17);
+                    assert_eq!(s.controls, 8);
+                    assert!(s.temps.is_empty());
+                    let ec = s.ec.as_ref().expect("Ec access kind without an EcSpec");
+                    assert_eq!(ec.temps.len(), 11);
+                    assert_eq!(ec.voltages.len(), 14);
+                    assert_eq!(ec.request.len(), s.controls);
+                    assert!(ec.fan_count.contains(&0x852));
+                }
+            }
         }
     }
 
@@ -1006,10 +1560,7 @@ mod tests {
     #[test]
     fn refused_chips_explain_themselves() {
         for (id, rev, why) in [
-            (0xD4u8, 0x40u8, "ambiguous / same id-rev as another chip"),
-            (0xD5, 0x92, "NCT668x EC-space access"),
-            (0xD8, 0x02, "ambiguous / same id-rev as another chip"),
-            (0xC7, 0x32, "NCT6683D EC-space access"),
+            (0xD8u8, 0x02u8, "ambiguous / same id-rev as another chip"),
             (0xB4, 0x70, "read-only, no writable fan registers"),
         ] {
             let s = lookup_chip(id, rev).unwrap_or_else(|| panic!("{id:02X}/{rev:02X} unresolved"));
@@ -1029,9 +1580,20 @@ mod tests {
         assert_eq!(lookup_chip(0xC5, 0x6F).unwrap().name, "NCT6779D");
         assert_eq!(lookup_chip(0xC5, 0x70).map(|s| s.name), None);
         assert_eq!(lookup_chip(0xD8, 0x06).unwrap().name, "NCT6701D");
+        // NCT6683D / 6686D / 6687D are drivable through the ESIO path
+        for (id, rev, name) in [
+            (0xC7u8, 0x32u8, "NCT6683D"),
+            (0xD4, 0x40, "NCT6686D"),
+            (0xD4, 0x41, "NCT6686D"),
+            (0xD5, 0x92, "NCT6687D"),
+        ] {
+            let s = lookup_chip(id, rev).unwrap();
+            assert_eq!(s.name, name);
+            assert!(s.usable, "{name} must be drivable");
+            assert_eq!(s.access, AccessKind::Ec);
+            assert_eq!((s.fans, s.controls), (17, 8));
+        }
         // same id/rev as another chip: recognised, refused with a reason
-        assert!(!lookup_chip(0xD4, 0x40).unwrap().usable);
-        assert!(!lookup_chip(0xD5, 0x92).unwrap().usable);
         assert!(!lookup_chip(0xD8, 0x02).unwrap().usable);
         // a fan count of 5 or 6 keeps the unused channels out of reach
         assert_eq!(lookup_chip(0xC5, 0x60).unwrap().fans, 5);
@@ -1149,6 +1711,118 @@ mod hw_tests {
         }
     }
 
+    /// A simulated NCT668x ESIO window: page register at base+4, index at
+    /// base+5, data at base+6. The page starts released (0xFF) and every
+    /// successful access must leave it released again — a missing finally is
+    /// visible as `page_now() != 0xFF` (and a subsequent poll would spin).
+    struct FakeEsio {
+        pages: Arc<Mutex<HashMap<u8, [u8; 256]>>>,
+        page: Arc<Mutex<u8>>,
+        index: Arc<Mutex<u8>>,
+        ops: Arc<AtomicUsize>,
+        dead_reads: Arc<AtomicBool>,
+        fail_writes: Arc<AtomicBool>,
+        /// Every monitor-register write, as (full 16-bit address, value).
+        log: Arc<Mutex<Vec<(u16, u8)>>>,
+        base: u16,
+    }
+
+    impl FakeEsio {
+        fn new(base: u16) -> Self {
+            FakeEsio {
+                pages: Arc::new(Mutex::new(HashMap::new())),
+                page: Arc::new(Mutex::new(0xFF)),
+                index: Arc::new(Mutex::new(0)),
+                ops: Arc::new(AtomicUsize::new(0)),
+                dead_reads: Arc::new(AtomicBool::new(false)),
+                fail_writes: Arc::new(AtomicBool::new(false)),
+                log: Arc::new(Mutex::new(Vec::new())),
+                base,
+            }
+        }
+        fn set(&self, addr: u16, v: u8) {
+            self.pages.lock().unwrap().entry((addr >> 8) as u8).or_insert([0; 256])
+                [(addr & 0xFF) as usize] = v;
+        }
+        fn get(&self, addr: u16) -> u8 {
+            self.pages
+                .lock()
+                .unwrap()
+                .get(&((addr >> 8) as u8))
+                .map(|p| p[(addr & 0xFF) as usize])
+                .unwrap_or(0)
+        }
+        fn page_now(&self) -> u8 {
+            *self.page.lock().unwrap()
+        }
+        fn take_log(&self) -> Vec<(u16, u8)> {
+            std::mem::take(&mut *self.log.lock().unwrap())
+        }
+    }
+
+    impl Clone for FakeEsio {
+        fn clone(&self) -> Self {
+            FakeEsio {
+                pages: self.pages.clone(),
+                page: self.page.clone(),
+                index: self.index.clone(),
+                ops: self.ops.clone(),
+                dead_reads: self.dead_reads.clone(),
+                fail_writes: self.fail_writes.clone(),
+                log: self.log.clone(),
+                base: self.base,
+            }
+        }
+    }
+
+    impl PortIo for FakeEsio {
+        fn read_io_port_checked(&self, port: u16) -> Option<u8> {
+            if self.dead_reads.load(std::sync::atomic::Ordering::Relaxed) {
+                return None;
+            }
+            self.ops.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if port == self.base + 4 {
+                Some(self.page_now())
+            } else if port == self.base + 6 {
+                let page = *self.page.lock().unwrap();
+                let idx = *self.index.lock().unwrap();
+                Some(
+                    self.pages
+                        .lock()
+                        .unwrap()
+                        .get(&page)
+                        .map(|p| p[idx as usize])
+                        .unwrap_or(0),
+                )
+            } else {
+                Some(0xFF)
+            }
+        }
+        fn write_io_port(&self, port: u16, value: u8) -> Result<(), String> {
+            if self.fail_writes.load(std::sync::atomic::Ordering::Relaxed) {
+                return Err("fake write refused".into());
+            }
+            self.ops.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if port == self.base + 4 {
+                *self.page.lock().unwrap() = value;
+            } else if port == self.base + 5 {
+                *self.index.lock().unwrap() = value;
+            } else if port == self.base + 6 {
+                let page = *self.page.lock().unwrap();
+                if page != 0xFF {
+                    let idx = *self.index.lock().unwrap();
+                    self.pages.lock().unwrap().entry(page).or_insert([0; 256])[idx as usize] =
+                        value;
+                    self.log
+                        .lock()
+                        .unwrap()
+                        .push((((page as u16) << 8) | idx as u16, value));
+                }
+            }
+            Ok(())
+        }
+    }
+
     /// `Nct` can only be built by `detect`, which needs a real chip. These
     /// tests go through the private constructor the same way `detect` does.
     fn nct_on(ec: FakeEc, base: u16) -> Nct<FakeEc> {
@@ -1168,6 +1842,29 @@ mod hw_tests {
             driver: ec,
             port: base,
             spec: &SP_6796DR,
+            initial: std::sync::Mutex::new(std::array::from_fn(|_| None)),
+            originals_loaded: std::sync::Once::new(),
+            io: std::sync::Arc::new(std::sync::Mutex::new(())),
+            slow: Default::default(),
+            originals: path,
+        }
+    }
+
+    /// Same construction helper for the ESIO family, with its own sidecar.
+    fn nct_on_ec(esio: FakeEsio, base: u16, spec: &'static ChipSpec) -> Nct<FakeEsio> {
+        let path = std::env::temp_dir().join(format!(
+            "fantune-originals-ec-{}-{}.json",
+            std::process::id(),
+            {
+                static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+                SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            }
+        ));
+        let _ = std::fs::remove_file(&path);
+        Nct {
+            driver: esio,
+            port: base,
+            spec,
             initial: std::sync::Mutex::new(std::array::from_fn(|_| None)),
             originals_loaded: std::sync::Once::new(),
             io: std::sync::Arc::new(std::sync::Mutex::new(())),
@@ -1478,5 +2175,210 @@ mod hw_tests {
             "the rewritten sidecar must not leak into a later capture"
         );
         let _ = std::fs::remove_file(&path);
+    }
+
+    // ---------- NCT668x ESIO path ----------
+
+    #[test]
+    fn ec_esio_temperature_pairs_fraction_and_filters() {
+        let esio = FakeEsio::new(0x290);
+        esio.set(0x100, 45);
+        esio.set(0x101, 0x80); // bit7 = +0.5 °C
+        esio.set(0x102, 0xFA); // sbyte -6
+        esio.set(0x103, 0x00);
+        esio.set(0x104, 0xFF); // idle-bus integer byte -> filtered
+        esio.set(0x105, 0x00);
+        esio.set(0x106, 126); // > 125 °C -> filtered
+        esio.set(0x107, 0x00);
+        let nct = nct_on_ec(esio.clone(), 0x290, &SP_6683D);
+
+        let temps = nct.read_temps();
+        let get = |name: &str| temps.iter().find(|(n, _)| n == name).map(|(_, t)| *t);
+        assert_eq!(get("Temperature #1"), Some(45.5));
+        assert_eq!(get("Temperature #2"), Some(-6.0));
+        assert_eq!(get("Temperature #3"), None, "0xFF must not be a temperature");
+        assert_eq!(get("Temperature #4"), None, "out-of-range must be filtered");
+
+        let r = nct.read_all(false);
+        assert_eq!(r.detailed_temps.len(), 11);
+        let d3 = r.detailed_temps.iter().find(|t| t.name == "Temperature #3").unwrap();
+        assert!(d3.floating);
+        assert_eq!(esio.page_now(), 0xFF, "every ESIO access must release the page");
+    }
+
+    #[test]
+    fn ec_esio_fan_slots_are_raw_rpm_except_the_0x852_count_slot() {
+        let esio = FakeEsio::new(0x290);
+        esio.set(0x140, 0x0B);
+        esio.set(0x141, 0x80); // raw RPM = (11 << 8) | 0x80 = 2944
+        esio.set(0x852, 0x20);
+        esio.set(0x853, 0x00); // count = 0x20 << 5 = 1024
+        let nct = nct_on_ec(esio.clone(), 0x290, &SP_6683D);
+        let r = nct.read_all(false);
+        assert_eq!(r.fans_rpm.len(), 17);
+        assert_eq!(r.fans_rpm[0], Some(2944.0), "normal slots are raw (high<<8)|low");
+        let expected = 1_350_000.0 / 1024.0;
+        assert!((r.fans_rpm[16].unwrap() - expected).abs() < 0.01);
+        assert_eq!(r.controls_pct.len(), 8);
+    }
+
+    #[test]
+    fn ec_esio_6687d_treats_ff_f8_count_as_no_fan() {
+        let esio = FakeEsio::new(0x290);
+        esio.set(0x852, 0xFF);
+        esio.set(0x853, 0xF8);
+        let nct7 = nct_on_ec(esio.clone(), 0x290, &SP_6687D);
+        assert_eq!(nct7.read_all(false).fans_rpm[16], Some(0.0));
+        let nct6 = nct_on_ec(esio, 0x290, &SP_6686D);
+        let v = nct6.read_all(false).fans_rpm[16].unwrap();
+        assert!(v > 100.0 && v < 200.0, "6686D has no no-fan special case: {v}");
+    }
+
+    #[test]
+    fn ec_esio_control_reads_are_rounded_percentages() {
+        let esio = FakeEsio::new(0x290);
+        esio.set(0x160, 128); // 50.19 -> 50
+        esio.set(0x161, 255); // 100
+        esio.set(0x162, 2); // 0.78 -> 1
+        let nct = nct_on_ec(esio, 0x290, &SP_6686D);
+        let r = nct.read_all(false);
+        assert_eq!(r.controls_pct[0], Some(50.0));
+        assert_eq!(r.controls_pct[1], Some(100.0));
+        assert_eq!(r.controls_pct[2], Some(1.0));
+        assert_eq!(r.controls_pct.len(), 8);
+        assert_eq!(r.fans_rpm.len(), 17);
+        // CLI-style indexing of fans_rpm's full width must not panic.
+        assert_eq!(r.controls_pct[16], None);
+    }
+
+    #[test]
+    fn ec_esio_set_control_runs_the_handshake_and_restores() {
+        let esio = FakeEsio::new(0x290);
+        esio.set(0xA00, 0x01); // channel 0 already manual; bit2 clear
+        esio.set(0xA2A, 0x33); // channel 2's BIOS PWM command (0xA28 + 2)
+        let nct = nct_on_ec(esio.clone(), 0x290, &SP_6686D);
+
+        let started = std::time::Instant::now();
+        assert!(nct.set_control_raw(2, 200).is_ok());
+        assert!(
+            started.elapsed() >= std::time::Duration::from_millis(90),
+            "the 0x80 -> 50ms -> 0x40 handshake must actually wait"
+        );
+        assert_eq!(esio.get(0xA00), 0x05, "bit2 is added, other bits kept");
+        assert_eq!(esio.get(0xA2A), 200);
+        assert_eq!(esio.page_now(), 0xFF);
+        assert_eq!(
+            esio.take_log(),
+            vec![
+                (0xA01, 0x80),
+                (0xA00, 0x05),
+                (0xA2A, 200),
+                (0xA01, 0x40),
+            ],
+            "request(0x80) -> mode -> command -> request(0x40)"
+        );
+
+        assert!(nct.restore_auto(2));
+        assert_eq!(esio.get(0xA00), 0x01, "the saved mode bit is merged back");
+        assert_eq!(esio.get(0xA2A), 0x33, "the saved PWM command is restored");
+        assert_eq!(
+            esio.take_log(),
+            vec![
+                (0xA00, 0x01),
+                (0xA01, 0x80),
+                (0xA2A, 0x33),
+                (0xA01, 0x40),
+            ],
+            "restore writes mode first, then the same handshake"
+        );
+        assert_eq!(esio.page_now(), 0xFF);
+    }
+
+    #[test]
+    fn ec_esio_writes_are_capped_at_controls_not_fans() {
+        let esio = FakeEsio::new(0x290);
+        let nct = nct_on_ec(esio.clone(), 0x290, &SP_6686D);
+        assert_eq!(nct.fan_count(), 8, "8 controls, not 17 fans");
+        assert!(nct.set_control_raw(8, 100).is_err());
+        assert!(!nct.restore_auto(8));
+        assert!(esio.take_log().is_empty(), "a refused channel writes nothing");
+        assert!(nct.set_control_raw(7, 100).is_ok(), "control 7 exists");
+        assert_eq!(esio.get(0xA00) & 0x80, 0x80);
+        assert_eq!(esio.get(0xA2F), 100);
+    }
+
+    #[test]
+    fn ec_esio_init_registers_are_explicit_and_keep_bit7() {
+        let esio = FakeEsio::new(0x290);
+        let nct = nct_on_ec(esio.clone(), 0x290, &SP_6683D);
+        // Constructing an Nct for a probe candidate must not write.
+        assert_eq!(esio.get(0x180), 0);
+        assert_eq!(esio.get(0x1BB), 0);
+        nct.init_ec_registers();
+        assert_eq!(esio.get(0x180), 0x80);
+        for (reg, val) in [
+            (0x1BBu16, 0x61u8),
+            (0x1BC, 0x62),
+            (0x1BD, 0x63),
+            (0x1BE, 0x64),
+            (0x1BF, 0x65),
+        ] {
+            assert_eq!(esio.get(reg), val, "0x{reg:03X}");
+        }
+        nct.init_ec_registers(); // bit7 already set: must stay 0x80, not 0x00
+        assert_eq!(esio.get(0x180), 0x80);
+        assert_eq!(esio.page_now(), 0xFF);
+    }
+
+    #[test]
+    fn ec_esio_page_is_released_and_a_busy_page_times_out() {
+        let esio = FakeEsio::new(0x290);
+        esio.set(0x100, 42);
+        // A previous accessor left the page busy: poll up to 500 ms, force
+        // 0xFF, then complete the read normally.
+        *esio.page.lock().unwrap() = 0x33;
+        let nct = nct_on_ec(esio.clone(), 0x290, &SP_6683D);
+        let started = std::time::Instant::now();
+        assert_eq!(nct.read_reg_cached(0x100, &mut None), Some(42));
+        assert!(started.elapsed() >= std::time::Duration::from_millis(450));
+        assert_eq!(esio.page_now(), 0xFF);
+    }
+
+    #[test]
+    fn ec_esio_dead_bus_and_refused_writes_fail_cleanly() {
+        let esio = FakeEsio::new(0x290);
+        esio.set(0x100, 42);
+        let nct = nct_on_ec(esio.clone(), 0x290, &SP_6683D);
+        nct.driver
+            .dead_reads
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        assert!(nct.read_temps().is_empty(), "a failed ESIO read is no temperature");
+        let r = nct.read_all(false);
+        assert!(r.fans_rpm.iter().all(|v| v.is_none()));
+        assert!(r.controls_pct.iter().all(|v| v.is_none()));
+        assert!(nct.set_control_raw(0, 100).is_err());
+        nct.driver
+            .dead_reads
+            .store(false, std::sync::atomic::Ordering::Relaxed);
+        nct.driver
+            .fail_writes
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        assert!(nct.set_control_raw(0, 100).is_err());
+    }
+
+    #[test]
+    fn ec_esio_voltage_pairs_use_high_low_and_scaling() {
+        let esio = FakeEsio::new(0x290);
+        esio.set(0x120, 0x0B); // 16*11 = 176
+        esio.set(0x121, 0x30); // low >> 4 = 3 => 0.179 V * 12
+        let nct = nct_on_ec(esio, 0x290, &SP_6683D);
+        let r = nct.read_all(true);
+        let v = r
+            .voltages
+            .iter()
+            .find(|(n, _)| n == "Vin #0")
+            .map(|(_, v)| *v)
+            .unwrap();
+        assert!((v - 2.148).abs() < 0.01);
     }
 }

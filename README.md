@@ -2,7 +2,7 @@
 
 fan-tune is a free, open-source (MIT) fan controller and hardware monitor for Windows. It reads temperatures, fan speeds, voltages and power draw, controls motherboard fans through temperature curves or a closed-loop temperature budget, and drives the ENE 6k7750 addressable-RGB controller found on some Maxsun boards. It runs as a desktop window, a tray resident, or a headless background daemon.
 
-The scope is deliberately narrow: fan control works only on the Nuvoton NCT6779D–NCT6799D family chips (plus NCT6701D) listed below, lights only on the ENE 6k7750, and the sensor readers only on the hardware named under [Supported hardware](#supported-hardware). If your machine is not covered, `fan-tune.exe doctor` is the place to start.
+The scope is deliberately narrow: fan control works only on the SuperIO chips listed under [Supported hardware](#supported-hardware) — the Nuvoton NCT6779D–NCT6799D family (plus NCT6701D), and the experimental Nuvoton NCT668x and ITE IT87xx families; lights only on the ENE 6k7750; and the sensor readers only on the hardware named there. If your machine is not covered, `fan-tune.exe doctor` is the place to start.
 
 ## Features
 
@@ -15,7 +15,7 @@ The scope is deliberately narrow: fan control works only on the Nuvoton NCT6779D
 - **First-run capability report** — on first start the panel lists what this machine actually exposes (fan chip, CPU temperature, GPU, drives, CPU power, lights, backend, Chinese font).
 - **Laptop safety lock** — on a portable chassis (SMBIOS) fan writes stay locked unless you explicitly unlock them in the panel banner or with `allow_laptop_fan_control`.
 - **Bilingual UI** — Chinese and English (`language` in `fantune.json`; empty follows the Windows UI language). Ten colour palettes (five schemes × dark / light), adjustable UI scale, and `renderer` to pick DirectX/Vulkan (`wgpu`) or OpenGL (`glow`).
-- **Diagnostics** — `fan-tune.exe doctor` prints machine, config, ring-0 backend, GPU, drive and SuperIO facts in English for bug reports.
+- **Diagnostics** — `fan-tune.exe doctor` prints machine, config, ring-0 backend, GPU, drive and SuperIO facts in English for bug reports, including whether the detected chip's support is experimental.
 
 ## Requirements
 
@@ -28,21 +28,37 @@ The scope is deliberately narrow: fan control works only on the Nuvoton NCT6779D
 
 ## Supported hardware
 
-**Fan control chips** (the config always carries 7 channels; the UI shows only real channels, and writes above the chip's fan count are refused):
+**Fan control / SuperIO chips** (the config always carries 7 channels; channel cards are limited to the chip's real channels and to 7, and writes above the chip's writable control count are refused). Detection tries Nuvoton first, then ITE.
+
+**Nuvoton NCT6779D–NCT6799D** (banked index/data):
 
 - 5 channels: NCT6779D
 - 6 channels: NCT6791D, NCT6792D, NCT6792D-A, NCT6793D, NCT6795D, NCT6796D
 - 7 channels: NCT6796D-R, NCT6797D, NCT6798D, NCT6701D
 
+**Nuvoton NCT668x** (ESIO page window) — **experimental: ported from the LibreHardwareMonitor register tables, not verified on real hardware**:
+
+- NCT6683D, NCT6686D, NCT6687D — 8 writable channels, 17 tachometer slots.
+- The MSI NCT6687D-R variant is not implemented: it shares id 0xD5 / revision 0x92 with NCT6687D and has no separate entry in the chip table.
+
+**ITE IT87xx** (index/data window) — **experimental: ported from the LibreHardwareMonitor register tables, not verified on real hardware**:
+
+- 2 channels: IT8631E, IT8638E
+- 3 channels: IT8655E, IT87952E, IT8705F, IT8712F, IT8716F, IT8718F, IT8720F, IT8721F, IT8726F, IT8728F, IT8792E, IT8771E, IT8772E, IT8790E
+- 4 channels: IT8613E
+- 5 channels: IT8620E, IT8686E, IT8688E
+- 6 channels: IT8625E, IT8628E, IT8665E, IT8689E, IT8696E
+
+The IT87xx channel count is the number of writable PWM controls; some parts expose extra tachometer inputs (IT8686E / IT8688E: 6 tachometers, 5 controls; IT8613E: 5 tachometers, 4 controls; IT8712F, IT8716F, IT8718F, IT8720F, IT8721F, IT8726F, IT8728F, IT8771E, IT8772E, IT8790E: 5 tachometers, 3 controls).
+
 **Recognised but deliberately not driven** (the reason is reported instead of writing to unknown registers):
 
 - NCT6771F, NCT6776F, NCT610XD — no writable fan-control registers (read-only).
-- NCT6683D, NCT6687D/R — different EC-space access protocol, not implemented here.
-- NCT6796DS, NCT6686D, NCT6799D — share an id/revision with another chip and cannot be told apart from registers alone; their fan registers differ.
+- NCT6799D, NCT6796DS — share an id/revision (0xD8/0x02) and cannot be told apart from registers alone; their fan registers differ.
 
-A chip not in the tables is never guessed at: `doctor` and the GUI report the id/revision they saw. The monitoring readers (CPU temperature and power, GPU, drives, SMBIOS) do not depend on the chip table and read whatever the system exposes, even with no supported SuperIO chip (the GUI itself, however, needs a supported chip to open a fan session).
+A chip not in the tables is never guessed at: `doctor` and the GUI report what Nuvoton and ITE saw (their id/revision, and the ITE probe error). The CLI, daemon log, GUI and `doctor` mark the experimental chips as not verified on real hardware (`doctor` prints a `support` line: `experimental (not verified on real hardware)`).
 
-**Monitoring**: Intel CPUs (family 6) and AMD Zen (family 17h+); NVIDIA GPUs via NVML, AMD via ADL, Intel Arc via IGCL (unverified on real hardware), with `nvidia-smi` as a last-resort fallback; NVMe and SATA drives through native Windows storage queries, with smartctl as a fallback. The AMD temperature and RAPL paths are ported from LibreHardwareMonitor and not yet verified on AMD hardware. GPU lighting and RAM lighting are not supported. On a laptop, fan control is locked by default (monitor-only) until you opt in.
+**Monitoring**: the sensor readers (CPU temperature and power, GPU, drives, SMBIOS) do not depend on the chip table and read whatever the system exposes, even with no supported SuperIO chip (the GUI itself, however, needs a supported chip to open a fan session). Board temperatures, fan RPM / PWM duty and voltages are read from the supported SuperIO chips above. CPU support is Intel (family 6) and AMD Zen (family 17h+); NVIDIA GPUs via NVML, AMD via ADL, Intel Arc via IGCL (unverified on real hardware), with `nvidia-smi` as a last-resort fallback; NVMe and SATA drives through native Windows storage queries, with smartctl as a fallback. The AMD temperature and RAPL paths, and the NCT668x / ITE IT87xx chip paths, are ported from LibreHardwareMonitor and not yet verified on their real hardware. GPU lighting and RAM lighting are not supported. On a laptop, fan control is locked by default (monitor-only) until you opt in.
 
 ## Install and first run
 
@@ -119,7 +135,9 @@ cargo test --locked
 | `src/config.rs` | Config model, defaults, sanitize, backup/restore, laptop lock. |
 | `src/algo.rs` | Curve engine, hysteresis/slew/EMA, budget loop, server guard, profiles. |
 | `src/control.rs` | One control pass shared by GUI and daemon; freshness, safe duty, write failures. |
-| `src/nct.rs` | Nuvoton SuperIO register maps, detection, fan counts, BIOS originals. |
+| `src/nct.rs` | Nuvoton NCT677x / NCT668x register maps, detection, fan counts, BIOS originals. |
+| `src/chip.rs` | Unified SuperIO `Chip` handle (Nuvoton or ITE) shared by the CLI, daemon, GUI and `doctor`. |
+| `src/ite.rs` | ITE IT87xx register maps, detection, fan counts, BIOS originals. |
 | `src/driver.rs` | PawnIO / WinRing0 backends, hardware lock, service management, hints. |
 | `src/cpu.rs` | CPU temperatures: Intel per-core MSRs, AMD Zen Tctl via SMN. |
 | `src/gpu.rs` | GPU backends NVML → ADL → IGCL → nvidia-smi, stable GPU indexes. |
@@ -133,7 +151,7 @@ cargo test --locked
 | `src/bin/rgb-tool.rs` | Unelevated light calibration/diagnostic CLI. |
 | `tools/` | Build environment check, driver asset fetch, manifest verifier. |
 | `driver/` | PawnIO module license; fetched runtime binary assets (not tracked). |
-| `docs/` | `budget-mode-design.md`. |
+| `docs/` | `budget-mode-design.md`, `dev/chip-upstream-notes.md` (LibreHardwareMonitor register-table notes for ITE IT87xx / NCT668x). |
 | `examples/` | `fantune.example.json` — an example from the author's machine. |
 | `refs/vendor/` | Upstream reference sources (LibreHardwareMonitor, SignalRGB plugin). |
 | `.github/workflows/ci.yml` | CI and release packaging. |
@@ -141,7 +159,7 @@ cargo test --locked
 ## Troubleshooting
 
 - **Driver will not open** — the GUI retries for about 8 minutes (8 rounds) and prints the likely cause: PawnIO not installed or modules missing, memory integrity (HVCI) enabled, Smart App Control enforced, `AMDFamily17.bin` missing on AMD, or `WinRing0x64.sys` quarantined by antivirus. Install PawnIO and avoid force-killing the process.
-- **No supported fan chip** — `fan-tune.exe doctor` prints the SuperIO id/revision it saw and the reason a recognised chip was refused. Unknown ids are never guessed at.
+- **No supported fan chip** — `fan-tune.exe doctor` prints what Nuvoton and ITE saw (id/revision, and the ITE probe error) and the reason a recognised chip was refused. Unknown ids are never guessed at.
 - **Config warning** — a corrupt `fantune.json` is preserved as `fantune.json.corrupt`, the `.bak` is used when valid, otherwise defaults are used with a warning; hand-edited values are repaired in memory (the file is rewritten on the next save).
 - **`doctor` finds no hardware** — stop the GUI/daemon first: `doctor` waits for the same hardware lock before probing.
 

@@ -1,9 +1,11 @@
 mod algo;
+mod chip;
 mod config;
 mod control;
 mod cpu;
 mod driver;
 mod gpu;
+mod ite;
 mod nct;
 mod nvme;
 mod power;
@@ -14,9 +16,9 @@ mod ui;
 pub use fan_tune::i18n;
 
 use control::{ControlPass, PassInput};
+use chip::Chip;
 use config::AppConfig;
 use driver::Driver;
-use nct::Nct;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -151,14 +153,17 @@ fn main() {
     }
 }
 
-fn open_nct() -> Nct<Driver> {
+fn open_chip() -> Chip {
     // CLI paths honour the same backend preference as the GUI/daemon
     let pref = config::AppConfig::load().0.backend;
     let driver = driver::Driver::install_and_open(pref).expect("driver open failed (admin required)");
     eprintln!("[+] ring-0 driver loaded");
-    let nct = Nct::detect(driver).expect("no supported SuperIO chip found");
-    eprintln!("[+] {} @ 0x{:04X}", nct.chip_name(), nct.base_port());
-    nct
+    let chip = Chip::detect(driver).expect("no supported SuperIO chip found");
+    eprintln!("[+] {} @ 0x{:04X}", chip.chip_name(), chip.base_port());
+    if chip.is_experimental() {
+        eprintln!("[!] experimental chip support: not verified on real hardware");
+    }
+    chip
 }
 
 /// Hide the console window — but only when this process is its sole owner
@@ -187,8 +192,8 @@ fn hide_own_console() {
 }
 
 fn cmd_read() {
-    let nct = open_nct();
-    let r = nct.read_all(true);
+    let chip = open_chip();
+    let r = chip.read_all(true);
 
     println!("\n=== fans ===");
     for (i, rpm) in r.fans_rpm.iter().enumerate() {
@@ -219,11 +224,11 @@ fn cmd_set(channel: usize, pct: f32) {
         eprintln!("fan control is locked on this machine (portable chassis, not opted in)");
         std::process::exit(1);
     }
-    let nct = open_nct();
+    let chip = open_chip();
     println!("[+] setting Fan #{channel} -> {pct:.0}%");
-    nct.set_duty_pct(channel, pct).expect("set failed");
+    chip.set_duty_pct(channel, pct).expect("set failed");
     std::thread::sleep(std::time::Duration::from_secs(2));
-    let r = nct.read_all(false);
+    let r = chip.read_all(false);
     println!(
         "[verify] Fan #{channel}: duty={:?}% rpm={:?}",
         r.controls_pct[channel], r.fans_rpm[channel]
@@ -363,9 +368,12 @@ fn cmd_daemon() {
             // The driver handle is kept beside the chip: the telemetry
             // pollers need it, and a clone is a cheap copy of the same handle.
             match driver::Driver::install_and_open(cfg.backend) {
-                Ok(d) => match Nct::detect(d.clone()) {
+                Ok(d) => match Chip::detect(d.clone()) {
                     Ok(n) => {
                         log.info(&format!("{} detected (attempt {attempt})", n.chip_name()));
+                        if n.is_experimental() {
+                            log.info("experimental chip support: not verified on real hardware");
+                        }
                         break (n, d);
                     }
                     Err(e) => log.err(&format!("detect failed (attempt {attempt}): {e}")),
@@ -815,7 +823,7 @@ fn cmd_doctor() {
             return;
         }
     };
-    let nct = match Nct::detect(driver.clone()) {
+    let nct = match Chip::detect(driver.clone()) {
         Ok(n) => n,
         Err(e) => {
             println!("  chip     : not detected — {e}");
@@ -823,6 +831,14 @@ fn cmd_doctor() {
         }
     };
     println!("  chip     : {}  ·  {} fan channel(s)  ·  port 0x{:04X}", nct.chip_name(), nct.fan_count(), nct.base_port());
+    println!(
+        "  support  : {}",
+        if nct.is_experimental() {
+            "experimental (not verified on real hardware)"
+        } else {
+            "verified on real hardware"
+        }
+    );
     let r = nct.read_all(true);
     for i in 0..nct.fan_count() {
         println!(

@@ -8,13 +8,16 @@ transcribes the following third-party material, each under its own terms.
 <https://github.com/LibreHardwareMonitor/LibreHardwareMonitor>
 
 - Register maps and the PawnIO protocol were transcribed from
-  LibreHardwareMonitorLib (`refs/vendor/Nct677X.cs`, `LpcIO.cs`, `PawnIO*.cs`).
+  LibreHardwareMonitorLib (`refs/vendor/Nct677X.cs`, `LpcIO.cs`, `PawnIO*.cs`;
+  for the Nuvoton NCT668x and ITE IT87xx families, the upstream `Nct677X.cs`,
+  `IT87XX.cs`, `LpcIO.cs` and `RawSuperIoRegister.cs` at master
+  `7da52322f125211eb1a0f2a57b09dcb73333a1b1`).
 - The AMD SMN/Tctl decoding, the RAPL unit decoding and the ADL/IGCL device
   bindings follow its `Amd17Cpu.cs`, `IntelCpu.cs`, `AtiAdlxx.cs`
   and `IntelDiscreteGpu.cs`.
-- Affected files: `src/nct.rs`, `src/driver.rs`, `src/cpu.rs`, `src/power.rs`,
-  `src/gpu.rs` — each carries a header note. Those portions remain available
-  under the Mozilla Public License 2.0; the license text is in
+- Affected files: `src/nct.rs`, `src/ite.rs`, `src/driver.rs`, `src/cpu.rs`,
+  `src/power.rs`, `src/gpu.rs` — each carries a header note. Those portions
+  remain available under the Mozilla Public License 2.0; the license text is in
   `refs/vendor/LHM-LICENSE`.
 
 ## PawnIO modules — LGPL-2.1

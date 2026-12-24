@@ -18,7 +18,8 @@ use crate::config::{eval_curve, AppConfig, DriverBackend, FanChannelConfig, FanM
 use crate::i18n;
 use crate::control::{ControlPass, FULL_DUTY, PassInput, QUIET_DUTY};
 use crate::gpu::{GpuSample, GpuSource, GpuVendor};
-use crate::nct::{Nct, NctReading, FAN_COUNT};
+use crate::chip::Chip;
+use crate::nct::{NctReading, FAN_COUNT};
 use crate::power::{self, CpuPower, EstimateInputs, PlatformEstimate, PowerSource, RamGen};
 use crate::smbios::{self, SystemFacts};
 use crate::telemetry::{Telemetry, TelemetrySnapshot};
@@ -1259,7 +1260,7 @@ fn resolve_key(
 /// immediate write after an overlay clears. Profile effects (gaming offset,
 /// server smoothing/guard) are engine-side and land on the next tick.
 fn apply_all_channels(
-    nct: &Nct,
+    nct: &Chip,
     cfg: &AppConfig,
     temps: &[(String, f32)],
     snap: &TelemetrySnapshot,
@@ -1305,7 +1306,7 @@ fn apply_all_channels(
 /// click to do something now — and cancelling must hand Auto channels back to
 /// the BIOS before re-applying the curves.
 fn apply_override_effect(
-    nct: &Nct,
+    nct: &Chip,
     cfg: &AppConfig,
     temps: &[(String, f32)],
     snap: &TelemetrySnapshot,
@@ -1502,7 +1503,7 @@ fn save_toast(cfg: &AppConfig, msg: String) -> String {
 /// Curve channels are evaluated by the shared algorithm engine; inputs come
 /// from the poller's cache, this thread only ever writes.
 fn control_loop(
-    nct: Arc<Nct>,
+    nct: Arc<Chip>,
     shared: Arc<Mutex<Shared>>,
     cfg: Arc<Mutex<AppConfig>>,
     ovr: Arc<Mutex<FanOverride>>,
@@ -1780,14 +1781,14 @@ pub fn run(minimized: bool) -> Result<(), String> {
     }
     glog("driver open");
 
-    let nct: Arc<Nct<crate::driver::Driver>> = match Nct::detect(driver) {
+    let nct: Arc<Chip> = match Chip::detect(driver) {
         Ok(n) => Arc::new(n),
         Err(e) => {
             glog(&format!("chip detection failed: {e}"));
             if !minimized {
                 msg_box(
                     &i18n::trf(
-                        "驱动已就绪，但检测不到支持的 NCT 芯片。\n\n错误：{}",
+                        "驱动已就绪，但检测不到支持的 SuperIO 芯片（Nuvoton / ITE）。\n\n错误：{}",
                         &[&e],
                     ),
                     i18n::tr("风扇调校 · 硬件错误"),
@@ -2350,7 +2351,7 @@ fn tray_icon_rgba(size: usize) -> Vec<u8> {
 
 fn create_tray(
     ctx_slot: Arc<Mutex<Option<egui::Context>>>,
-    nct: Arc<Nct>,
+    nct: Arc<Chip>,
     cfg: Arc<Mutex<AppConfig>>,
     ovr: Arc<Mutex<FanOverride>>,
     hidden: Arc<AtomicBool>,
@@ -2673,7 +2674,7 @@ struct AppSeed {
     start_hidden: bool,
     ovr: Arc<Mutex<FanOverride>>,
     shared: Arc<Mutex<Shared>>,
-    nct: Arc<Nct>,
+    nct: Arc<Chip>,
     tel: Telemetry,
     hidden: Arc<AtomicBool>,
     maintenance_exit: Arc<AtomicBool>,
@@ -2783,7 +2784,7 @@ pub struct App {
     cfg: Arc<Mutex<AppConfig>>,
     ovr: Arc<Mutex<FanOverride>>,
     shared: Arc<Mutex<Shared>>,
-    nct: Arc<Nct>,
+    nct: Arc<Chip>,
     /// Telemetry hub (GPU / drives / CPU power pollers), read per frame
     tel: Telemetry,
     /// Where long-lived helper threads find this render attempt's egui context
@@ -4312,10 +4313,15 @@ impl eframe::App for App {
                             ui.allocate_exact_size(egui::vec2(8.0, 8.0), egui::Sense::hover());
                         ui.painter().rect_filled(dot, egui::Rounding::ZERO, accent());
                         ui.add_space(theme::space::HALF);
-                        ui.label(theme::micro(
-                            &format!("{chip} · AVG DUTY {avg_duty:.0}%"),
-                            text_dim(),
-                        ));
+                        let chip_line = if self.nct.is_experimental() {
+                            format!(
+                                "{chip} · AVG DUTY {avg_duty:.0}% · {}",
+                                i18n::tr("实验性芯片支持：未在真机验证")
+                            )
+                        } else {
+                            format!("{chip} · AVG DUTY {avg_duty:.0}%")
+                        };
+                        ui.label(theme::micro(&chip_line, text_dim()));
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             ui.add_space(theme::space::GUTTER);
                             let live = age < 3.0;
