@@ -64,15 +64,51 @@ fn parse_color(s: &str) -> Option<[u8; 3]> {
     ])
 }
 
-/// The palette for `blocks`: parsed from `--colors` (comma-separated), or the
-/// default triple when the flag is missing *or* nothing in it parsed — a
-/// palette that fails to parse entirely must not reach the
-/// `block % colors.len()` modulo with an empty vec.
-fn blocks_palette(spec: Option<&str>) -> Vec<[u8; 3]> {
-    match spec.map(|v| v.split(',').filter_map(parse_color).collect::<Vec<_>>()) {
-        Some(v) if !v.is_empty() => v,
-        _ => vec![[255, 0, 0], [0, 255, 0], [0, 0, 255]],
+/// Resolve an explicit colour option: absent → `None`, present but malformed →
+/// a clear error and exit 2, never a silent fallback to a default colour.
+fn arg_color(args: &[String], name: &str, default: [u8; 3]) -> [u8; 3] {
+    match arg(args, name) {
+        None => default,
+        Some(v) => match parse_color(&v) {
+            Some(c) => c,
+            None => {
+                eprintln!(
+                    "{}",
+                    i18n::trf(
+                        "[err] {} 需要一个 RRGGBB 颜色，得到的是 {}",
+                        &[&name, &format!("{v:?}")]
+                    )
+                );
+                std::process::exit(2);
+            }
+        },
     }
+}
+
+/// The palette for `blocks`: parsed from `--colors` (comma-separated), or the
+/// default triple when the flag is absent. Any malformed entry is an error,
+/// never silently dropped; an empty palette cannot reach the modulo below.
+fn blocks_palette(spec: Option<&str>) -> Vec<[u8; 3]> {
+    let Some(spec) = spec else {
+        return vec![[255, 0, 0], [0, 255, 0], [0, 0, 255]];
+    };
+    let mut out = Vec::new();
+    for part in spec.split(',') {
+        match parse_color(part) {
+            Some(c) => out.push(c),
+            None => {
+                eprintln!(
+                    "{}",
+                    i18n::trf(
+                        "[err] --colors 需要一个 RRGGBB 颜色，得到的是 {}",
+                        &[&format!("{part:?}")]
+                    )
+                );
+                std::process::exit(2);
+            }
+        }
+    }
+    out
 }
 
 fn solid(n: usize, c: [u8; 3]) -> Vec<[u8; 3]> {
@@ -284,12 +320,23 @@ fn main() {
                     )
                 );
             }
-            let mut ctrl = open_ctrl_or_exit();
+            // Validate arguments before opening the device: a bad value must
+            // report exit 2 even when no controller is attached.
             let leds = arg_num(&args, "--leds", 128usize);
+            let colors_set: Vec<[u8; 3]> = [("--ch1", 0usize), ("--ch2", 1), ("--twelvev", 2)]
+                .iter()
+                .filter(|(flag, _)| arg(&args, flag).is_some())
+                .map(|(flag, _)| arg_color(&args, flag, [0, 0, 0]))
+                .collect();
+            let mut ctrl = open_ctrl_or_exit();
             let mut touched = false;
-            for (flag, idx) in [("--ch1", 0usize), ("--ch2", 1), ("--twelvev", 2)] {
-                if let Some(c) = arg(&args, flag).as_deref().and_then(parse_color) {
-                    let out = controller::OUTPUTS[idx];
+            for ((_, idx), c) in [("--ch1", 0usize), ("--ch2", 1), ("--twelvev", 2)]
+                .iter()
+                .zip(colors_set.iter())
+            {
+                {
+                    let c = *c;
+                    let out = controller::OUTPUTS[*idx];
                     let n = if out.single_color { 1 } else { leds.min(out.leds) };
                     if let Err(e) = ctrl.write_leds(&out, &solid(n, c)) {
                         eprintln!(
@@ -393,7 +440,7 @@ fn main() {
             let from: usize = arg_num(&args, "--from", 0usize);
             let count: usize = arg_num(&args, "--count", 48usize);
             let step: u64 = arg_num(&args, "--step-ms", 200u64);
-            let color = arg(&args, "--rgb").as_deref().and_then(parse_color).unwrap_or([0, 255, 0]);
+            let color = arg_color(&args, "--rgb", [0, 255, 0]);
             if ch == 0 || ch > 2 {
                 eprintln!("{}", i18n::tr("[err] --ch 只能是 1 或 2"));
                 std::process::exit(2);
@@ -464,8 +511,18 @@ fn main() {
                 let f = (t * std::f32::consts::PI / 3.0).sin() * 0.5 + 0.5;
                 let c = [(255.0 * f) as u8, (255.0 * (1.0 - f)) as u8, 0];
                 let t0 = Instant::now();
-                ctrl.write_leds(&controller::ARGB1, &solid(128, c)).ok();
-                ctrl.write_leds(&controller::ARGB2, &solid(128, c)).ok();
+                for out in [&controller::ARGB1, &controller::ARGB2] {
+                    if let Err(e) = ctrl.write_leds(out, &solid(128, c)) {
+                        eprintln!(
+                            "{}",
+                            i18n::trf(
+                                "[err] 写入 {} 失败（Win32 {}）",
+                                &[&i18n::tr(out.name), &e]
+                            )
+                        );
+                        std::process::exit(3);
+                    }
+                }
                 worst = worst.max(t0.elapsed().as_secs_f32());
                 frames += 1;
                 let spent = t0.elapsed();
@@ -534,6 +591,31 @@ fn main() {
             );
         }
         "apply" => {
+            // Validate all explicit options before opening the controller.
+            let temps: Vec<(String, f32)> =
+                [("--cpu", "PECI_0 (CPU)"), ("--gpu", "gpu:0"), ("--disk", "nvme:0")]
+                    .iter()
+                    .filter(|(flag, _)| arg(&args, flag).is_some())
+                    .map(|(flag, key)| (key.to_string(), arg_num(&args, flag, 0.0f32)))
+                    .collect();
+            let duty = arg(&args, "--duty").map(|spec| {
+                let bad = || {
+                    eprintln!(
+                        "{}",
+                        i18n::trf(
+                            "[err] --duty 需要 通道:占空（如 0:45），得到的是 {}",
+                            &[&format!("{spec:?}")]
+                        )
+                    );
+                    std::process::exit(2);
+                };
+                let Some((ch, pct)) = spec.split_once(":") else { bad() };
+                let (Ok(ch), Ok(pct)) = (ch.parse::<usize>(), pct.parse::<f32>()) else { bad() };
+                if ch >= 7 {
+                    bad();
+                }
+                (ch, pct)
+            });
             let mut eng = match open_engine(force) {
                 Ok(e) => e,
                 Err(e) => {
@@ -545,20 +627,9 @@ fn main() {
             // keys must match the app's own key space: bare nct names for the
             // board sensors (see `Inputs::temps` doc), `gpu:0` / `nvme:i` for
             // the rest — an "nct:"-prefixed key never resolves to a sensor.
-            for (flag, key) in [("--cpu", "PECI_0 (CPU)"), ("--gpu", "gpu:0"), ("--disk", "nvme:0")] {
-                if let Some(v) = arg(&args, flag).and_then(|v| v.parse::<f32>().ok()) {
-                    inputs.temps.push((key.to_string(), v));
-                }
-            }
-            if let Some(spec) = arg(&args, "--duty") {
-                // form: "0:45" (channel:duty)
-                if let Some((ch, pct)) = spec.split_once(':') {
-                    if let (Ok(ch), Ok(pct)) = (ch.parse::<usize>(), pct.parse::<f32>()) {
-                        if ch < 7 {
-                            inputs.duty[ch] = Some(pct);
-                        }
-                    }
-                }
+            inputs.temps = temps;
+            if let Some((ch, pct)) = duty {
+                inputs.duty[ch] = Some(pct);
             }
             if args.iter().any(|a| a == "--gaming") {
                 inputs.profile = 1;
@@ -618,7 +689,7 @@ fn main() {
         "help" | "-h" | "--help" => {
             println!(
                 "{}",
-                i18n::tr("用法: rgb-tool <read|profile|set|walk|sweep|bench|apply|release> [选项]")
+                i18n::tr("用法: rgb-tool <init|read|profile|set|blocks|walk|sweep|bench|apply|release|help> [选项]")
             );
             println!("  set   --ch1 RRGGBB --ch2 RRGGBB [--twelvev RRGGBB] [--leds N]");
             println!("  walk  --ch 1|2 [--from 0] [--count 48] [--step-ms 200] [--rgb RRGGBB]");
@@ -694,17 +765,20 @@ mod tests {
     }
 
     #[test]
-    fn blocks_palette_falls_back_when_nothing_parses() {
-        // the old code kept an empty vec here and panicked on `block % 0`
-        assert_eq!(blocks_palette(Some("xyz")), vec![[255, 0, 0], [0, 255, 0], [0, 0, 255]]);
+    fn blocks_palette_defaults_only_when_the_flag_is_absent() {
         assert_eq!(blocks_palette(None), vec![[255, 0, 0], [0, 255, 0], [0, 0, 255]]);
-        assert_eq!(blocks_palette(Some("")), vec![[255, 0, 0], [0, 255, 0], [0, 0, 255]]);
+        assert_eq!(blocks_palette(Some("FF0000")), vec![[255, 0, 0]]);
+        assert_eq!(
+            blocks_palette(Some("FF0000,00FF00")),
+            vec![[255, 0, 0], [0, 255, 0]]
+        );
     }
 
     #[test]
-    fn blocks_palette_uses_whatever_parsed() {
-        assert_eq!(blocks_palette(Some("FF0000")), vec![[255, 0, 0]]);
-        // partially valid: keep the valid entries, they are enough to divide by
-        assert_eq!(blocks_palette(Some("FF0000,xyz,00FF00")), vec![[255, 0, 0], [0, 255, 0]]);
+    fn strict_parsers_resolve_valid_and_absent_options() {
+        assert_eq!(arg_color(&args(&["--rgb", "00FF00"]), "--rgb", [0, 255, 0]), [0, 255, 0]);
+        assert_eq!(arg_color(&args(&[]), "--rgb", [0, 255, 0]), [0, 255, 0]);
+        assert_eq!(arg_num(&args(&["--cpu", "50"]), "--cpu", 0.0f32), 50.0);
+        assert_eq!(arg_num(&args(&[]), "--cpu", 0.0f32), 0.0);
     }
 }

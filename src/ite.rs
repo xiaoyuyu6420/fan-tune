@@ -9,8 +9,6 @@
 //!
 //! NOT verified on real hardware.
 
-#![allow(dead_code)] // not wired into the UI yet; the interface is consumed by tests only
-
 use crate::driver::Driver;
 use crate::i18n;
 use crate::nct::{NctReading, PortIo, TempReading, FAN_COUNT};
@@ -129,7 +127,7 @@ fn lookup_chip(id: u16) -> Option<&'static IteChipSpec> {
 
 /// The BIOS state we overwrite the first time a channel is put in software
 /// mode; `restore_auto` writes it back verbatim.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, serde::Serialize, serde::Deserialize, Debug, PartialEq, Eq)]
 struct IteOriginal {
     /// FAN_PWM_CTRL_REG[index] as found (bit 7 = automatic).
     pwm_ctrl: u8,
@@ -137,6 +135,31 @@ struct IteOriginal {
     pwm_ctrl_ext: u8,
     /// FAN_MAIN_CTRL_REG (0x13) bit for this channel (index < 3 only).
     output_mode_enabled: bool,
+}
+
+/// The captured BIOS fan registers plus the boot they were captured in and the
+/// chip identity they belong to. Mirrors `nct::OriginalsFile`: ITE has no BIOS
+/// auto/manual bit restore on its own after a crash, so the sidecar is what
+/// lets the startup self-heal hand a software-mode channel back to the BIOS.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct OriginalsFile {
+    boot: u64,
+    /// Chip name + runtime base port, e.g. "IT8686E@0290".
+    chip: String,
+    orig: Vec<Option<IteOriginal>>,
+}
+
+/// Unix seconds of the last boot = now − uptime.
+fn boot_stamp() -> u64 {
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetTickCount64() -> u64;
+    }
+    let uptime = unsafe { GetTickCount64() } / 1000;
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs().saturating_sub(uptime))
+        .unwrap_or(0)
 }
 
 #[derive(Default)]
@@ -156,6 +179,11 @@ pub struct Ite<D: PortIo + Clone = Driver> {
     validate_selected: bool,
     /// Captured BIOS state per control channel. `Some` = a restore is pending.
     initial: std::sync::Mutex<[Option<IteOriginal>; MAX_FAN_HEADERS]>,
+    /// Sidecar path (`None` = next to the exe); per-instance so tests cannot
+    /// observe another's captured originals.
+    originals: Option<std::path::PathBuf>,
+    /// Sidecar loaded once per instance, like `nct::Nct::originals_loaded`.
+    originals_loaded: std::sync::Once,
     /// Serializes whole register transactions (bank select + index/data pairs).
     io: std::sync::Arc<std::sync::Mutex<()>>,
     slow: std::sync::Mutex<SlowCache>,
@@ -336,6 +364,8 @@ impl<D: PortIo + Clone + 'static> Ite<D> {
                 fans_disabled: [false; MAX_FAN_HEADERS],
                 validate_selected: id != 0x8688,
                 initial: std::sync::Mutex::new(std::array::from_fn(|_| None)),
+                originals: None,
+                originals_loaded: std::sync::Once::new(),
                 io: std::sync::Arc::new(std::sync::Mutex::new(())),
                 slow: std::sync::Mutex::new(SlowCache::default()),
             };
@@ -614,6 +644,132 @@ impl<D: PortIo + Clone> Ite<D> {
         self.spec.name
     }
 
+    /// Chip identity recorded in the sidecar: name + runtime base port, so two
+    /// ITE chips on one board cannot swap each other's BIOS originals.
+    pub fn originals_identity(&self) -> String {
+        format!("{}@{:04X}", self.spec.name, self.port)
+    }
+
+    /// Where the captured BIOS originals live, next to the exe like the config.
+    fn originals_path(&self) -> std::path::PathBuf {
+        if let Some(p) = &self.originals {
+            return p.clone();
+        }
+        let name = format!("fan-tune-ite-originals-{}-{:04X}.json", self.spec.name, self.port);
+        std::env::current_exe()
+            .ok()
+            .and_then(|p| p.parent().map(|d| d.join(&name)))
+            .unwrap_or_else(|| std::path::PathBuf::from(name))
+    }
+
+    /// Fill empty cache slots from the sidecar once per instance (same contract
+    /// as `nct::Nct::load_originals`). A missing, stale, foreign or corrupt file
+    /// simply means "no originals known yet"; the first override captures live.
+    fn load_originals(&self) {
+        if self.originals_loaded.is_completed() {
+            return;
+        }
+        self.originals_loaded.call_once(|| {
+            let Ok(text) = std::fs::read_to_string(self.originals_path()) else {
+                return;
+            };
+            let Ok(saved) = serde_json::from_str::<OriginalsFile>(&text) else {
+                return;
+            };
+            if saved.boot != boot_stamp() || saved.chip != self.originals_identity() {
+                return;
+            }
+            let Ok(mut g) = self.initial.lock() else { return };
+            for (i, e) in saved.orig.into_iter().enumerate().take(MAX_FAN_HEADERS) {
+                if i < g.len() && g[i].is_none() {
+                    g[i] = e;
+                }
+            }
+        });
+    }
+
+    /// Hand the channel back to BIOS control by writing back the registers
+    /// captured before our first override. Same helper as the main path, but
+    /// without holding `self.initial` (the caller holds it) and with the
+    /// sidecar kept in sync.
+    fn restore_original(&self, index: usize, original: IteOriginal) -> bool {
+        let mut fan_main_ctrl = 0u8;
+        if index < 3 {
+            let Some(v) = self.read_reg(FAN_MAIN_CTRL_REG) else {
+                return false;
+            };
+            fan_main_ctrl = v;
+        }
+
+        if self.write_reg(self.spec.pwm_ctrl[index], original.pwm_ctrl).is_err() {
+            return false;
+        }
+
+        if index < 3 {
+            let is_enabled = (fan_main_ctrl & (1 << index)) != 0;
+            if is_enabled != original.output_mode_enabled
+                && self
+                    .write_reg(FAN_MAIN_CTRL_REG, fan_main_ctrl ^ (1 << index))
+                    .is_err()
+            {
+                return false;
+            }
+        }
+
+        if self.spec.has_ext_reg
+            && self
+                .write_reg(FAN_PWM_CTRL_EXT_REG[index], original.pwm_ctrl_ext)
+                .is_err()
+        {
+            return false;
+        }
+        true
+    }
+
+    /// Startup self-heal: hand back every channel with a persisted original.
+    /// A crash while a channel was in software mode used to leave it stuck
+    /// there forever on ITE (no BIOS-side restore trigger); the sidecar lets
+    /// the next process finish the hand-back. Called with `self.io` free.
+    pub fn restore_pending(&self) -> usize {
+        self.load_originals();
+        let _io = self.io.lock().unwrap_or_else(|e| e.into_inner());
+        // Sleep/hibernation drops the bank state on IT8655E/IT8665E: every
+        // transaction pass starts from bank 0, reads and writes alike
+        // (IT87XX.Update() does the same before each read pass). A failed
+        // select leaves the originals untouched for the next attempt.
+        if self.spec.requires_bank_select && self.select_bank(0).is_err() {
+            return 0;
+        }
+        let mut g = self.initial.lock().unwrap_or_else(|e| e.into_inner());
+        let mut healed = 0;
+        let mut persisted = false;
+        for (i, slot) in g.iter_mut().enumerate().take(self.spec.controls) {
+            if let Some(original) = *slot {
+                if self.restore_original(i, original) {
+                    *slot = None;
+                    healed += 1;
+                    persisted = true;
+                }
+            }
+        }
+        if persisted {
+            let snapshot = *g;
+            self.persist_originals(&snapshot);
+        }
+        healed
+    }
+
+    fn persist_originals(&self, g: &[Option<IteOriginal>; MAX_FAN_HEADERS]) {
+        let file = OriginalsFile {
+            boot: boot_stamp(),
+            chip: self.originals_identity(),
+            orig: g.to_vec(),
+        };
+        if let Ok(text) = serde_json::to_string(&file) {
+            write_originals_atomic(&self.originals_path(), &text);
+        }
+    }
+
     pub fn base_port(&self) -> u16 {
         self.port
     }
@@ -635,9 +791,22 @@ impl<D: PortIo + Clone> Ite<D> {
                 &[&index, &i18n::tr(self.spec.name), &self.spec.controls],
             ));
         }
+        if !pct.is_finite() {
+            return Err(i18n::trf("非法的风扇占空比：{}", &[&pct.to_string()]));
+        }
         let duty = ((pct.clamp(0.0, 100.0) / 100.0) * 255.0).round() as u8;
 
+        // Sidecar IO before the io lock: loaded once per instance, never inside
+        // the lock that serializes register transactions.
+        self.load_originals();
         let _io = self.io.lock().unwrap_or_else(|e| e.into_inner());
+        // Sleep/hibernation drops the bank state on IT8655E/IT8665E: the
+        // capture below must read — and the write land on — bank 0's registers
+        // (IT87XX.Update() does the same before each read pass). A failed
+        // select is a refused transaction: Err, like any failed write.
+        if self.spec.requires_bank_select {
+            self.select_bank(0)?;
+        }
         let mut org = self.initial.lock().unwrap_or_else(|e| e.into_inner());
 
         // LHM SetControl: index < 3 needs FAN_MAIN_CTRL_REG when the original
@@ -670,6 +839,8 @@ impl<D: PortIo + Clone> Ite<D> {
                 pwm_ctrl_ext: ext_control,
                 output_mode_enabled: index < 3 && (fan_main_ctrl & (1 << index)) != 0,
             });
+            let snapshot = *org;
+            self.persist_originals(&snapshot);
         }
         let original = org[index].expect("just saved");
 
@@ -701,45 +872,39 @@ impl<D: PortIo + Clone> Ite<D> {
         if index >= self.spec.controls {
             return false;
         }
+        self.load_originals();
         let _io = self.io.lock().unwrap_or_else(|e| e.into_inner());
+        // Same bank-0 rule as every other transaction pass: restoring into a
+        // dirty bank would write the BIOS's bytes to the wrong bank. A failed
+        // select keeps the captured originals for the next attempt.
+        if self.spec.requires_bank_select && self.select_bank(0).is_err() {
+            return false;
+        }
         let mut org = self.initial.lock().unwrap_or_else(|e| e.into_inner());
         let Some(original) = org[index] else {
             return false;
         };
-
-        let mut fan_main_ctrl = 0u8;
-        if index < 3 {
-            let Some(v) = self.read_reg(FAN_MAIN_CTRL_REG) else {
-                return false;
-            };
-            fan_main_ctrl = v;
-        }
-
-        if self.write_reg(self.spec.pwm_ctrl[index], original.pwm_ctrl).is_err() {
-            return false;
-        }
-
-        if index < 3 {
-            let is_enabled = (fan_main_ctrl & (1 << index)) != 0;
-            if is_enabled != original.output_mode_enabled
-                && self
-                    .write_reg(FAN_MAIN_CTRL_REG, fan_main_ctrl ^ (1 << index))
-                    .is_err()
-            {
-                return false;
-            }
-        }
-
-        if self.spec.has_ext_reg
-            && self
-                .write_reg(FAN_PWM_CTRL_EXT_REG[index], original.pwm_ctrl_ext)
-                .is_err()
-        {
+        if !self.restore_original(index, original) {
             return false;
         }
 
         org[index] = None;
+        let snapshot = *org;
+        self.persist_originals(&snapshot);
         true
+    }
+}
+
+/// Write a sidecar file atomically: temp file next to the target, then a
+/// rename within the same directory. A plain write cut short by a crash or
+/// power loss used to leave a truncated JSON behind; the loader silently
+/// ignores that — and the next capture would then record our own software-mode
+/// registers as the "BIOS original", losing the real one for good. The worst
+/// case now is the previous complete file staying in place.
+fn write_originals_atomic(path: &std::path::Path, text: &str) {
+    let tmp = path.with_extension("json.tmp");
+    if std::fs::write(&tmp, text).is_ok() {
+        let _ = std::fs::rename(&tmp, path);
     }
 }
 
@@ -933,7 +1098,20 @@ mod tests {
     }
 
     fn detect_fake(fake: FakeIteEc) -> Result<Ite<FakeIteEc>, String> {
-        Ite::detect(fake)
+        let mut ite = Ite::detect(fake)?;
+        // Each test instance gets its own sidecar, so no test can observe
+        // another's captured originals.
+        let path = std::env::temp_dir().join(format!(
+            "fantune-ite-originals-{}-{}.json",
+            std::process::id(),
+            {
+                static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+                SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            }
+        ));
+        let _ = std::fs::remove_file(&path);
+        ite.originals = Some(path);
+        Ok(ite)
     }
 
     // ---------- detection ----------
@@ -1254,6 +1432,79 @@ mod tests {
         assert!(ite.set_duty_pct(0, 50.0).is_err());
         fake.fail_writes.store(false, Ordering::Relaxed);
         assert!(ite.set_duty_pct(99, 50.0).is_err());
+        for pct in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert!(ite.set_duty_pct(0, pct).is_err(), "{pct} must be refused");
+        }
+    }
+
+    /// The BIOS originals survive a process restart: a new instance reading
+    /// the sidecar hands the channel back to the BIOS on `restore_pending()`.
+    #[test]
+    fn persisted_originals_self_heal_after_restart() {
+        let fake = FakeIteEc::new(0x8686, 0x01, 0x2E);
+        let ite = detect_fake(fake.clone()).unwrap();
+        let path = ite.originals_path();
+        fake.set(0x15, 0x80);
+        fake.set(FAN_PWM_CTRL_EXT_REG[0], 0x40);
+        fake.set(FAN_MAIN_CTRL_REG, 0x00);
+        ite.set_duty_pct(0, 100.0).unwrap();
+        assert!(path.exists(), "capture wrote the sidecar");
+
+        // Simulate a crash: a fresh instance sees the software-mode chip and
+        // the persisted originals, and hands it back without a duty write.
+        let fake2 = FakeIteEc::new(0x8686, 0x01, 0x2E);
+        fake2.set(0x15, fake.get(0x15));
+        fake2.set(FAN_PWM_CTRL_EXT_REG[0], fake.get(FAN_PWM_CTRL_EXT_REG[0]));
+        fake2.set(FAN_MAIN_CTRL_REG, fake.get(FAN_MAIN_CTRL_REG));
+        let mut ite2 = detect_fake(fake2.clone()).unwrap();
+        ite2.originals = Some(path.clone());
+        assert_eq!(ite2.restore_pending(), 1, "one channel handed back");
+        assert_eq!(fake2.get(0x15), 0x80);
+        assert_eq!(fake2.get(FAN_PWM_CTRL_EXT_REG[0]), 0x40);
+        assert_eq!(fake2.get(FAN_MAIN_CTRL_REG), 0x00);
+        assert_eq!(ite2.restore_pending(), 0, "nothing left to restore");
+        let saved: OriginalsFile =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(saved.chip, ite2.originals_identity());
+        assert_eq!(saved.orig[0], None);
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(ite.originals_path());
+    }
+
+    /// A sidecar from another chip or another boot must never be applied.
+    #[test]
+    fn foreign_or_stale_ite_sidecar_is_ignored() {
+        let fake = FakeIteEc::new(0x8686, 0x01, 0x2E);
+        let ite = detect_fake(fake.clone()).unwrap();
+        let path = ite.originals_path();
+        fake.set(0x15, 0x80);
+        fake.set(FAN_PWM_CTRL_EXT_REG[0], 0x40);
+        fake.set(FAN_MAIN_CTRL_REG, 0x00);
+        let orig = IteOriginal {
+            pwm_ctrl: 0x55,
+            pwm_ctrl_ext: 0x77,
+            output_mode_enabled: false,
+        };
+        for (boot, chip) in [
+            (boot_stamp(), "IT8688E@0290".to_string()),
+            (boot_stamp().saturating_sub(3600), ite.originals_identity()),
+        ] {
+            std::fs::write(
+                &path,
+                serde_json::to_string(&OriginalsFile {
+                    boot,
+                    chip,
+                    orig: vec![Some(orig); MAX_FAN_HEADERS],
+                })
+                .unwrap(),
+            )
+            .unwrap();
+            let mut ite2 = detect_fake(fake.clone()).unwrap();
+            ite2.originals = Some(path.clone());
+            assert_eq!(ite2.restore_pending(), 0, "foreign/stale sidecar ignored");
+            assert_eq!(fake.get(0x15), 0x80);
+        }
+        let _ = std::fs::remove_file(&path);
     }
 
     // ---------- bank select ----------
@@ -1298,5 +1549,34 @@ mod tests {
         assert!(r.temps.is_empty());
         assert!(r.fans_rpm.iter().all(|x| x.is_none()));
         assert!(ite.read_temps().is_empty());
+    }
+
+    /// The write paths run on bank 0 too: the capture in SetControl and the
+    /// hand-back read and write bank-0 registers, so a bank left dirty by
+    /// sleep/hibernation must be re-selected first — otherwise the original
+    /// would be saved from (and restored into) the wrong bank.
+    #[test]
+    fn write_paths_select_bank0_for_it8665e() {
+        let fake = FakeIteEc::new(0x8665, 0x01, 0x2E);
+        let ite = detect_fake(fake.clone()).unwrap();
+        fake.set(BANK_REGISTER, 0x60); // dirty bank bits
+        fake.set(0x15, 0x80); // channel 0 automatic
+
+        ite.set_duty_pct(0, 50.0).unwrap();
+        assert_eq!(fake.get(BANK_REGISTER) & 0x60, 0, "bank 0 selected before the capture");
+        let bank_writes: Vec<(u8, u8)> = fake
+            .runtime_writes()
+            .into_iter()
+            .filter(|(r, _)| *r == BANK_REGISTER)
+            .collect();
+        assert!(!bank_writes.is_empty(), "SetControl must write the bank register");
+        assert_eq!(bank_writes[0].1 & 0x60, 0);
+
+        // The chip moved the bank again while the channel was ours: the
+        // hand-back must start from bank 0 as well.
+        fake.set(BANK_REGISTER, 0x40);
+        assert!(ite.restore_auto(0));
+        assert_eq!(fake.get(BANK_REGISTER) & 0x60, 0, "restore ran on bank 0");
+        assert_eq!(fake.get(0x15), 0x80, "the original byte landed in the right bank");
     }
 }

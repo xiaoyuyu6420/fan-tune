@@ -2,10 +2,11 @@
 //! the background daemon at startup and hands control back (daemon via the
 //! scheduled task) when it exits. One writer at a time.
 //!
-//! Design language: **RhinE** — Swiss grid, a monochrome palette carrying one
-//! accent colour, monospace type with wide-tracked uppercase micro labels,
-//! 1 px hairlines, zero corner radius, no shadows. Tokens and the hand-drawn
-//! primitives live in [`theme`].
+//! Design language: **THERMAL CORE v2** — a single measurable, operable
+//! heat/flow instrument driven by real hardware telemetry, with one pure-white
+//! anchor, 4 surface levels, 1 px hairlines, zero radius and no shadows.
+//! Tokens and hand-drawn primitives live in [`theme`]; the interactive core
+//! and its WGSL/CPU shaders live in [`thermal_core`].
 
 use eframe::egui;
 use std::collections::VecDeque;
@@ -28,20 +29,34 @@ use std::sync::OnceLock;
 
 // ---------- palette ----------
 //
-// Colours are RhinE design tokens, read through these accessors rather than
-// baked in as constants: the active palette is switchable at runtime (the top
-// bar carries a scheme picker), so every colour has to be looked up per frame.
-// See `theme` for the token tables.
+// Colours are CORE_DARK invariant tokens, read through these accessors rather
+// than baked in as constants. See `theme` for the token values.
 mod theme;
+mod thermal_core;
+
+#[inline]
+/// Resolve the CPU temperature for display, alerts and history. On Nuvoton
+/// boards the SuperIO exposes a PECI mirror (`PECI_0 (CPU)` in `temps`); on
+/// the ITE family there is no PECI register at all and the real CPU temperature
+/// comes from the MSRs (`Tctl` on AMD, `LPn` on Intel) in `core_temps`.
+/// Without this fallback the panel showed "—" and "未检测到 PECI 温度源"
+/// even while `doctor` read Tctl 69 °C, and the CPU-overheat banner never fired.
+fn cpu_temperature(temps: &[(String, f32)], core_temps: &[(String, f32)]) -> Option<f32> {
+    temps
+        .iter()
+        .find(|(n, _)| n.contains("PECI"))
+        .or_else(|| core_temps.first())
+        .map(|(_, t)| *t)
+}
 
 #[inline]
 /// Over-temperature warnings for the banner. Extracted because the same two
 /// thresholds also decide the light controller's `alert` input — two copies
 /// would drift, and "the fans are blowing but the banner says nothing" is
 /// exactly the kind of disagreement that costs an afternoon.
-fn build_alerts(temps: &[(String, f32)], nvme: &[(usize, f32)]) -> Vec<String> {
+fn build_alerts(temps: &[(String, f32)], core_temps: &[(String, f32)], nvme: &[(usize, f32)]) -> Vec<String> {
     let mut out = Vec::new();
-    if let Some(t) = temps.iter().find(|(n, _)| n.contains("PECI")).map(|(_, t)| *t) {
+    if let Some(t) = cpu_temperature(temps, core_temps) {
         if t >= ALERT_CPU_C {
             out.push(i18n::trf("CPU {}°C 过热", &[&format!("{t:.0}")]));
         }
@@ -56,8 +71,8 @@ fn build_alerts(temps: &[(String, f32)], nvme: &[(usize, f32)]) -> Vec<String> {
 
 /// True when any alert condition holds — the light controller reads the same
 /// rule as the banner, by construction rather than by copy.
-fn any_alert(temps: &[(String, f32)], nvme: &[(usize, f32)]) -> bool {
-    !build_alerts(temps, nvme).is_empty()
+fn any_alert(temps: &[(String, f32)], core_temps: &[(String, f32)], nvme: &[(usize, f32)]) -> bool {
+    !build_alerts(temps, core_temps, nvme).is_empty()
 }
 
 /// Banner lines for the control pass's per-channel health. Write failures come
@@ -85,6 +100,7 @@ fn channel_status_alerts(safe_channels: [bool; FAN_COUNT], write_failing: [bool;
 /// Average duty across the channels that actually report one. Dividing by the
 /// full array length (the old formula) silently shrank the figure whenever a
 /// channel was `None` (not driven / no reading).
+#[allow(dead_code)]
 fn average_duty(pcts: &[Option<f32>]) -> Option<f32> {
     let (sum, n) = pcts
         .iter()
@@ -135,6 +151,7 @@ fn system_facts() -> &'static SystemFacts {
 /// Rated max draw of an unrated drive, matching `power.rs`'s typical value.
 /// `estimate_platform` treats 0 as a real 0 W rating, so an absent rating must
 /// be filled here rather than skipped (which would also shift the list).
+#[allow(dead_code)]
 const UNRATED_DRIVE_W: f32 = 3.0;
 
 /// Assemble the estimate inputs from live telemetry and SMBIOS facts. Pure:
@@ -142,6 +159,7 @@ const UNRATED_DRIVE_W: f32 = 3.0;
 /// key below comparable.
 /// RAM capacity for the estimate: live total when the OS reports one,
 /// otherwise the SMBIOS installed size.
+#[allow(dead_code)]
 fn estimate_ram_gb(facts: &SystemFacts, sys: &SysInfo) -> f32 {
     if sys.ram_total.is_finite() && sys.ram_total > 0.0 {
         sys.ram_total
@@ -150,6 +168,7 @@ fn estimate_ram_gb(facts: &SystemFacts, sys: &SysInfo) -> f32 {
     }
 }
 
+#[allow(dead_code)]
 fn estimate_inputs(
     facts: &SystemFacts,
     sys: &SysInfo,
@@ -201,6 +220,7 @@ struct PowerEstimateKey {
     is_laptop: bool,
 }
 
+#[allow(dead_code)]
 fn power_estimate_key(
     facts: &SystemFacts,
     sys: &SysInfo,
@@ -364,21 +384,6 @@ fn capability_rows(
     rows
 }
 
-fn panel() -> egui::Color32 {
-    theme::t().panel
-}
-#[inline]
-fn bg() -> egui::Color32 {
-    theme::t().bg
-}
-#[inline]
-fn card() -> egui::Color32 {
-    theme::t().case
-}
-#[inline]
-fn card_hover() -> egui::Color32 {
-    theme::t().case_hi
-}
 #[inline]
 fn text() -> egui::Color32 {
     theme::t().fg
@@ -390,6 +395,10 @@ fn text_dim() -> egui::Color32 {
 #[inline]
 fn accent() -> egui::Color32 {
     theme::t().accent
+}
+#[inline]
+fn silver() -> egui::Color32 {
+    theme::t().silver
 }
 #[inline]
 fn warn() -> egui::Color32 {
@@ -405,22 +414,10 @@ fn temp_color(t: f32) -> egui::Color32 {
     theme::t().temp_color(t)
 }
 
-fn lerp_color(a: egui::Color32, b: egui::Color32, f: f32) -> egui::Color32 {
-    let f = f.clamp(0.0, 1.0);
-    egui::Color32::from_rgb(
-        (a.r() as f32 + (b.r() as f32 - a.r() as f32) * f) as u8,
-        (a.g() as f32 + (b.g() as f32 - a.g() as f32) * f) as u8,
-        (a.b() as f32 + (b.b() as f32 - a.b() as f32) * f) as u8,
-    )
-}
 
 /// How many 2-second samples the left-panel history keeps (300 * 2s = 10 min).
 pub const HIST_CAP: usize = 300;
 
-/// Total wall time of the boot self-test sequence (overlay at the end of
-/// `update`): 0.15 s lead-in + 8 lines × 0.22 s typing + 0.9 s hold + 0.45 s
-/// fade.
-const BOOT_DUR: f32 = 3.4;
 /// CPU (PECI) temperature at or above which the banner warns.
 const ALERT_CPU_C: f32 = 85.0;
 /// Drive temperature at or above which the banner warns.
@@ -474,19 +471,6 @@ fn channel_display_name(c: &FanChannelConfig) -> String {
     }
 }
 
-/// Drive label for the UI: the model name (recognizable) when known, else the
-/// bare index. Full name kept on hover by the caller.
-fn drive_display_name(i: usize, model: &str) -> String {
-    if !model.is_empty() {
-        let mut short: String = model.chars().take(24).collect();
-        if model.chars().count() > 24 {
-            short.push('…');
-        }
-        i18n::trf("硬盘 {} · {}", &[&i, &short])
-    } else {
-        i18n::trf("硬盘 {}", &[&i])
-    }
-}
 
 #[derive(Default, Clone, Copy)]
 pub struct SysInfo {
@@ -589,12 +573,7 @@ fn sys_poller(shared: Arc<Mutex<Shared>>, driver: crate::driver::Driver, tel: Te
                 }
                 s.core_temps = cores;
                 // history: one point per 2s tick (CPU temp / hottest drive / max duty)
-                let cpu_t = s
-                    .reading
-                    .temps
-                    .iter()
-                    .find(|(n, _)| n.contains("PECI"))
-                    .map(|(_, t)| *t);
+                let cpu_t = cpu_temperature(&s.reading.temps, &s.core_temps);
                 let hot_nvme = snap
                     .drives
                     .iter()
@@ -637,6 +616,7 @@ fn sys_poller(shared: Arc<Mutex<Shared>>, driver: crate::driver::Driver, tel: Te
 /// The glyph slot at the left of a sensor row. The colour is carried by the
 /// variant so a row can go quiet (line_dim / mark) without the caller having to
 /// reason about which icon function wants which colour argument.
+#[allow(dead_code)]
 enum RowIcon {
     None,
     Temp(egui::Color32),
@@ -645,143 +625,27 @@ enum RowIcon {
     Fan { color: egui::Color32, spin: f32 },
 }
 
-/// One row of the sensor rail: a wide-tracked micro label on the left, its value
-/// pushed to the right edge in mono, and a hairline closing the row. The rule is
-/// deliberately faint — the table should read as a ruled sheet, not as a stack
-/// of list items.
-fn sensor_row(
-    ui: &mut egui::Ui,
-    name: &str,
-    value: &str,
-    color: egui::Color32,
-    icon: RowIcon,
-) -> egui::Response {
-    let tk = theme::t();
-    let inner = ui
-        .horizontal(|ui| {
-            ui.set_min_height(theme::space::ROW);
-            ui.set_min_width(ui.available_width());
-            let (slot, _) = ui.allocate_exact_size(
-                egui::vec2(16.0, theme::space::ROW),
-                egui::Sense::hover(),
-            );
-            let p = ui.painter();
-            let mid = |h: f32| slot.min + egui::vec2(1.0, (theme::space::ROW - h) * 0.5);
-            match icon {
-                RowIcon::None => {}
-                RowIcon::Temp(c) => draw_temp_icon(p, mid(11.0), 11.0, c),
-                RowIcon::Drive(c) => draw_drive_icon(p, mid(12.0) - egui::vec2(1.0, 0.0), 12.0, c),
-                RowIcon::Chip(c) => draw_chip_icon(p, mid(12.0), 12.0, c),
-                RowIcon::Fan { color, spin } => draw_fan_icon(p, slot.center(), 6.0, color, spin),
-            }
-            // The name gets whatever width the value column does not need, and
-            // truncates there: a full drive model string used to run straight
-            // under the right-aligned value.
-            let name_w = (ui.available_width() - 16.0 - 104.0).max(48.0);
-            ui.allocate_ui(egui::vec2(name_w, theme::space::ROW), |ui| {
-                ui.add(
-                    egui::Label::new(theme::micro(name, tk.muted))
-                        .wrap_mode(egui::TextWrapMode::Truncate),
-                );
-            });
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                // the value column truncates at the row edge: an unconstrained
-                // long value (OS build strings, drive stats) used to widen the
-                // whole row past the panel and push the centre stage 100+ pt
-                // to the right — the "black band". Full text on hover.
-                ui.add(
-                    egui::Label::new(theme::num(
-                        value,
-                        theme::size::LABEL,
-                        theme::Weight::Regular,
-                        color,
-                    ))
-                    .wrap_mode(egui::TextWrapMode::Truncate),
-                )
-                .on_hover_text(value);
-            });
-        });
-    let row = inner.response.rect;
-    theme::hline(
-        ui.painter(),
-        egui::Rangef::new(row.left(), row.right()),
-        row.bottom(),
-        tk.line_faint,
-    );
-    inner.response
-}
 
-/// Left-panel history sparkline (~100px): CPU temp, hottest drive temp and
-/// max duty over the last ~10 minutes. Hand-painted engineering plot: an inset
-/// well, hairline guides, mono tick labels and square end markers.
+/// Left-panel history: temperature band (80 px) + duty band (36 px) sharing
+/// one X axis, plus an independent power sparkline (26 px). The 2 s sampling
+/// cadence is labelled explicitly — these traces are never dressed up as
+/// high-frequency telemetry.
 fn draw_history(ui: &mut egui::Ui, hist: &VecDeque<HistPoint>) {
     let tk = theme::t();
-    let legend = |ui: &mut egui::Ui, color: egui::Color32, text: &str| {
-        let (r, _) = ui.allocate_exact_size(egui::vec2(8.0, 8.0), egui::Sense::hover());
-        ui.painter().rect_filled(r, egui::Rounding::ZERO, color);
-        ui.label(theme::micro(text, tk.mark));
-    };
+    let sample_note = i18n::tr("2s 采样 · 近 10 分钟");
     ui.horizontal(|ui| {
         ui.label(theme::micro(i18n::tr("历史"), tk.muted));
-        legend(ui, accent(), "CPU");
-        legend(ui, tk.fg_soft, i18n::tr("最热硬盘"));
-        legend(ui, tk.mark, i18n::tr("最大占空"));
-    });
-    let has_power = hist.iter().any(|hp| hp.cpu_w.is_some() || hp.gpu_w.is_some());
-    if has_power {
-        // Power lives on its own scale (watts, not °C/%), so it gets its own
-        // legend row rather than pretending to share the temperature axis.
-        ui.horizontal(|ui| {
-            legend(ui, tk.power_color(), i18n::tr("CPU 功耗"));
-            legend(ui, tk.gpu_power_color(), i18n::tr("GPU 功耗"));
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            ui.label(theme::micro(sample_note, tk.mark));
         });
-    }
-    // spread statistics — min..max per series in the legend row, so the
-    // chart can be read without tracing it
-    let spread = |pick: &dyn Fn(&HistPoint) -> Option<f32>| -> Option<(f32, f32)> {
-        let mut lo = f32::MAX;
-        let mut hi = f32::MIN;
-        for hp in hist {
-            if let Some(v) = pick(hp) {
-                lo = lo.min(v);
-                hi = hi.max(v);
-            }
-        }
-        (lo <= hi).then_some((lo, hi))
-    };
-    if let Some((lo, hi)) = spread(&|hp| hp.cpu) {
-        ui.label(theme::micro(
-            &i18n::trf("CPU {}–{}°", &[&format!("{lo:.0}"), &format!("{hi:.0}")]),
-            tk.line_dim,
-        ));
-    }
-    if let Some((lo, hi)) = spread(&|hp| hp.nvme) {
-        ui.label(theme::micro(
-            &i18n::trf("盘 {}–{}°", &[&format!("{lo:.0}"), &format!("{hi:.0}")]),
-            tk.line_dim,
-        ));
-    }
-    if let Some((lo, hi)) = spread(&|hp| hp.cpu_w.or(hp.gpu_w)) {
-        ui.label(theme::micro(
-            &i18n::trf("功 {}–{}W", &[&format!("{lo:.0}"), &format!("{hi:.0}")]),
-            tk.line_dim,
-        ));
-    }
-    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-        ui.add_space(theme::space::HALF);
-        ui.label(theme::micro(i18n::tr("近 10 分钟"), tk.line_dim));
     });
-    let (rect, _) = ui.allocate_exact_size(
-        egui::vec2(ui.available_width(), 100.0),
-        egui::Sense::hover(),
-    );
-    let p = ui.painter();
-    p.rect_filled(rect, egui::Rounding::ZERO, tk.well);
-    theme::box_line(p, rect, tk.hair);
     let n = hist.len();
     if n < 2 {
-        p.text(
-            rect.center(),
+        let (r, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 142.0), egui::Sense::hover());
+        ui.painter().rect_filled(r, egui::Rounding::ZERO, tk.well);
+        theme::box_line(ui.painter(), r, tk.hair);
+        ui.painter().text(
+            r.center(),
             egui::Align2::CENTER_CENTER,
             i18n::tr("采集中..."),
             theme::Weight::Regular.font(theme::size::LABEL),
@@ -789,103 +653,123 @@ fn draw_history(ui: &mut egui::Ui, hist: &VecDeque<HistPoint>) {
         );
         return;
     }
-    let inner = rect.shrink(4.0);
-    let x_at = |k: usize| inner.left() + (k as f32 / (n - 1) as f32) * inner.width();
-    let y_temp = |t: f32| inner.bottom() - ((t - 20.0) / 80.0).clamp(0.0, 1.0) * inner.height();
-    let y_duty = |d: f32| inner.bottom() - (d / 100.0).clamp(0.0, 1.0) * inner.height();
-    let p_max = hist
-        .iter()
-        .flat_map(|hp| [hp.cpu_w, hp.gpu_w].into_iter().flatten())
-        .fold(0.0f32, f32::max);
-    let p_scale = if p_max > 0.0 {
-        ((p_max / 50.0).ceil() * 50.0).max(50.0)
-    } else {
-        0.0
-    };
-    let y_power = |w: f32| inner.bottom() - (w / p_scale.max(1.0)).clamp(0.0, 1.0) * inner.height();
-    // guide lines, one per scale: 50°C on the temp mapping, 50% on the duty
-    // mapping (they sit at slightly different heights — by design)
-    theme::hline(p, egui::Rangef::new(inner.left(), inner.right()), y_temp(50.0), tk.line_faint);
-    theme::hline(p, egui::Rangef::new(inner.left(), inner.right()), y_duty(50.0), tk.line_faint);
-    let tick = theme::Weight::Regular.font(theme::size::MICRO);
-    let tick_font = tick.clone();
-    p.text(
-        egui::pos2(inner.left() + 3.0, y_temp(50.0) - 2.0),
-        egui::Align2::LEFT_BOTTOM,
-        "50°",
-        tick.clone(),
-        tk.mark,
+    let w = ui.available_width();
+    let temp_h = 80.0;
+    let duty_h = 36.0;
+    let power_h = 26.0;
+    let gap = 4.0;
+    let x_at = |k: usize| k as f32 / (n - 1) as f32;
+
+    // shared frame for the two bands
+    let (bands, _) = ui.allocate_exact_size(egui::vec2(w, temp_h + duty_h + gap), egui::Sense::hover());
+    let p = ui.painter();
+    let temp_rect = egui::Rect::from_min_size(bands.left_top(), egui::vec2(w, temp_h));
+    let duty_rect = egui::Rect::from_min_size(
+        egui::pos2(bands.left(), bands.top() + temp_h + gap),
+        egui::vec2(w, duty_h),
     );
-    p.text(
-        egui::pos2(inner.left() + 3.0, y_duty(50.0) - 2.0),
-        egui::Align2::LEFT_BOTTOM,
-        "50%",
-        tick,
-        tk.mark,
-    );
+    p.rect_filled(bands, egui::Rounding::ZERO, tk.well);
+    theme::box_line(p, bands, tk.hair);
+    theme::hline(p, egui::Rangef::new(bands.left(), bands.right()),
+                 temp_rect.bottom() + gap * 0.5, tk.hair);
+    let it = temp_rect.shrink(4.0);
+    let id = duty_rect.shrink(4.0);
+    let y_temp = |t: f32| it.bottom() - ((t - 20.0) / 80.0).clamp(0.0, 1.0) * it.height();
+    let y_duty = |d: f32| id.bottom() - (d / 100.0).clamp(0.0, 1.0) * id.height();
+
+    // 60°C guide on the temperature band, 50% guide on the duty band (same X)
+    theme::hline(p, egui::Rangef::new(it.left(), it.right()), y_temp(60.0), tk.line_faint);
+    theme::hline(p, egui::Rangef::new(id.left(), id.right()), y_duty(50.0), tk.line_faint);
+    let tick_font = theme::Weight::Regular.font(theme::size::MICRO);
+    p.text(egui::pos2(it.left() + 3.0, y_temp(60.0) - 2.0),
+           egui::Align2::LEFT_BOTTOM, "60°", tick_font.clone(), tk.mark);
+    p.text(egui::pos2(id.left() + 3.0, y_duty(50.0) - 2.0),
+           egui::Align2::LEFT_BOTTOM, "50%", tick_font.clone(), tk.mark);
+
     let series = |pick: &dyn Fn(&HistPoint) -> Option<f32>,
                   y: &dyn Fn(f32) -> f32,
-                  color: egui::Color32| {
+                  color: egui::Color32,
+                  inner: egui::Rect,
+                  width: f32| {
         let mut seg: Vec<egui::Pos2> = Vec::new();
         let flush = |seg: &mut Vec<egui::Pos2>| {
             if seg.len() >= 2 {
-                p.add(egui::Shape::line(seg.clone(), egui::Stroke::new(1.5_f32, color)));
+                p.add(egui::Shape::line(seg.clone(), egui::Stroke::new(width, color)));
             }
             seg.clear();
         };
         for (k, hp) in hist.iter().enumerate() {
             match pick(hp) {
-                Some(v) => seg.push(egui::pos2(x_at(k), y(v))),
+                Some(v) => seg.push(egui::pos2(inner.left() + x_at(k) * inner.width(), y(v))),
                 None => flush(&mut seg),
             }
         }
         flush(&mut seg);
-        // live square on the newest sample — the "now" end of the line
         if let Some(hp) = hist.back() {
             if let Some(v) = pick(hp) {
-                let c = egui::pos2(x_at(n - 1), y(v));
+                let c = egui::pos2(inner.left() + inner.width(), y(v));
                 p.rect_filled(
-                    egui::Rect::from_center_size(c, egui::Vec2::splat(5.0)),
+                    egui::Rect::from_center_size(c, egui::Vec2::splat(4.0)),
                     egui::Rounding::ZERO,
                     color,
                 );
             }
         }
     };
-    if p_scale > 0.0 {
-        series(&|hp| hp.gpu_w, &y_power, tk.gpu_power_color());
-        series(&|hp| hp.cpu_w, &y_power, tk.power_color());
-    }
-    series(&|hp| Some(hp.duty), &y_duty, tk.mark);
-    series(&|hp| hp.nvme, &y_temp, tk.fg_soft);
-    series(&|hp| hp.cpu, &y_temp, accent());
-    // now-values at the line ends: the chart's right edge is its readout
-    if let Some(hp) = hist.back() {
+
+    // CPU temperature area gradient: trapezoid mesh, top alpha 32 → bottom 0.
+    let mut cpu_pts: Vec<egui::Pos2> = Vec::new();
+    for (k, hp) in hist.iter().enumerate() {
         if let Some(v) = hp.cpu {
-            p.text(
-                egui::pos2(inner.right() + 2.0, y_temp(v)),
-                egui::Align2::RIGHT_CENTER,
-                format!("{v:.0}°"),
-                tick_font.clone(),
-                accent(),
-            );
+            cpu_pts.push(egui::pos2(it.left() + x_at(k) * it.width(), y_temp(v)));
         }
-        if let Some(v) = hp.nvme {
-            p.text(
-                egui::pos2(inner.right() + 2.0, y_temp(v) - 11.0),
-                egui::Align2::RIGHT_CENTER,
-                format!("{v:.0}°"),
-                tick_font.clone(),
-                tk.fg_soft,
-            );
+    }
+    if cpu_pts.len() >= 2 {
+        let mut mesh = egui::Mesh::with_texture(egui::TextureId::default());
+        let top = egui::Color32::from_rgba_unmultiplied(tk.accent.r(), tk.accent.g(), tk.accent.b(), 32);
+        let bottom = egui::Color32::from_rgba_unmultiplied(tk.accent.r(), tk.accent.g(), tk.accent.b(), 0);
+        for pair in cpu_pts.windows(2) {
+            let a = mesh.vertices.len() as u32;
+            mesh.colored_vertex(pair[0], top);
+            mesh.colored_vertex(pair[1], top);
+            mesh.colored_vertex(egui::pos2(pair[0].x, it.bottom()), bottom);
+            mesh.colored_vertex(egui::pos2(pair[1].x, it.bottom()), bottom);
+            mesh.add_triangle(a, a + 1, a + 2);
+            mesh.add_triangle(a + 1, a + 3, a + 2);
         }
-        p.text(
-            egui::pos2(inner.right() + 2.0, y_duty(hp.duty)),
-            egui::Align2::RIGHT_CENTER,
-            format!("{:.0}%", hp.duty),
-            tick_font.clone(),
-            tk.mark,
-        );
+        p.add(egui::Shape::mesh(mesh));
+    }
+
+    series(&|hp| hp.nvme, &y_temp, tk.fg_soft, it, 1.0);
+    series(&|hp| hp.cpu, &y_temp, tk.accent, it, 1.5);
+    series(&|hp| Some(hp.duty), &y_duty, tk.silver.gamma_multiply(0.75), id, 1.2);
+
+    // legend / live values inside each band
+    p.text(egui::pos2(it.right() - 4.0, it.top() + 3.0),
+           egui::Align2::RIGHT_TOP, i18n::tr("CPU / 硬盘"), tick_font.clone(), tk.muted);
+    p.text(egui::pos2(id.right() - 4.0, id.top() + 2.0),
+           egui::Align2::RIGHT_TOP, i18n::tr("占空"), tick_font.clone(), tk.muted);
+
+    // independent power sparkline (26 px)
+    let has_power = hist.iter().any(|hp| hp.cpu_w.is_some() || hp.gpu_w.is_some());
+    if has_power {
+        ui.add_space(theme::space::HALF);
+        let (pr, _) = ui.allocate_exact_size(egui::vec2(w, power_h), egui::Sense::hover());
+        let pp = ui.painter();
+        pp.rect_filled(pr, egui::Rounding::ZERO, tk.well);
+        theme::box_line(pp, pr, tk.hair);
+        let ip = pr.shrink(3.0);
+        let p_max = hist
+            .iter()
+            .flat_map(|hp| [hp.cpu_w, hp.gpu_w].into_iter().flatten())
+            .fold(0.0f32, f32::max);
+        let p_scale = ((p_max / 50.0).ceil() * 50.0).max(50.0);
+        let cpu_w: Vec<f32> = hist.iter().map(|hp| hp.cpu_w.unwrap_or(0.0)).collect();
+        let gpu_w: Vec<f32> = hist.iter().map(|hp| hp.gpu_w.unwrap_or(0.0)).collect();
+        theme::spark(pp, ip, &gpu_w, 0.0, p_scale, tk.gpu_power_color());
+        theme::spark(pp, ip, &cpu_w, 0.0, p_scale, tk.power_color());
+        pp.text(egui::pos2(ip.right() - 2.0, ip.top()),
+                egui::Align2::RIGHT_TOP, i18n::tr("功耗 W"), tick_font, tk.muted);
     }
 }
 
@@ -981,29 +865,212 @@ fn release_singleton(h: *mut core::ffi::c_void) {
     }
 }
 
+/// Locate the GUI's top-level window without depending on its title: the title
+/// changes with the active language, so a second launch under a different
+/// language (or one made while the first instance was in Chinese) could not
+/// find the running window. `pid != 0` restricts the search to that process's
+/// top-level windows with a title and takes the first visible one (finding our
+/// own window). `pid == 0` searches *every* process — that is the second-launch
+/// path, where the already-running instance by definition lives in another
+/// process and a current-pid filter could never see it — and matches on the
+/// owner's executable image instead, also accepting a tray-hidden window (it
+/// still carries its title) so the panel can be raised out of the tray.
+fn find_gui_window(pid: u32) -> *mut core::ffi::c_void {
+    type Hwnd = *mut core::ffi::c_void;
+    #[link(name = "user32")]
+    extern "system" {
+        fn EnumWindows(cb: extern "system" fn(Hwnd, isize) -> i32, lparam: isize) -> i32;
+        fn GetWindowThreadProcessId(h: Hwnd, pid: *mut u32) -> u32;
+        fn GetClassNameW(h: Hwnd, buf: *mut u16, len: i32) -> i32;
+        fn IsWindowVisible(h: Hwnd) -> i32;
+        fn GetWindowRect(h: Hwnd, r: *mut Rect) -> i32;
+    }
+    #[repr(C)]
+    struct Rect {
+        left: i32,
+        top: i32,
+        right: i32,
+        bottom: i32,
+    }
+    /// The winit window class of the panel. Chosen over the window *title*
+    /// because every title API (`GetWindowTextLengthW`, `GetWindowTextW`) is a
+    /// `SendMessage` into the owning thread: on a tray-hidden panel that thread
+    /// is parked in the event loop and never pumps, so those calls block
+    /// forever — the tray click logged "showing panel" and then hung, which is
+    /// exactly the "click does nothing" bug. `GetClassNameW` reads the class
+    /// atom without sending a message, so it cannot block.
+    const PANEL_CLASS: &str = "Window Class";
+    /// Helper classes winit/wgpu/IME own. They are filtered by name rather
+    /// than by "has a title", for the same no-message reason.
+    const HELPER_CLASSES: [&str; 5] = [
+        "wgpu Device Class",
+        "ConsoleWindowClass",
+        "MSCTFIME UI",
+        "IME",
+        "tooltips_class32",
+    ];
+    struct Finder {
+        pid: u32,
+        exe: String,
+        found: Hwnd,
+        best_score: i64,
+    }
+    extern "system" fn visit(h: Hwnd, lparam: isize) -> i32 {
+        let f = unsafe { &mut *(lparam as *mut Finder) };
+        let mut pid = 0u32;
+        unsafe { GetWindowThreadProcessId(h, &mut pid) };
+        if f.pid != 0 && pid != f.pid {
+            return 1;
+        }
+        if f.pid == 0 && !owner_runs_same_exe(pid, &f.exe) {
+            return 1;
+        }
+        let mut buf = [0u16; 64];
+        let n = unsafe { GetClassNameW(h, buf.as_mut_ptr(), buf.len() as i32) };
+        let n = (n.max(0) as usize).min(buf.len());
+        let class = String::from_utf16_lossy(&buf[..n]);
+        if class == PANEL_CLASS {
+            // the winit top-level window; rank by visibility then area in case
+            // an old attempt's window is still alive
+            let mut r = Rect { left: 0, top: 0, right: 0, bottom: 0 };
+            let area = if unsafe { GetWindowRect(h, &mut r) } != 0 {
+                ((r.right - r.left).max(0) as i64) * ((r.bottom - r.top).max(0) as i64)
+            } else {
+                0
+            };
+            let visible = unsafe { IsWindowVisible(h) } != 0;
+            let score = if visible { 1_000_000_000_000i64 } else { 0 } + area;
+            if score > f.best_score {
+                f.best_score = score;
+                f.found = h;
+            }
+            return 1;
+        }
+        if HELPER_CLASSES.iter().any(|c| class.starts_with(c)) {
+            return 1;
+        }
+        // Any other class: accept only when it is large and not a helper — a
+        // future winit class rename must not strand the panel again.
+        let mut r = Rect { left: 0, top: 0, right: 0, bottom: 0 };
+        if unsafe { GetWindowRect(h, &mut r) } == 0 {
+            return 1;
+        }
+        let area = ((r.right - r.left).max(0) as i64) * ((r.bottom - r.top).max(0) as i64);
+        if area < 200_000 {
+            return 1;
+        }
+        let visible = unsafe { IsWindowVisible(h) } != 0;
+        let score = if visible { 1_000_000_000_000i64 } else { 0 } + area;
+        if score > f.best_score {
+            f.best_score = score;
+            f.found = h;
+        }
+        1
+    }
+    let exe = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
+        .unwrap_or_default();
+    let mut f = Finder { pid, exe, found: std::ptr::null_mut(), best_score: -1 };
+    unsafe { EnumWindows(visit, &mut f as *mut Finder as isize) };
+    f.found
+}
+
+/// True when the process `pid` runs the same executable image as us, compared
+/// by file name (case-insensitive — install dirs differ, the binary does not).
+/// The cross-process counterpart of the pid filter: the second launch has no
+/// windows of its own, so "which process" can only be answered by "which image".
+fn owner_runs_same_exe(pid: u32, own: &str) -> bool {
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn OpenProcess(access: u32, inherit: i32, pid: u32) -> *mut core::ffi::c_void;
+        fn QueryFullProcessImageNameW(
+            h: *mut core::ffi::c_void,
+            flags: u32,
+            buf: *mut u16,
+            len: *mut u32,
+        ) -> i32;
+        fn CloseHandle(h: *mut core::ffi::c_void) -> i32;
+    }
+    const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+    if own.is_empty() {
+        return false;
+    }
+    let mut buf = [0u16; 1024];
+    let mut len = buf.len() as u32;
+    let ok = unsafe {
+        let p = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if p.is_null() {
+            false
+        } else {
+            let ok = QueryFullProcessImageNameW(p, 0, buf.as_mut_ptr(), &mut len) != 0;
+            CloseHandle(p);
+            ok
+        }
+    };
+    if !ok {
+        return false;
+    }
+    let n = (len as usize).min(buf.len());
+    let path = String::from_utf16_lossy(&buf[..n]);
+    path.rsplit(['\\', '/'])
+        .next()
+        .is_some_and(|name| name.eq_ignore_ascii_case(own))
+}
+
+/// Show + focus a window handle through win32 directly.
+fn show_and_focus(h: *mut core::ffi::c_void) {
+    #[link(name = "user32")]
+    extern "system" {
+        fn SetWindowPos(
+            h: *mut core::ffi::c_void,
+            after: *mut core::ffi::c_void,
+            x: i32,
+            y: i32,
+            cx: i32,
+            cy: i32,
+            flags: u32,
+        ) -> i32;
+        fn SetForegroundWindow(h: *mut core::ffi::c_void) -> i32;
+    }
+    // SetWindowPos with SWP_SHOWWINDOW instead of ShowWindow: ShowWindow
+    // sends WM_SHOWWINDOW synchronously to the window's thread, and the tray
+    // path runs on the watcher thread while the UI thread is parked in the
+    // event loop — a synchronous cross-thread send there deadlocks (observed:
+    // the watcher thread never returned from the tray click). SetWindowPos
+    // only queues the show, so it returns immediately.
+    const SWP_NOSIZE: u32 = 0x0001;
+    const SWP_NOMOVE: u32 = 0x0002;
+    const SWP_NOZORDER: u32 = 0x0004;
+    const SWP_SHOWWINDOW: u32 = 0x0040;
+    const SWP_NOACTIVATE: u32 = 0x0010;
+    const HWND_TOP: isize = 0;
+    unsafe {
+        // show first (unactivated, so no focus war with the tray), then raise
+        SetWindowPos(
+            h,
+            HWND_TOP as *mut core::ffi::c_void,
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_SHOWWINDOW | SWP_NOACTIVATE,
+        );
+        SetForegroundWindow(h);
+    }
+}
+
 /// Bring the already-running instance's window to the front — called when a
 /// second launch finds the singleton taken (double-clicking the exe while the
 /// tray instance runs should open the panel, not dead-end on a message box).
 fn focus_existing_window() -> bool {
-    #[link(name = "user32")]
-    extern "system" {
-        fn FindWindowW(class: *const u16, title: *const u16) -> *mut core::ffi::c_void;
-        fn ShowWindow(h: *mut core::ffi::c_void, cmd: i32) -> i32;
-        fn SetForegroundWindow(h: *mut core::ffi::c_void) -> i32;
+    // pid 0 = any process: the running instance is not this process
+    let h = find_gui_window(0);
+    if h.is_null() {
+        return false;
     }
-    let title: Vec<u16> = format!("{}\0", i18n::tr("fan-tune · 风扇调校"))
-        .encode_utf16()
-        .collect();
-    unsafe {
-        let h = FindWindowW(std::ptr::null(), title.as_ptr());
-        if h.is_null() {
-            return false;
-        }
-        ShowWindow(h, 5); // SW_SHOW — a hidden window has no taskbar entry
-        ShowWindow(h, 9); // SW_RESTORE
-        SetForegroundWindow(h);
-        true
-    }
+    show_and_focus(h);
+    true
 }
 
 /// Show + focus our own window through win32 directly.
@@ -1015,24 +1082,25 @@ fn focus_existing_window() -> bool {
 /// being same-process, the call is also unaffected by UIPI (unlike anything
 /// an external helper script could do from a lower integrity level).
 fn wake_own_window() {
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetCurrentProcessId() -> u32;
+    }
     #[link(name = "user32")]
     extern "system" {
-        fn FindWindowW(class: *const u16, title: *const u16) -> *mut core::ffi::c_void;
-        fn ShowWindow(h: *mut core::ffi::c_void, cmd: i32) -> i32;
-        fn SetForegroundWindow(h: *mut core::ffi::c_void) -> i32;
+        fn IsWindowVisible(h: *mut core::ffi::c_void) -> i32;
     }
-    let title: Vec<u16> = format!("{}\0", i18n::tr("fan-tune · 风扇调校"))
-        .encode_utf16()
-        .collect();
-    unsafe {
-        let h = FindWindowW(std::ptr::null(), title.as_ptr());
-        if h.is_null() {
-            return;
-        }
-        ShowWindow(h, 5); // SW_SHOW — covers the hidden state
-        ShowWindow(h, 9); // SW_RESTORE — covers the minimized state
-        SetForegroundWindow(h);
+    let h = find_gui_window(unsafe { GetCurrentProcessId() });
+    if h.is_null() {
+        glog("wake: no titled window of this process found");
+        return;
     }
+    let before = unsafe { IsWindowVisible(h) } != 0;
+    show_and_focus(h);
+    let after = unsafe { IsWindowVisible(h) } != 0;
+    // the tray-click path is invisible from the outside (a hidden window gets
+    // no frames and no logs of its own), so record what win32 actually did
+    glog(&format!("wake: hwnd={h:p} visible {before} -> {after}"));
 }
 
 /// PowerShell regex equivalent of [`is_daemon_cmdline`], matched with
@@ -1169,6 +1237,21 @@ fn take_over_from_daemon(graceful_ms: u64) {
 /// from a previous maintenance session otherwise makes a double-click appear
 /// to do nothing — the old code silently exited on any pre-existing file.
 const STOP_SENTINEL_SLACK: Duration = Duration::from_secs(2);
+
+/// Examine the stop sentinel once: consume it, log why, and report whether it
+/// is a fresh request for this run. Keeping the stale-file check in one place
+/// lets both the round loop and the sleep-time watcher share the same rule.
+fn check_bringup_stop(path: &std::path::Path, process_start: std::time::SystemTime) -> bool {
+    if !path.exists() {
+        return false;
+    }
+    let fresh = stop_sentinel_is_fresh(path, process_start);
+    let _ = std::fs::remove_file(path);
+    if !fresh {
+        glog("ignoring stale stop sentinel left by a previous run");
+    }
+    fresh
+}
 
 fn stop_sentinel_is_fresh(
     path: &std::path::Path,
@@ -1324,8 +1407,8 @@ fn apply_override_effect(
                 QUIET_DUTY
             };
             for (i, c) in cfg.channels.iter().enumerate().take(nct.fan_count()) {
-                if c.hands_off() {
-                    continue; // pump / enabled:false are not dragged along
+                if !c.managed() || c.protected {
+                    continue; // pump / enabled:false are not dragged along; a laptop-locked channel is unwriteable — same rule as the control loop
                 }
                 let _ = nct.set_duty_pct(i, duty);
             }
@@ -1342,9 +1425,9 @@ fn apply_override_effect(
 }
 
 /// Publish this pass's per-channel target duties for the UI (D1).
-fn publish_targets(shared: &Arc<Mutex<Shared>>, targets: [Option<f32>; 7]) {
+fn publish_targets(shared: &Arc<Mutex<Shared>>, targets: [Option<f32>; crate::nct::MAX_CONTROL_CHANNELS]) {
     if let Ok(mut s) = shared.lock() {
-        s.targets = targets;
+        s.targets = std::array::from_fn(|i| targets[i]);
     }
 }
 
@@ -1352,14 +1435,14 @@ fn publish_targets(shared: &Arc<Mutex<Shared>>, targets: [Option<f32>; 7]) {
 /// banner can show failing sources, safe duty and rejected writes.
 fn publish_pass_status(
     shared: &Arc<Mutex<Shared>>,
-    failing: [bool; 7],
-    safe_channels: [bool; 7],
-    write_failing: [bool; 7],
+    failing: [bool; crate::nct::MAX_CONTROL_CHANNELS],
+    safe_channels: [bool; crate::nct::MAX_CONTROL_CHANNELS],
+    write_failing: [bool; crate::nct::MAX_CONTROL_CHANNELS],
 ) {
     if let Ok(mut s) = shared.lock() {
-        s.failing = failing;
-        s.safe_channels = safe_channels;
-        s.write_failing = write_failing;
+        s.failing = std::array::from_fn(|i| failing[i]);
+        s.safe_channels = std::array::from_fn(|i| safe_channels[i]);
+        s.write_failing = std::array::from_fn(|i| write_failing[i]);
     }
 }
 
@@ -1388,7 +1471,7 @@ fn rgb_inputs(
         // the lights cannot disagree with what the panel is telling you
         let drive_temps: Vec<(usize, f32)> =
             snap.drives.iter().map(|(i, t, _)| (*i, *t)).collect();
-        inp.alert = any_alert(&s.reading.temps, &drive_temps);
+        inp.alert = any_alert(&s.reading.temps, &s.core_temps, &drive_temps);
     }
     if let Ok(c) = cfg.lock() {
         inp.profile = match c.profile {
@@ -1520,14 +1603,15 @@ fn control_loop(
             .max(500);
         // one control pass; a panic here must not kill the only controller
         let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let (temps, has_data, chip_age_ms) = match shared.lock() {
+            let (temps, cpu_temps, has_data, chip_age_ms) = match shared.lock() {
                 Ok(s) => (
                     s.reading.temps.clone(),
+                    s.core_temps.clone(),
                     s.has_reading,
                     s.has_reading.then(|| s.last_update.elapsed().as_millis()),
                 ),
                 // poisoned lock: treat every source as dead, not as "fine"
-                Err(_) => (vec![], true, None),
+                Err(_) => (vec![], vec![], true, None),
             };
             // Each producer carries its own age now: the chip snapshot's age
             // comes from the `Instant` above, the drives and GPUs come from the
@@ -1546,6 +1630,7 @@ fn control_loop(
                 PassInput {
                     temps: &temps,
                     chip_age_ms,
+                    cpu: &cpu_temps,
                     drives: &snap.drives,
                     gpus: &snap.gpus,
                     overlay: match ov {
@@ -1559,7 +1644,7 @@ fn control_loop(
                 now,
                 &glogf,
             );
-            if out.pulse_expired {
+            if out.pulse_expired && !out.pulse_handback_failed {
                 *pulse.lock().unwrap_or_else(|e| e.into_inner()) = None;
             }
             publish_targets(&shared, out.written);
@@ -1621,6 +1706,26 @@ fn gui_stop_sentinel_path() -> std::path::PathBuf {
         .unwrap_or_else(|| std::path::PathBuf::from("fan-tune-gui-stop.req"))
 }
 
+/// "Show the panel" request, next to the exe. Written by a second launch
+/// (`fan-tune.exe show`) and consumed by the running instance's watcher
+/// thread; it is the only raise path that works from a lower integrity level,
+/// because a second launch has no window of its own to show and SetForeground
+/// Window from another process is blocked by UIPI once the panel is hidden.
+fn gui_show_sentinel_path() -> std::path::PathBuf {
+    std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|d| d.join("fan-tune-gui-show.req")))
+        .unwrap_or_else(|| std::path::PathBuf::from("fan-tune-gui-show.req"))
+}
+
+/// The show sentinel, for the CLI (`fan-tune.exe show`). Same file the running
+/// instance watches; a second launch that finds the singleton taken writes it
+/// as well, so double-clicking the exe raises the tray panel even from a
+/// non-elevated shell.
+pub fn show_sentinel_path() -> std::path::PathBuf {
+    gui_show_sentinel_path()
+}
+
 /// While this file exists the light controller is handed to whoever is
 /// calibrating (`rgb-tool`), the same way the fan hardware is handed over for
 /// maintenance: create it before poking the lights, delete it to take them back.
@@ -1642,8 +1747,14 @@ pub fn run(minimized: bool) -> Result<(), String> {
     let singleton = match ensure_single_instance() {
         Some(h) => h,
         None => {
-            // second launch: open the running instance's panel instead of a
-            // dead-end message box
+            // second launch: ask the running instance to raise its panel. Two
+            // paths, because either can fail alone: (a) the sentinel — the
+            // running instance's watcher thread does the ShowWindow from
+            // inside itself, which works across integrity levels; (b) the
+            // direct SetForegroundWindow below, which works when this launch
+            // is elevated like the running panel. (a) is written first: it is
+            // the one that works from a normal shell.
+            let _ = std::fs::write(gui_show_sentinel_path(), b"show\n");
             if !focus_existing_window() {
                 msg_box(
                     i18n::tr("fan-tune 已在后台运行（正在启动中，稍后托盘图标会出现）。"),
@@ -1676,12 +1787,8 @@ pub fn run(minimized: bool) -> Result<(), String> {
     // Give a running daemon twice its own control period (at least the old
     // 8 s) to notice the sentinel and close its device handle cleanly.
     let graceful_ms = 8000u64.max(cfg_loaded.interval_ms.saturating_mul(2));
-    // Pick the palette before anything is drawn. An unknown id in the file
-    // (hand-edited, or written by a newer build) falls back to the default
-    // rather than failing: cosmetics must never block the hardware bring-up.
-    if !theme::set_theme(&cfg_loaded.ui_theme) {
-        theme::set_theme(theme::DEFAULT_THEME);
-    }
+    // CORE_DARK is a global invariant — no palette switching. The config's
+    // legacy ui_theme field is ignored; cosmetics never block hardware bring-up.
     let cfg: Arc<Mutex<AppConfig>> = Arc::new(Mutex::new(cfg_loaded));
     let ovr: Arc<Mutex<FanOverride>> = Arc::new(Mutex::new(FanOverride::None));
 
@@ -1704,23 +1811,43 @@ pub fn run(minimized: bool) -> Result<(), String> {
         let mut opened = None;
         let mut warned = false;
         let mut last_err = String::from("unknown");
+        // Check the maintenance sentinel during the 30 s retry sleeps too:
+        // previously it was only examined at the top of each round, so a
+        // request written mid-sleep sat ignored for up to 30 s.
+        let stop_req = gui_stop_sentinel_path();
+        let stop_during_bringup = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        {
+            let flag = stop_during_bringup.clone();
+            let path = stop_req.clone();
+            std::thread::spawn(move || {
+                while !flag.load(Ordering::Relaxed) {
+                    if check_bringup_stop(&path, process_start) {
+                        flag.store(true, Ordering::Relaxed);
+                        return;
+                    }
+                    std::thread::sleep(Duration::from_millis(400));
+                }
+            });
+        }
         for round in 1..=8 {
             // A stop request only counts when written after this run started;
             // anything older is a leftover from a previous maintenance session
             // and must not make a double-click silently exit.
-            let stop_req = gui_stop_sentinel_path();
-            if stop_req.exists() {
-                let fresh = stop_sentinel_is_fresh(&stop_req, process_start);
-                let _ = std::fs::remove_file(&stop_req);
-                if fresh {
-                    glog("stop request during bring-up — exiting for maintenance");
-                    release_singleton(singleton);
-                    return Ok(());
-                }
-                glog("ignoring stale stop sentinel left by a previous run");
+            if check_bringup_stop(&stop_req, process_start)
+                || stop_during_bringup.load(Ordering::Relaxed)
+            {
+                glog("stop request during bring-up — exiting for maintenance");
+                stop_during_bringup.store(true, Ordering::Relaxed);
+                release_singleton(singleton);
+                return Ok(());
             }
             match crate::driver::Driver::install_and_open(backend_pref) {
                 Ok(d) => {
+                    if stop_during_bringup.load(Ordering::Relaxed) {
+                        glog("stop request arrived during driver open — exiting for maintenance");
+                        release_singleton(singleton);
+                        return Ok(());
+                    }
                     glog(&format!("driver open (round {round})"));
                     opened = Some(d);
                     break;
@@ -1742,10 +1869,17 @@ pub fn run(minimized: bool) -> Result<(), String> {
                         );
                         std::thread::spawn(move || msg_box(&msg, i18n::tr("风扇调校 · 自动重试中")));
                     }
-                    std::thread::sleep(Duration::from_secs(30));
+                    // Short slices so the sentinel is noticed promptly as well.
+                    for _ in 0..60 {
+                        if stop_during_bringup.load(Ordering::Relaxed) {
+                            break;
+                        }
+                        std::thread::sleep(Duration::from_millis(500));
+                    }
                 }
             }
         }
+        stop_during_bringup.store(true, Ordering::Relaxed);
         match opened {
             Some(d) => d,
             None => {
@@ -1861,10 +1995,11 @@ pub fn run(minimized: bool) -> Result<(), String> {
     // Self-heal: every channel the config leaves on "Auto" must really be on the
     // BIOS. A previous process — or an overlay nobody cancelled — can have left
     // it latched in software mode at an arbitrary duty, and the persisted
-    // originals file lets us hand it back even after a restart.
+    // originals file lets us hand it back even after a restart. On ITE the
+    // sidecar holds every pending original, so start with those.
     {
         let cfg_now = cfg.lock().unwrap_or_else(|e| e.into_inner()).clone();
-        let mut healed = 0;
+        let mut healed = nct.restore_pending();
         for (i, c) in cfg_now.channels.iter().enumerate().take(nct.fan_count()) {
             if matches!(c.mode, FanMode::Auto) && nct.restore_auto(i) {
                 healed += 1;
@@ -1946,7 +2081,7 @@ pub fn run(minimized: bool) -> Result<(), String> {
                         e.path(),
                         e.profile().segments.len(),
                         e.profile().max_fps(),
-                        if e.profile().keep_on_exit { "保留灯色" } else { "交还主板" }
+                        if e.profile().keep_on_exit { "keep colours" } else { "hand back to board" }
                     ));
                     rgb_note = i18n::trf(
                         "已接管 · {} 段",
@@ -2067,6 +2202,22 @@ pub fn run(minimized: bool) -> Result<(), String> {
         let maint_flag = maintenance_exit.clone();
         std::thread::spawn(move || loop {
             std::thread::sleep(Duration::from_millis(600));
+            // "show panel" request: the tray-click path without a mouse — the
+            // watcher runs on its own thread, so it can raise the panel even
+            // while the window is hidden and produces no frames
+            let show_req = gui_show_sentinel_path();
+            if show_req.exists() {
+                let _ = std::fs::remove_file(&show_req);
+                glog("show request (watcher) — raising the panel");
+                wake_own_window();
+                let ctx = ctx_watch.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                if let Some(ctx) = ctx {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                }
+                continue;
+            }
             let p = gui_stop_sentinel_path();
             if !p.exists() {
                 continue;
@@ -2074,14 +2225,14 @@ pub fn run(minimized: bool) -> Result<(), String> {
             let _ = std::fs::remove_file(&p);
             maint_flag.store(true, Ordering::Relaxed);
             glog("stop request (watcher) — waking the window for a graceful exit");
-            loop {
-                wake_own_window();
-                let ctx = ctx_watch.lock().unwrap_or_else(|e| e.into_inner()).clone();
-                if let Some(ctx) = ctx {
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-                }
-                std::thread::sleep(Duration::from_millis(1200));
+            wake_own_window();
+            let ctx = ctx_watch.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            if let Some(ctx) = ctx {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             }
+            // The process is exiting: stop polling rather than spinning in a
+            // close loop after the close command has been delivered.
+            break;
         });
     }
 
@@ -2100,7 +2251,6 @@ pub fn run(minimized: bool) -> Result<(), String> {
         rgb_note,
         rgb_profile_dirty,
         ctx_slot,
-        boot_start: Instant::now(),
         start_hidden: minimized,
     };
 
@@ -2124,17 +2274,35 @@ pub fn run(minimized: bool) -> Result<(), String> {
         let attempt = eframe::run_native(
             "fan-tune",
             eframe::NativeOptions {
-                viewport: egui::ViewportBuilder::default()
-                    .with_inner_size([1180.0, 780.0])
-                    .with_min_inner_size([960.0, 640.0])
-                    .with_title(i18n::tr("fan-tune · 风扇调校"))
-                    // autostart ("tray" mode): no window, tray icon only
-                    .with_visible(!minimized),
+                viewport: {
+                    // The starting size only has to survive the first frame:
+                    // `App::fit_window` then sizes the panel to the monitor's
+                    // work area. Deriving the size here from a guessed
+                    // points-per-pixel is what produced an 81 %-of-the-screen
+                    // window (the "UI is too small" report): the guess ignored
+                    // the real DPI, so the panel opened at 1179x672 points
+                    // instead of filling 2560x1516 pixels, and `with_maximized`
+                    // never overrode an explicit inner size.
+                    egui::ViewportBuilder::default()
+                        .with_inner_size([1100.0, 700.0])
+                        .with_min_inner_size([820.0, 560.0])
+                        .with_title(i18n::tr("fan-tune · 风扇调校"))
+                        // autostart ("tray" mode): no window, tray icon only
+                        .with_visible(!minimized)
+                },
                 renderer: *renderer,
                 ..Default::default()
             },
             Box::new(move |cc| {
                 setup_fonts(&cc.egui_ctx);
+                // Restore the saved palette before the first frame so the very
+                // first paint is already in the user's theme.
+                {
+                    let saved = seed.cfg.lock().unwrap_or_else(|e| e.into_inner()).ui_theme.clone();
+                    if !saved.is_empty() {
+                        theme::set_theme(&saved);
+                    }
+                }
                 setup_style(&cc.egui_ctx);
                 apply_ui_scale(
                     &cc.egui_ctx,
@@ -2199,7 +2367,7 @@ pub fn run(minimized: bool) -> Result<(), String> {
                 let prof = eng.profile().clone();
                 match prof.save() {
                     Ok(()) => glog(&format!(
-                        "rgb profile saved on exit: fps {:.1} · 亮度 {:.2} · 饱和 {:.2} · {} 段",
+                        "rgb profile saved on exit: fps {:.1} · brightness {:.2} · saturation {:.2} · {} segments",
                         prof.max_fps,
                         prof.style.brightness,
                         prof.style.saturation,
@@ -2299,19 +2467,89 @@ fn setup_style(ctx: &egui::Context) {
     theme::install_style(ctx);
 }
 
-/// Re-apply the style after a palette switch. Colours are read per frame, so
-/// only egui's cached `Visuals` needs refreshing.
-fn refresh_style(ctx: &egui::Context) {
-    theme::install_style(ctx);
-    ctx.request_repaint();
+/// Primary-screen size in the coordinates this process actually draws in.
+///
+/// `GetSystemMetrics` is virtualisation-aware (it answers 1463x914 for a
+/// 1463x914 desktop area even on a 2560x1600 panel), which is exactly what the
+/// window manager will honour, so it is the right basis for "will this fit?".
+/// Physical work area (taskbar excluded) of the monitor our panel sits on,
+/// plus the height the window frame adds above the client area.
+///
+/// The panel must fill this area: winit's maximized request did not stick on
+/// this machine — Windows reported the window as maximized while it covered
+/// only 81 % of the work area, because the explicit initial inner size won.
+/// Sizing the panel from the work area it actually has is the only reliable
+/// way to get a full-screen window here.
+fn panel_work_area() -> Option<(egui::Rect, f32)> {
+    type Hwnd = *mut core::ffi::c_void;
+    #[link(name = "user32")]
+    extern "system" {
+        fn MonitorFromWindow(h: Hwnd, flags: u32) -> Hwnd;
+        fn GetMonitorInfoW(monitor: Hwnd, info: *mut MonitorInfo) -> i32;
+        fn GetClientRect(h: Hwnd, r: *mut WinRect) -> i32;
+        fn GetWindowRect(h: Hwnd, r: *mut WinRect) -> i32;
+    }
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct WinRect {
+        left: i32,
+        top: i32,
+        right: i32,
+        bottom: i32,
+    }
+    #[repr(C)]
+    struct MonitorInfo {
+        cb_size: u32,
+        monitor: WinRect,
+        work: WinRect,
+        flags: u32,
+    }
+    const MONITOR_DEFAULTTONEAREST: u32 = 2;
+
+    let h = find_gui_window(std::process::id());
+    if h.is_null() {
+        return None;
+    }
+    let monitor = unsafe { MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST) };
+    if monitor.is_null() {
+        return None;
+    }
+    let mut info = MonitorInfo {
+        cb_size: std::mem::size_of::<MonitorInfo>() as u32,
+        monitor: WinRect::default(),
+        work: WinRect::default(),
+        flags: 0,
+    };
+    if unsafe { GetMonitorInfoW(monitor, &mut info) } == 0 {
+        return None;
+    }
+    let (mut win, mut client) = (WinRect::default(), WinRect::default());
+    let frame_h = if unsafe { GetWindowRect(h, &mut win) } != 0
+        && unsafe { GetClientRect(h, &mut client) } != 0
+    {
+        ((win.bottom - win.top) - (client.bottom - client.top)).max(0) as f32
+    } else {
+        0.0
+    };
+    let work = egui::Rect::from_min_max(
+        egui::pos2(info.work.left as f32, info.work.top as f32),
+        egui::pos2(info.work.right as f32, info.work.bottom as f32),
+    );
+    Some((work, frame_h))
 }
 
-/// Global UI zoom: the user multiplier on top of the OS DPI factor, so a
-/// 150 % Windows display stays 150 % under any zoom setting. Clamped here so
-/// a hand-edited config cannot shrink the UI into unreadability.
+/// Global UI zoom.
+///
+/// The OS already applies its own DPI factor (`native_pixels_per_point`), and
+/// `scale` is the user's zoom on top — which is how egui defines it
+/// (`native_pixels_per_point * zoom`). On a 175 % display the default 1.0 zoom
+/// gives 1.75, the size Windows intends text to be. Forcing an absolute factor
+/// here shrank everything to ~57 % and read as "the UI is tiny"; the space for
+/// the stage comes from filling the work area (`App::fit_window`), not from
+/// shrinking the type.
 fn apply_ui_scale(ctx: &egui::Context, scale: f32) {
-    let native = ctx.native_pixels_per_point().unwrap_or(1.0);
-    ctx.set_pixels_per_point(native * scale.clamp(0.8, 2.0));
+    let native = ctx.native_pixels_per_point().unwrap_or(1.0).max(0.1);
+    ctx.set_pixels_per_point(native * scale.clamp(0.6, 2.5));
 }
 
 // ---------- system tray ----------
@@ -2470,11 +2708,11 @@ fn create_tray(
                 .unwrap_or_else(|e| e.into_inner())
                 .channels
                 .iter()
-                .map(|ch| ch.hands_off())
+                .map(|ch| !ch.managed() || ch.protected)
                 .collect();
             for i in 0..nct.fan_count() {
                 if skip.get(i).copied().unwrap_or(false) {
-                    continue; // pump / enabled:false is not a one-click target
+                    continue; // pump / enabled:false is not a one-click target; a laptop-locked channel is unwriteable — same rule as the control loop
                 }
                 let _ = nct.set_duty_pct(i, duty);
             }
@@ -2533,66 +2771,9 @@ fn create_tray(
 
 // ---------- vector icons (hand-drawn, no font needed) ----------
 
-/// Spinning fan glyph: rotation speed follows a 0..1 "load" value.
-fn draw_fan_icon(painter: &egui::Painter, center: egui::Pos2, radius: f32, color: egui::Color32, spin: f32) {
-    let rot = spin;
-    let stroke = egui::Stroke::new(radius * 0.22, color);
-    for i in 0..3 {
-        let a = rot + i as f32 * std::f32::consts::TAU / 3.0;
-        // blade: curved-ish stroke from hub outward
-        let tip = center + egui::vec2(a.cos(), a.sin()) * radius;
-        let mid = center + egui::vec2((a + 0.5).cos(), (a + 0.5).sin()) * radius * 0.55;
-        painter.line_segment([center + egui::vec2(a.cos(), a.sin()) * radius * 0.15, tip], stroke);
-        painter.circle_filled(mid, radius * 0.14, color);
-    }
-    painter.circle_filled(center, radius * 0.22, color);
-}
 
-fn draw_temp_icon(painter: &egui::Painter, top_left: egui::Pos2, size: f32, color: egui::Color32) {
-    let c = egui::pos2(top_left.x + size * 0.5, top_left.y + size * 0.5);
-    let stroke = egui::Stroke::new(size * 0.10, color);
-    // tube
-    painter.line_segment(
-        [egui::pos2(c.x, c.y - size * 0.42), egui::pos2(c.x, c.y + size * 0.15)],
-        stroke,
-    );
-    // bulb
-    painter.circle_filled(egui::pos2(c.x, c.y + size * 0.3), size * 0.24, color);
-}
 
-fn draw_chip_icon(painter: &egui::Painter, top_left: egui::Pos2, size: f32, color: egui::Color32) {
-    let r = egui::Rect::from_min_size(
-        egui::pos2(top_left.x + size * 0.22, top_left.y + size * 0.22),
-        egui::vec2(size * 0.56, size * 0.56),
-    );
-    painter.rect_filled(r, 2.0, color);
-    let pin = egui::Stroke::new(size * 0.06, color);
-    for i in 0..3 {
-        let f = (i as f32 + 1.0) / 4.0;
-        painter.line_segment(
-            [egui::pos2(r.left() - size * 0.16, r.top() + r.height() * f), egui::pos2(r.left(), r.top() + r.height() * f)],
-            pin,
-        );
-        painter.line_segment(
-            [egui::pos2(r.right(), r.top() + r.height() * f), egui::pos2(r.right() + size * 0.16, r.top() + r.height() * f)],
-            pin,
-        );
-        painter.line_segment(
-            [egui::pos2(r.left() + r.width() * f, r.top() - size * 0.16), egui::pos2(r.left() + r.width() * f, r.top())],
-            pin,
-        );
-        painter.line_segment(
-            [egui::pos2(r.left() + r.width() * f, r.bottom()), egui::pos2(r.left() + r.width() * f, r.bottom() + size * 0.16)],
-            pin,
-        );
-    }
-}
 
-fn draw_drive_icon(painter: &egui::Painter, top_left: egui::Pos2, size: f32, color: egui::Color32) {
-    let r = egui::Rect::from_min_size(top_left + egui::vec2(0.0, size * 0.25), egui::vec2(size, size * 0.5));
-    painter.rect_filled(r, 3.0, color);
-    painter.circle_filled(egui::pos2(r.right() - size * 0.15, r.center().y), size * 0.07, bg());
-}
 
 /// Per-channel sampling used for the conservative "空接口" mark (A2):
 /// count every fresh sensor reading; a channel is only marked empty when
@@ -2607,6 +2788,7 @@ struct ChanSample {
 }
 
 impl ChanSample {
+    #[allow(dead_code)]
     fn empty_channel(&self) -> bool {
         self.samples >= 60 && self.max_rpm <= 0.0 && self.peak_duty >= 40.0
     }
@@ -2635,6 +2817,7 @@ impl View {
     }
 
     /// Latin name for the status bar (the tab itself is Chinese).
+    #[allow(dead_code)]
     fn label(self) -> &'static str {
         match self {
             View::Channels => "CHANNELS",
@@ -2687,7 +2870,6 @@ struct AppSeed {
     /// and (as a safety net) by the exit path
     rgb_profile_dirty: Arc<AtomicBool>,
     ctx_slot: Arc<Mutex<Option<egui::Context>>>,
-    boot_start: Instant,
 }
 
 /// A short-lock snapshot of the light engine for one panel frame. Rendering
@@ -2790,19 +2972,34 @@ pub struct App {
     /// Where long-lived helper threads find this render attempt's egui context
     ctx_slot: Arc<Mutex<Option<egui::Context>>>,
     selected_fan: usize,
+    /// Whether the selected channel's advanced settings are expanded. One
+    /// channel at a time, so the rack stays a one-glance instrument.
+    detail_open: bool,
     curve_edit: Option<(usize, usize)>,
     /// which stage the centre panel is showing
     view: View,
-    /// when the current view was entered — drives the scan transition
-    /// (only set while the window is visible and focused)
+    /// view-change fade start (only while animating, 160 ms)
     scan_at: Option<Instant>,
-    /// the tiled noise overlay, built once on the first frame
-    grain: Option<egui::TextureHandle>,
+    /// analytic flow impulse, injected on duty command / RPM change and
+    /// exponentially decayed with stable_dt; drives the 24 streamlines
+    core_impulse: f32,
+    /// last observed command duty and measured RPM for impulse detection
+    core_last_cmd: f32,
+    core_last_rpm: f32,
+    /// eased display duty for the hero number and handle (self-managed so
+    /// egui's animate_value_with_time never breaks the 1 fps background rule)
+    core_display_duty: f32,
+    /// WGSL/CPU shader time, advanced only while `animating`
+    core_time: f32,
+    window_fitted: bool,
+    /// frames spent trying to fill the monitor's work area (see `fit_window`)
+    fit_tries: u32,
     /// (message, shown_at) — transient action feedback
     toast: Option<(String, Instant)>,
     /// per-channel sampling for the "空接口" mark
     chan_stats: Vec<ChanSample>,
     /// inline rename in progress: (channel, draft label)
+    #[allow(dead_code)]
     rename: Option<(usize, String)>,
     /// true while the window is hidden to the tray — drops the repaint
     /// cadence from 30 fps to 1 fps (the spin/animation only matters when
@@ -2825,12 +3022,6 @@ pub struct App {
     /// is visible AND focused — a frozen clock means a tray panel or a window
     /// sitting behind another app costs 1 fps instead of 30.
     spin_phase: f32,
-    /// Boot self-test sequence: wall-clock from process start, so it ALWAYS
-    /// terminates 3.4 s after launch regardless of window focus. (An earlier
-    /// version advanced on the focus-gated animation clock instead: a window
-    /// that never received focus kept the veil up forever — the "stuck at
-    /// boot" bug.)
-    boot_start: Instant,
     /// Recent duty trace per channel (one sample per sensor tick, ~48 samples
     /// ≈ 96 s) — the raw material for the per-card sparkline.
     duty_hist: Vec<std::collections::VecDeque<f32>>,
@@ -2860,10 +3051,17 @@ impl App {
             tel: seed.tel,
             ctx_slot: seed.ctx_slot,
             selected_fan: 0,
+            detail_open: false,
             curve_edit: None,
             view: View::Channels,
             scan_at: None,
-            grain: None,
+            core_impulse: 0.0,
+            core_last_cmd: 0.0,
+            core_last_rpm: 0.0,
+            core_display_duty: 0.0,
+            core_time: 0.0,
+            window_fitted: false,
+            fit_tries: 0,
             toast: None,
             chan_stats: vec![ChanSample::default(); 7],
             rename: None,
@@ -2873,7 +3071,6 @@ impl App {
             profile_req: seed.profile_req,
             pulse: seed.pulse,
             spin_phase: 0.0,
-            boot_start: seed.boot_start,
             start_hidden: seed.start_hidden,
             duty_hist: vec![std::collections::VecDeque::new(); 7],
             rgb: seed.rgb,
@@ -3040,7 +3237,7 @@ impl App {
         match prof.save() {
             Ok(()) => {
                 glog(&format!(
-                    "rgb profile saved: fps {:.1} · 亮度 {:.2} · 饱和 {:.2} · {} 段",
+                    "rgb profile saved: fps {:.1} · brightness {:.2} · saturation {:.2} · {} segments",
                     prof.max_fps,
                     prof.style.brightness,
                     prof.style.saturation,
@@ -3058,6 +3255,7 @@ impl App {
     /// power stamp/value, GPU draw, drive list, RAM facts, settings). The
     /// cache hit path is allocation-free and holds no engine lock; the borrow
     /// ends after the sensor rail renders.
+    #[allow(dead_code)]
     fn platform_estimate(
         &mut self,
         cfg: &AppConfig,
@@ -3099,9 +3297,8 @@ impl App {
 
     /// The light section: master switches, the global look, then one collapsible
     /// row per segment (strategy, geometry, calibration).
-    /// Switch the centre stage. The scan transition only starts when someone
-    /// is actually watching: an animation nobody can see would just burn
-    /// repaints, which is exactly what the `animating` gate exists to stop.
+    /// Switch the centre stage. No decorative overlay — the fade lives in the
+    /// local canvas via `Shape::with_opacity_factor` only.
     fn switch_view(&mut self, v: View, animating: bool) {
         if self.view == v {
             return;
@@ -3171,7 +3368,10 @@ impl App {
                     // The sentinel is the single source of truth: set_yielded
                     // creates/deletes it before touching the handle, otherwise
                     // the write tick re-takes the device within ~1 s.
-                    let mut yielded = !snap.holds_device || sentinel_present;
+                    // Suspended means the board owns the lights, not a
+                    // calibration tool: showing "yielded" then would mislead
+                    // the user into unticking a checkbox that cannot resume.
+                    let mut yielded = !snap.suspended && (!snap.holds_device || sentinel_present);
                     let can_toggle = !snap.suspended && !snap.failed_hard;
                     if ui
                         .add_enabled(
@@ -3491,12 +3691,19 @@ if !prof.calibrated {
                         match eng.set_yielded(false, &sentinel) {
                             Ok(()) => {
                                 sentinel_after = Some(false);
-                                // Take the handle back right now instead of
-                                // waiting for the render tick.
-                                Some(match eng.take_device() {
-                                    Ok(()) => i18n::tr("已重新接管灯光控制器").to_string(),
-                                    Err(e) => e,
-                                })
+                                if eng.is_suspended() || eng.is_failed_hard() {
+                                    // Cancelling yield is not a resume: never
+                                    // re-open the WinUSB handle while the lights
+                                    // belong to the board or the breaker tripped.
+                                    Some(i18n::tr("已取消让出（挂起中，点「恢复灯效」重新接管）").to_string())
+                                } else {
+                                    // Take the handle back right now instead of
+                                    // waiting for the render tick.
+                                    Some(match eng.take_device() {
+                                        Ok(()) => i18n::tr("已重新接管灯光控制器").to_string(),
+                                        Err(e) => e,
+                                    })
+                                }
                             }
                             Err(e) => Some(i18n::trf("取消让出失败：{}", &[&e])),
                         }
@@ -3506,19 +3713,25 @@ if !prof.calibrated {
                         Err(e) => e,
                     }),
                     RgbAction::Resume => {
-                        eng.resume();
                         // A stale calibration sentinel would make the write
                         // tick hand the device straight back; clear it first.
                         let sentinel = rgb_yield_sentinel_path();
                         match eng.set_yielded(false, &sentinel) {
                             Ok(()) => {
                                 sentinel_after = Some(false);
+                                eng.resume();
                                 Some(match eng.take_device() {
                                     Ok(()) => i18n::tr("已恢复灯效并重新接管控制器").to_string(),
                                     Err(e) => i18n::trf("恢复灯效失败：{}", &[&e]),
                                 })
                             }
-                            Err(e) => Some(i18n::trf("恢复灯效失败：{}", &[&e])),
+                            Err(e) => {
+                                // Do not leave the engine resumed with a stale
+                                // sentinel still on disk.
+                                eng.set_yielded(true, &sentinel).ok();
+                                sentinel_after = Some(true);
+                                Some(i18n::trf("恢复灯效失败：{}", &[&e]))
+                            }
                         }
                     }
                     RgbAction::Recover => {
@@ -3544,35 +3757,66 @@ if !prof.calibrated {
         }
     }
 
-    /// The style view: palette picker, grain/motion switches and a type
-    /// specimen. All of it is cosmetic state that lives *outside* the config
-    /// save path (the theme id is the one exception, written back by the
-    /// caller), so the panel can also show what the type system looks like.
+    /// The appearance view: zoom, language, reduced motion, power display and
+    /// typography. The 10-palette switcher and grain overlay are gone: CORE_DARK
+    /// is a global invariant, not a selectable default.
     fn appearance_panel(&mut self, ui: &mut egui::Ui, cfg: &mut AppConfig) {
         let tk = theme::t();
         theme::panel_frame().show(ui, |ui| {
             ui.set_width(ui.available_width());
-            theme::section(ui, i18n::tr("配色方案"), Some("05"));
+            // ---- theme picker: swatch + name, live switch, persisted ----
+            theme::section(ui, i18n::tr("主题"), None);
             ui.add_space(theme::space::HALF);
-            let current = theme::theme_id();
-            if let Some(picked) = theme::theme_switcher(ui, &current) {
-                if theme::set_theme(&picked) {
-                    // Cosmetic change, but it has to survive a restart: publish
-                    // it through the frame-local config like every other edit.
-                    cfg.ui_theme = picked.clone();
-                    // Re-apply Visuals so egui's own widgets (sliders, text
-                    // edits, collapsing headers) follow the new palette too.
-                    refresh_style(ui.ctx());
-                    self.toast = Some((
-                        save_toast(cfg, i18n::trf("配色已切换到 {}", &[&picked])),
-                        Instant::now(),
-                    ));
+            ui.horizontal_wrapped(|ui| {
+                for th in &theme::THEMES {
+                    let on = theme::theme_id() == th.id;
+                    let resp = ui
+                        .allocate_ui_with_layout(
+                            egui::vec2(132.0, 26.0),
+                            egui::Layout::left_to_right(egui::Align::Center),
+                            |ui| {
+                                let (sw, _) = ui.allocate_exact_size(
+                                    egui::vec2(14.0, 14.0),
+                                    egui::Sense::hover(),
+                                );
+                                let p = ui.painter();
+                                p.rect_filled(sw, egui::Rounding::ZERO, th.tokens.bg);
+                                p.rect_filled(
+                                    egui::Rect::from_min_size(
+                                        sw.min + egui::vec2(4.0, 4.0),
+                                        egui::vec2(6.0, 6.0),
+                                    ),
+                                    egui::Rounding::ZERO,
+                                    th.tokens.accent,
+                                );
+                                theme::box_line(p, sw, th.tokens.hair);
+                                ui.add_space(4.0);
+                                ui.label(theme::label(
+                                    i18n::tr(th.name),
+                                    if on { tk.fg } else { tk.fg_soft },
+                                ));
+                            },
+                        )
+                        .response
+                        .interact(egui::Sense::click());
+                    if on {
+                        theme::box_line(ui.painter(), resp.rect, tk.accent);
+                    }
+                    if resp.clicked() && !on {
+                        theme::set_theme(th.id);
+                        cfg.ui_theme = th.id.to_string();
+                        theme::install_style(ui.ctx());
+                        let msg = i18n::trf("主题已切换：{}", &[&i18n::tr(th.name)]);
+                        self.toast = Some((save_toast(cfg, msg), Instant::now()));
+                        ui.ctx().request_repaint();
+                    }
                 }
-            }
+            });
+            ui.label(theme::micro(
+                i18n::tr("五套配色，切换立即生效；亮色主题适合白天与高环境光"),
+                tk.line_dim,
+            ));
             ui.add_space(theme::space::COL);
-            // Global zoom — the single knob for "字太小" / "字太大". It scales
-            // everything (text, rows, spacing) on top of the OS DPI factor and
-            // takes effect the moment it is clicked.
             theme::section(ui, i18n::tr("界面缩放"), None);
             ui.add_space(theme::space::HALF);
             ui.horizontal(|ui| {
@@ -3620,19 +3864,12 @@ if !prof.calibrated {
                 });
             }
             ui.add_space(theme::space::COL);
-            theme::section(ui, i18n::tr("质感与动效"), None);
+            theme::section(ui, i18n::tr("动效"), None);
             ui.add_space(theme::space::HALF);
             ui.horizontal(|ui| {
-                let grain = theme::grain_on();
-                if theme::chip(ui, i18n::tr("纸感"), grain)
-                    .on_hover_text(i18n::tr("舞台的两层质感:极淡静态噪点 + 蓝图坐标纸网格。全部静态绘制,不影响性能"))
-                    .clicked()
-                {
-                    theme::GRAIN.store(!grain, Ordering::Relaxed);
-                }
                 let reduce = theme::reduce_motion();
                 if theme::chip(ui, i18n::tr("减少动效"), reduce)
-                    .on_hover_text(i18n::tr("冻结风扇图标旋转、取消切换视图时的扫描转场(数字照常刷新)"))
+                    .on_hover_text(i18n::tr("冻结流场与视图淡入(数字照常刷新)"))
                     .clicked()
                 {
                     theme::REDUCE_MOTION.store(!reduce, Ordering::Relaxed);
@@ -3649,7 +3886,7 @@ if !prof.calibrated {
                 let mut show = cfg.show_power_estimates;
                 if ui
                     .checkbox(&mut show, theme::micro(i18n::tr("显示估算功耗"), tk.fg_soft))
-                    .on_hover_text(i18n::tr("在左栏 POWER 块显示估算的内存/硬盘/主板/风扇功耗与整机估算；实测 CPU/GPU 始终显示"))
+                    .on_hover_text(i18n::tr("在左栏显示估算的内存/硬盘/主板/风扇功耗与整机估算；实测 CPU/GPU 始终显示"))
                     .changed()
                 {
                     cfg.show_power_estimates = show;
@@ -3687,7 +3924,6 @@ if !prof.calibrated {
                 ));
             });
             ui.add_space(theme::space::HALF);
-            // a small living specimen of the seven-step scale
             ui.horizontal(|ui| {
                 theme::readout(ui, "MICRO", "11", "pt", tk.fg_soft, 96.0);
                 theme::readout(ui, "LABEL", "11.5", "pt", tk.fg_soft, 104.0);
@@ -3695,9 +3931,8 @@ if !prof.calibrated {
                 theme::readout(ui, "NUM", "16.5", "pt", tk.fg_soft, 96.0);
             });
             ui.horizontal(|ui| {
-                theme::readout(ui, "TITLE", "20", "pt", tk.fg_soft, 96.0);
-                theme::readout(ui, "DISPLAY", "30", "pt", tk.fg_soft, 104.0);
-                theme::readout(ui, "HERO", "48", "pt", tk.fg_soft, 104.0);
+                theme::readout(ui, "TITLE", "16.5", "pt", tk.fg_soft, 96.0);
+                theme::readout(ui, "HERO", "72", "pt", tk.fg_soft, 104.0);
             });
         });
     }
@@ -3792,26 +4027,39 @@ if !prof.calibrated {
             );
         }
 
-        // current-temp marker. Snaps rather than eases: the temperature is a
-        // live value, so an eased cursor would never settle and egui would
-        // chase it with a repaint every vsync (see the duty-bar note in the
-        // channel card).
-        let cur = self.resolve_source(&cfg.channels[ch].source);
-        if let Some(t) = cur {
-            let x_target = tx(t.clamp(tmin, tmax));
-            let x = x_target;
-            theme::vline(&painter, x, egui::Rangef::new(rect.top(), rect.bottom()), accent());
+        // Current working point: dashed crosshair + 4 px intersection + live
+        // 14 pt readout (eval_curve on the real source, not a fake number).
+        let cur = self.resolve_channel(&cfg.channels[ch]);
+        let work_duty = cur.map(|t| eval_curve(&cfg.channels[ch].points, t));
+        let pts = cfg.channels[ch].points.clone();
+        if let (Some(t), Some(d)) = (cur, work_duty) {
+            let wx = tx(t.clamp(tmin, tmax));
+            let wy = ty(d.clamp(dmin, dmax));
+            let cross = egui::Stroke::new(1.0_f32, tk.line_dim);
+            painter.add(egui::Shape::dashed_line(
+                &[egui::pos2(wx, rect.top()), egui::pos2(wx, rect.bottom())],
+                cross, 4.0, 4.0,
+            ));
+            painter.add(egui::Shape::dashed_line(
+                &[egui::pos2(rect.left(), wy), egui::pos2(rect.right(), wy)],
+                cross, 4.0, 4.0,
+            ));
+            painter.rect_filled(
+                egui::Rect::from_center_size(egui::pos2(wx, wy), egui::Vec2::splat(4.0)),
+                egui::Rounding::ZERO, tk.silver,
+            );
+            let lx = if wx + 120.0 > rect.right() { wx - 8.0 } else { wx + 8.0 };
+            let align = if wx + 120.0 > rect.right() { egui::Align2::RIGHT_TOP } else { egui::Align2::LEFT_TOP };
             painter.text(
-                egui::pos2(x + 6.0, rect.top() + 8.0),
-                egui::Align2::LEFT_TOP,
-                format!("{t:.1}°C"),
-                theme::Weight::Medium.font(theme::size::LABEL),
-                accent(),
+                egui::pos2(lx, rect.top() + 6.0),
+                align,
+                format!("{d:.0}% @ {t:.1}°C"),
+                theme::Weight::Medium.font(14.0),
+                tk.silver,
             );
         }
 
-        // filled area under curve
-        let pts = cfg.channels[ch].points.clone();
+        // filled area under curve (silver-blue, no orange inflation)
         if pts.len() >= 2 {
             let mut poly: Vec<egui::Pos2> = pts
                 .iter()
@@ -3828,7 +4076,7 @@ if !prof.calibrated {
                 .iter()
                 .map(|p| egui::pos2(tx(p[0].clamp(tmin, tmax)), ty(p[1].clamp(dmin, dmax))))
                 .collect();
-            painter.add(egui::Shape::line(lines, egui::Stroke::new(1.8_f32, accent())));
+            painter.add(egui::Shape::line(lines, egui::Stroke::new(1.8_f32, silver())));
         }
         // control points — hover or drag shows the exact (duty @ temp)
         // values; the active point goes accent. Squares, not dots:
@@ -3843,7 +4091,7 @@ if !prof.calibrated {
             let hot = near || is_drag;
             let side = if hot { 8.0 } else { 6.0 };
             let pr = egui::Rect::from_center_size(cpos, egui::Vec2::splat(side));
-            let fill = if hot { accent() } else { tk.fg };
+            let fill = if hot { tk.silver } else { accent() };
             painter.rect_filled(pr, egui::Rounding::ZERO, fill);
             theme::box_line(&painter, pr, tk.bg);
             if hot {
@@ -3937,13 +4185,818 @@ if !prof.calibrated {
             Instant::now(),
         ));
     }
+
+    /// The operable THERMAL CORE stage: core cabin + inspector + channel band
+    /// + action row. All responsive arithmetic is derived from the live stage
+    /// rect; no hardcoded 520/348/209/440/168 sizes.
+    #[allow(clippy::too_many_arguments)]
+    /// Size the panel to the monitor's work area, a few frames after start.
+    ///
+    /// The viewport builder's `with_maximized` does not stick on this machine:
+    /// Windows reports the window as maximized while it only covers 81 % of the
+    /// work area (an explicit inner size won over the maximize request), which
+    /// at a 2.1x zoom left a 983x560-point canvas and read as "the UI is too
+    /// small". Placing the panel explicitly — outer frame at the work area's
+    /// corner, client area sized to the work area minus the frame — is the only
+    /// reliable way to fill the screen here.
+    ///
+    /// Retried for a handful of frames because the earliest ones run before the
+    /// window manager has settled, and re-armed while the panel is hidden in
+    /// the tray so raising it from the tray fits it again.
+    fn fit_window(&mut self, ctx: &egui::Context) {
+        /// How close to the work area counts as "filled".
+        const TOLERANCE: f32 = 0.96;
+        /// Give up after this many frames: past that the user has the window.
+        const MAX_TRIES: u32 = 8;
+
+        if self.hidden.load(Ordering::Relaxed) {
+            // Hidden in the tray: fit again when the panel is raised.
+            self.fit_tries = 0;
+            return;
+        }
+        if self.fit_tries >= MAX_TRIES {
+            return;
+        }
+        let ppp = ctx.pixels_per_point();
+        if ppp <= 0.0 {
+            return;
+        }
+        let Some((work, frame_h)) = panel_work_area() else {
+            self.fit_tries = MAX_TRIES;
+            return;
+        };
+        let have = ctx.screen_rect().size() * ppp;
+        let want = egui::vec2(work.width(), work.height() - frame_h);
+        if have.x >= want.x * TOLERANCE && have.y >= want.y * TOLERANCE {
+            self.fit_tries = MAX_TRIES;
+            glog(&format!(
+                "fit: filled — client {:.0}x{:.0} px, work area {:.0}x{:.0} px",
+                have.x,
+                have.y,
+                work.width(),
+                work.height()
+            ));
+            return;
+        }
+        self.fit_tries += 1;
+        // A maximized window ignores position/size, so drop the state first.
+        ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(false));
+        ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(work.min / ppp));
+        ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(want / ppp));
+        ctx.request_repaint();
+        glog(&format!(
+            "fit: try {} — client {:.0}x{:.0} -> {:.0}x{:.0} px (frame {frame_h:.0}, ppp {ppp:.3})",
+            self.fit_tries,
+            have.x,
+            have.y,
+            want.x,
+            want.y
+        ));
+    }
+
+    fn channels_stage(
+        &mut self,
+        ui: &mut egui::Ui,
+        ctx: &egui::Context,
+        cfg: &mut AppConfig,
+        reading: &NctReading,
+        snap: &TelemetrySnapshot,
+        targets: &[Option<f32>; 7],
+        all_sources: &[String],
+        core_temps: &[(String, f32)],
+        failing: &[bool; 7],
+        safe_channels: &[bool; 7],
+        write_failing: &[bool; 7],
+        capability: Option<&[CapabilityRow]>,
+        sel: usize,
+        shown: usize,
+        animating: bool,
+        wgpu_active: bool,
+        health_dot: &egui::Color32,
+        exp_tip: &str,
+        quick_save: &mut bool,
+        ovr: &mut FanOverride,
+    ) {
+        let tk = theme::t();
+        // Measure the space this stage ACTUALLY has. Deriving it from
+        // ctx.screen_rect() over-counted by the rail + panel margins, so on a
+        // maximized window the band was wider than the central panel: the
+        // inspector fell outside the clip rect and the right half went black.
+        let avail_w = ui.available_width().max(320.0);
+        let avail_h = ui.available_height().max(360.0);
+
+        let stage_w = avail_w;
+        let stage_h = avail_h;
+        // 44 = channel band, 36 = action row, 12/32 = gaps.
+        let upper_h = (stage_h - 44.0 - 36.0 - 12.0 - 32.0).max(260.0);
+        let narrow = stage_w < 700.0;
+        let core_w = if narrow { stage_w } else { (stage_w * 0.66).min(stage_w - 240.0) };
+        let insp_w = if narrow { stage_w } else { (stage_w - core_w - 16.0).max(200.0) };
+        let core_h = if narrow { upper_h * 0.62 } else { upper_h };
+        let insp_h = if narrow { (upper_h - core_h - 12.0).max(160.0) } else { upper_h };
+
+        let rpm = reading.fans_rpm.get(sel).copied().flatten();
+        let duty = reading.controls_pct.get(sel).copied().flatten();
+        let target = targets.get(sel).copied().flatten();
+        let c = &cfg.channels[sel];
+        let mode_prev = c.mode;
+        let enabled = c.enabled;
+
+        let src_temp = self.resolve_channel(c);
+        let curve_duty = src_temp.map(|t| eval_curve(&c.points, t));
+        let commanded_duty = match c.mode {
+            FanMode::Manual => c.manual_duty,
+            FanMode::Budget => duty.or(target).unwrap_or(0.0),
+            FanMode::Curve => curve_duty.unwrap_or(0.0),
+            FanMode::Auto => duty.unwrap_or(0.0),
+        };
+        let actual_duty = duty.unwrap_or(0.0);
+        // Thermal load arc from the real temperature source (20..95°C → 0..1).
+        let heat = src_temp.map(|t| ((t - 20.0) / 75.0).clamp(0.0, 1.0)).unwrap_or(0.0);
+        let mut warn_level = match src_temp {
+            Some(t) if t >= 78.0 => 1.0,
+            None => 0.6,
+            _ => 0.0,
+        };
+        if safe_channels.get(sel).copied().unwrap_or(false)
+            || write_failing.get(sel).copied().unwrap_or(false)
+        {
+            warn_level = 1.0;
+        }
+
+        // High-frequency impulse: injected on commanded duty or real RPM
+        // change, decayed with stable_dt. No animation while hidden/unfocused.
+        let dt = ctx.input(|i| i.stable_dt).min(0.1);
+        if animating && !theme::reduce_motion() {
+            self.core_time += dt;
+            let d_cmd = (commanded_duty - self.core_last_cmd).abs();
+            let d_rpm = rpm.unwrap_or(0.0) - self.core_last_rpm;
+            if d_cmd > 0.05 || d_rpm.abs() > 1.0 {
+                self.core_impulse =
+                    (self.core_impulse + d_cmd * 0.02 + d_rpm.abs() / 400.0).min(1.0);
+            }
+            self.core_impulse *= (-dt / 0.45).exp();
+            // Same-frame response while dragging: the lag sector carries the
+            // hardware latency, the hero must not add a second visual lag (G9).
+            self.core_display_duty = commanded_duty;
+        } else {
+            self.core_impulse = 0.0;
+            self.core_display_duty = commanded_duty;
+        }
+        self.core_last_cmd = commanded_duty;
+        self.core_last_rpm = rpm.unwrap_or(0.0);
+
+        let hero_size = if core_w <= 420.0 {
+            theme::size::HERO_SMALL
+        } else {
+            theme::size::HERO
+        };
+        let hero_text = match c.mode {
+            FanMode::Budget => format!("{:.0}°", c.budget_c),
+            _ => format!("{:.0}%", self.core_display_duty),
+        };
+        let sub_text = if duty.is_none() && rpm.is_none() {
+            i18n::tr("BIOS 托管 / 无读数").to_string()
+        } else {
+            let rpm_s = rpm.map(|r| format!("{r:.0}")).unwrap_or_else(|| "—".into());
+            let dt_s = match src_temp {
+                Some(t) => format!("{t:.1}°C"),
+                None => "—".into(),
+            };
+            i18n::trf(
+                "实际 {}% · {} rpm · {}",
+                &[&format!("{actual_duty:.0}"), &rpm_s, &dt_s],
+            )
+        };
+        let pulse_active = self
+            .pulse
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .map_or(false, |(ch, until)| ch == sel && Instant::now() < until);
+        let read_only = !enabled || c.mode == FanMode::Auto;
+        let curve_hint = c.mode == FanMode::Curve;
+
+        // --- Core cabin (#12161B, top highlight, 1 px hairline) ---
+        // Reserve the whole upper band ONCE, then split it explicitly into
+        // core | inspector. Allocating them separately on the vertical `ui`
+        // stacked them one above the other (core row 1, inspector row 2
+        // pushed off-screen, right half empty) — the exact bug visible on a
+        // maximized window.
+        let (band_rect, _) = ui.allocate_exact_size(
+            egui::vec2(stage_w, upper_h),
+            egui::Sense::hover(),
+        );
+        let core_rect = egui::Rect::from_min_size(
+            band_rect.min,
+            egui::vec2(core_w, core_h),
+        );
+        let insp_rect = if narrow {
+            egui::Rect::from_min_size(
+                egui::pos2(band_rect.left(), core_rect.bottom() + 12.0),
+                egui::vec2(insp_w, insp_h),
+            )
+        } else {
+            egui::Rect::from_min_size(
+                egui::pos2(band_rect.left() + core_w + 16.0, band_rect.top()),
+                egui::vec2(insp_w, insp_h),
+            )
+        };
+        // Paint the cabin background BEFORE allocating the gauge painter:
+        // `ui.painter()` draws on top of earlier child painters, so a later
+        // rect_filled(core_rect) would completely bury the THERMAL CORE gauge.
+        {
+            let cp = ui.painter();
+            cp.rect_filled(core_rect, egui::Rounding::ZERO, tk.case);
+            theme::box_line(cp, core_rect, tk.hair);
+        }
+        let gauge_rect = core_rect.shrink(24.0);
+        // Paint and interact on the cabin rect directly, with a clip rect
+        // pinned to it. Child-Ui allocation made the gauge's origin depend on
+        // the parent's cursor (the painter landed a few hundred pixels right
+        // of the cabin, so the circle was drawn past the window edge). An
+        // explicit rect + clipped painter cannot drift: the gauge is centred on
+        // the cabin by construction.
+        let grect = gauge_rect;
+        let painter = ui.painter().with_clip_rect(gauge_rect);
+        let resp = ui.allocate_rect(gauge_rect, egui::Sense::click_and_drag());
+        let center = grect.center();
+        {
+            theme::hline(
+                &painter,
+                egui::Rangef::new(core_rect.left(), core_rect.right()),
+                core_rect.top(),
+                tk.highlight,
+            );
+        }
+        painter.text(
+            egui::pos2(core_rect.left() + 16.0, core_rect.top() + 12.0),
+            egui::Align2::LEFT_TOP,
+            i18n::tr("THERMAL CORE"),
+            theme::Weight::Medium.font(theme::size::MICRO),
+            tk.muted,
+        );
+        painter.text(
+            egui::pos2(core_rect.right() - 16.0, core_rect.top() + 12.0),
+            egui::Align2::RIGHT_TOP,
+            &channel_display_name(c),
+            theme::Weight::Medium.font(theme::size::MICRO),
+            tk.fg_soft,
+        );
+
+        // Budget mode maps the arc 0..100 to 40..95 °C; keep hero, drag handle
+        // and arc in the same coordinate space (G7).
+        let core_duty = if c.mode == FanMode::Budget {
+            ((c.budget_c - 40.0) / 0.55).clamp(0.0, 100.0)
+        } else {
+            self.core_display_duty
+        };
+        let u = thermal_core::CoreUniforms {
+            duty: core_duty,
+            heat,
+            rpm: rpm.unwrap_or(0.0),
+            // Single meaning on every path: actual measured duty (0..100),
+            // so the command-vs-measured lag sector always reflects reality (G1).
+            impulse: actual_duty,
+            time: self.core_time,
+            warn_level,
+            reduced_motion: if theme::reduce_motion() { 1.0 } else { 0.0 },
+            active: if enabled { 1.0 } else { 0.35 },
+        };
+        thermal_core::paint_core(
+            &painter,
+            grect,
+            wgpu_active,
+            &u,
+            &hero_text,
+            hero_size,
+            &sub_text,
+            &reading.controls_pct,
+            pulse_active,
+            curve_hint,
+            read_only,
+        );
+
+        // Direct manipulation: pointer angle → 270° arc. Keyboard +/- and
+        // arrows provide an equivalent control.
+        let mut core_cmd: Option<f32> = None;
+        let editable = enabled && matches!(c.mode, FanMode::Manual | FanMode::Budget);
+        if editable {
+            if let Some(ptr) = resp.interact_pointer_pos() {
+                if resp.dragged() || resp.clicked() {
+                    core_cmd = Some(thermal_core::pointer_to_frac(center, ptr) * 100.0);
+                }
+            }
+            let step = ctx.input(|i| {
+                let mut s = 0.0f32;
+                for k in [
+                    egui::Key::ArrowUp,
+                    egui::Key::ArrowRight,
+                    egui::Key::Equals,
+                    egui::Key::Plus,
+                ] {
+                    if i.key_pressed(k) {
+                        s += 2.0;
+                    }
+                }
+                for k in [egui::Key::ArrowDown, egui::Key::ArrowLeft, egui::Key::Minus] {
+                    if i.key_pressed(k) {
+                        s -= 2.0;
+                    }
+                }
+                s
+            });
+            if step != 0.0 {
+                core_cmd = Some((commanded_duty + step).clamp(0.0, 100.0));
+            }
+        } else if curve_hint && resp.clicked() {
+            self.toast = Some((i18n::tr("打开曲线编辑器").to_string(), Instant::now()));
+        } else if resp.clicked() && read_only {
+            self.toast = Some((i18n::tr("BIOS 托管 / 无读数").to_string(), Instant::now()));
+        }
+
+        // --- Inspector (#171B21), scrollable so 960×640 never overflows ---
+        let mut insp_ui =
+            ui.new_child(egui::UiBuilder::new().max_rect(insp_rect.shrink(12.0)));
+        let ip = insp_ui.painter();
+        ip.rect_filled(insp_rect, egui::Rounding::ZERO, tk.case_hi);
+        theme::box_line(ip, insp_rect, tk.hair);
+        let mut inspector_apply = false;
+        let mut inspector_mode_changed = false;
+        let mut open_curve = false;
+        egui::ScrollArea::vertical()
+            .auto_shrink([false, false])
+            .show(&mut insp_ui, |ui| {
+                let c = &mut cfg.channels[sel];
+                ui.label(theme::tracked(
+                    &channel_display_name(c),
+                    theme::size::NUM,
+                    theme::Weight::SemiBold,
+                    text(),
+                    theme::track::TITLE,
+                ));
+                ui.add_space(theme::space::UNIT);
+                let toggle_label = if c.enabled {
+                    i18n::tr("已交给本程序")
+                } else {
+                    i18n::tr("交给本程序")
+                };
+                if theme::action_button(ui, toggle_label, c.enabled, 32.0).clicked() {
+                    c.enabled = !c.enabled;
+                    *quick_save = true;
+                    inspector_apply = true;
+                }
+                ui.add_space(theme::space::UNIT);
+                ui.label(theme::micro(i18n::tr("控制方式"), tk.muted));
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing = egui::vec2(2.0, 2.0);
+                    let mut pick = |ui: &mut egui::Ui, want: FanMode, label: &str| {
+                        if theme::chip(ui, label, c.mode == want).clicked() {
+                            c.mode = want;
+                            *quick_save = true;
+                        }
+                    };
+                    pick(ui, FanMode::Auto, i18n::tr("自动"));
+                    pick(ui, FanMode::Manual, i18n::tr("手动"));
+                    pick(ui, FanMode::Curve, i18n::tr("曲线"));
+                    pick(ui, FanMode::Budget, i18n::tr("预算"));
+                });
+                ui.add_space(theme::space::UNIT);
+                match c.mode {
+                    FanMode::Manual if c.enabled => {
+                        ui.horizontal(|ui| {
+                            ui.label(theme::label(i18n::tr("固定占空"), tk.fg_soft));
+                            let r = ui.add(
+                                egui::Slider::new(&mut c.manual_duty, 0.0..=100.0).suffix(" %"),
+                            );
+                            if r.dragged() {
+                                inspector_apply = true;
+                            }
+                        });
+                    }
+                    FanMode::Budget if c.enabled => {
+                        ui.horizontal(|ui| {
+                            ui.label(theme::label(i18n::tr("温度上限"), tk.fg_soft));
+                            let r = ui.add(
+                                egui::Slider::new(&mut c.budget_c, 40.0..=95.0).suffix(" °C"),
+                            );
+                            if r.dragged() {
+                                inspector_apply = true;
+                            }
+                        });
+                    }
+                    FanMode::Curve if c.enabled => {
+                        if theme::chip(ui, i18n::tr("打开曲线编辑器"), false).clicked() {
+                            open_curve = true;
+                        }
+                    }
+                    _ => {}
+                }
+                if mode_prev != c.mode {
+                    inspector_mode_changed = c.mode == FanMode::Auto;
+                    inspector_apply = true;
+                }
+                ui.add_space(theme::space::UNIT);
+                ui.label(theme::micro(i18n::tr("温度来源"), tk.muted));
+                let real_keys: Vec<String> = all_sources
+                    .iter()
+                    .filter(|k| {
+                        !(k.contains("PECI")
+                            && !reading.temps.iter().any(|(n, _)| n.contains("PECI")))
+                    })
+                    .cloned()
+                    .collect();
+                let mut single = c.source.clone();
+                if single.contains("PECI")
+                    && !reading.temps.iter().any(|(n, _)| n.contains("PECI"))
+                    && !core_temps.is_empty()
+                {
+                    single = "cpu:0".to_string();
+                    c.source = single.clone();
+                    *quick_save = true;
+                }
+                if source_combo(ui, sel, &mut single, &real_keys) {
+                    c.source = single;
+                    c.sources.clear();
+                    *quick_save = true;
+                }
+                ui.add_space(theme::space::UNIT);
+                // Collapsible detailed settings — every knob preserved.
+                let mut detail_open = self.detail_open;
+                let detail = egui::CollapsingHeader::new(theme::micro(
+                    if detail_open {
+                        i18n::tr("收起详细设置")
+                    } else {
+                        i18n::tr("详细设置")
+                    },
+                    tk.muted,
+                ))
+                .id_salt("detail-settings")
+                .default_open(detail_open)
+                .show(ui, |ui| {
+                    // Header click toggles the header's own expanded state;
+                    // track it via CollapsingHeader's response below instead.
+                    ui.horizontal(|ui| {
+                        if ui
+                            .checkbox(&mut c.enabled, theme::label(i18n::tr("交给本程序"), tk.fg))
+                            .changed()
+                        {
+                            *quick_save = true;
+                        }
+                        if ui
+                            .checkbox(&mut c.protected, theme::label(i18n::tr("保护"), tk.fg_soft))
+                            .changed()
+                        {
+                            *quick_save = true;
+                        }
+                    });
+                    if !c.sources.is_empty() {
+                        ui.label(theme::micro(i18n::tr("多源合成"), tk.muted));
+                        ui.horizontal_wrapped(|ui| {
+                            for key in &real_keys {
+                                let on = c.sources.iter().any(|k| k == key);
+                                if theme::chip_raw(ui, key, on, tk.fg_soft).clicked() {
+                                    if on {
+                                        c.sources.retain(|k| k != key);
+                                    } else {
+                                        c.sources.push(key.clone());
+                                    }
+                                    *quick_save = true;
+                                }
+                            }
+                        });
+                        let mut pick = |ui: &mut egui::Ui, want: SourceCombine, label: &str| {
+                            if theme::chip(ui, label, c.combine == want).clicked() {
+                                c.combine = want;
+                                *quick_save = true;
+                            }
+                        };
+                        ui.horizontal(|ui| {
+                            pick(ui, SourceCombine::Max, i18n::tr("取最大"));
+                            pick(ui, SourceCombine::Avg, i18n::tr("取平均"));
+                        });
+                    }
+                    ui.add_space(theme::space::HALF);
+                    ui.label(theme::micro(i18n::tr("响应调优"), tk.muted));
+                    let mut field = |ui: &mut egui::Ui,
+                                     label: &str,
+                                     value: &mut f32,
+                                     max: f32,
+                                     suffix: &str,
+                                     decimals: usize| {
+                        ui.horizontal(|ui| {
+                            ui.label(theme::label(label, tk.fg_soft));
+                            let (_, resp) = theme::number_field(
+                                ui, value, 0.0..=max, suffix, decimals, 88.0,
+                            );
+                            if resp.changed() {
+                                *quick_save = true;
+                            }
+                        });
+                    };
+                    field(ui, i18n::tr("迟滞"), &mut c.hysteresis_c, 10.0, " °C", 1);
+                    field(ui, i18n::tr("升速上限"), &mut c.ramp_up_pct_s, 200.0, " %/s", 0);
+                    field(ui, i18n::tr("降速上限"), &mut c.ramp_down_pct_s, 200.0, " %/s", 0);
+                    let mut smooth = ((1.0 - c.ema_alpha.clamp(0.1, 1.0)) * 100.0).round();
+                    ui.horizontal(|ui| {
+                        ui.label(theme::label(i18n::tr("平滑"), tk.fg_soft));
+                        let (_, resp) =
+                            theme::number_field(ui, &mut smooth, 0.0..=90.0, " %", 0, 88.0);
+                        if resp.changed() {
+                            c.ema_alpha = 1.0 - smooth / 100.0;
+                            *quick_save = true;
+                        }
+                    });
+                    if ui
+                        .checkbox(
+                            &mut c.spin_up,
+                            theme::label(i18n::tr("启动助推（从静止短暂全速）"), tk.fg_soft),
+                        )
+                        .changed()
+                    {
+                        *quick_save = true;
+                    }
+                });
+                if detail.header_response.clicked() {
+                    detail_open = !detail_open;
+                }
+                self.detail_open = detail_open;
+
+                // --- Live trace: what this channel was asked to do vs. what it
+                // actually did over the last ~96 s, plus the three numbers that
+                // matter right now. Fills the inspector's lower half with data
+                // instead of empty panel.
+                ui.add_space(theme::space::UNIT);
+                ui.label(theme::micro(i18n::tr("实时"), tk.muted));
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing = egui::vec2(18.0, 2.0);
+                    let rpm_s = rpm.map(|r| format!("{r:.0}")).unwrap_or_else(|| "—".into());
+                    let mut stat = |ui: &mut egui::Ui, name: &str, value: String, color| {
+                        ui.vertical(|ui| {
+                            ui.label(theme::micro(name, tk.muted));
+                            ui.label(theme::num(
+                                &value,
+                                theme::size::NUM,
+                                theme::Weight::SemiBold,
+                                color,
+                            ));
+                        });
+                    };
+                    stat(ui, i18n::tr("指令"), format!("{commanded_duty:.0}%"), tk.fg);
+                    stat(ui, i18n::tr("实测"), format!("{actual_duty:.0}%"), tk.silver);
+                    stat(ui, i18n::tr("转速"), rpm_s, tk.fg);
+                });
+                let hist: Vec<f32> = self
+                    .duty_hist
+                    .get(sel)
+                    .map(|h| h.iter().copied().collect())
+                    .unwrap_or_default();
+                let (trace_rect, _) = ui.allocate_exact_size(
+                    egui::vec2(ui.available_width(), 96.0),
+                    egui::Sense::hover(),
+                );
+                let tp = ui.painter().with_clip_rect(trace_rect);
+                tp.rect_filled(trace_rect, egui::Rounding::ZERO, tk.case);
+                theme::box_line(&tp, trace_rect, tk.hair);
+                theme::hline(
+                    &tp,
+                    egui::Rangef::new(trace_rect.left() + 8.0, trace_rect.right() - 8.0),
+                    trace_rect.bottom() - 8.0,
+                    tk.line_dim,
+                );
+                theme::spark(
+                    &tp,
+                    trace_rect.shrink2(egui::vec2(8.0, 10.0)),
+                    &hist,
+                    0.0,
+                    100.0,
+                    tk.silver,
+                );
+                ui.label(theme::micro(i18n::tr("占空历史 · 约 96 秒"), tk.muted));
+
+                if safe_channels.get(sel).copied().unwrap_or(false)
+                    || failing.get(sel).copied().unwrap_or(false)
+                    || write_failing.get(sel).copied().unwrap_or(false)
+                {
+                    ui.add_space(theme::space::HALF);
+                    if safe_channels.get(sel).copied().unwrap_or(false) {
+                        theme::status_badge(
+                            ui,
+                            &i18n::trf("温度源失效 · 安全占空 {}%", &[&format!("{SAFE_DUTY:.0}")]),
+                            warn(),
+                        );
+                    } else if failing.get(sel).copied().unwrap_or(false) {
+                        theme::status_badge(ui, i18n::tr("温度源异常"), warn());
+                    }
+                    if write_failing.get(sel).copied().unwrap_or(false) {
+                        theme::status_badge(ui, i18n::tr("写入失败"), hot());
+                    }
+                }
+            });
+
+        if let Some(v) = core_cmd {
+            match cfg.channels[sel].mode {
+                FanMode::Manual => {
+                    cfg.channels[sel].manual_duty = v.clamp(0.0, 100.0);
+                    self.apply_channel(sel, cfg);
+                    *quick_save = true;
+                }
+                FanMode::Budget => {
+                    cfg.channels[sel].budget_c = 40.0 + v.clamp(0.0, 100.0) * 0.55;
+                    *quick_save = true;
+                }
+                _ => {}
+            }
+        }
+        if open_curve {
+            self.switch_view(View::Curve, animating);
+        }
+        if inspector_mode_changed {
+            self.restore_channel_auto(sel, cfg);
+        } else if inspector_apply {
+            self.apply_channel(sel, cfg);
+        }
+
+        // --- Channel switch band: 44 px single row, up to 4 segments ---
+        ui.add_space(12.0);
+        let (band_rect, _) = ui.allocate_exact_size(egui::vec2(stage_w, 44.0), egui::Sense::hover());
+        let seg_n = shown.min(4).max(1);
+        let seg_w = band_rect.width() / seg_n as f32;
+        let mut picked: Option<usize> = None;
+        let band_p = ui.painter();
+        band_p.rect_filled(band_rect, egui::Rounding::ZERO, tk.case);
+        theme::box_line(band_p, band_rect, tk.hair);
+        for i in 0..seg_n {
+            let r = egui::Rect::from_min_size(
+                egui::pos2(band_rect.left() + i as f32 * seg_w, band_rect.top()),
+                egui::vec2(seg_w, 44.0),
+            );
+            let seg_rect = r.shrink2(egui::vec2(4.0, 2.0));
+            let resp = ui.allocate_rect(seg_rect, egui::Sense::click());
+            let active = i == sel;
+            let p = ui.painter();
+            let fill = if active {
+                egui::Color32::from_rgb(0x1B, 0x20, 0x27)
+            } else if resp.hovered() {
+                tk.panel_hi
+            } else {
+                tk.case
+            };
+            p.rect_filled(seg_rect, egui::Rounding::ZERO, fill);
+            theme::box_line(p, seg_rect, if active { tk.accent } else { tk.hair });
+            if active {
+                p.circle_filled(
+                    egui::pos2(seg_rect.left() + 8.0, seg_rect.center().y),
+                    3.0_f32,
+                    tk.silver,
+                );
+            }
+            let rpm_s = reading
+                .fans_rpm
+                .get(i)
+                .copied()
+                .flatten()
+                .map(|v| format!("{v:.0}"))
+                .unwrap_or_else(|| "—".into());
+            let pct_s = reading
+                .controls_pct
+                .get(i)
+                .copied()
+                .flatten()
+                .map(|v| format!("{v:.0}%"))
+                .unwrap_or_else(|| "—".into());
+            let txt = i18n::trf("通道 {} · {} · {}", &[&format!("{i:02}"), &rpm_s, &pct_s]);
+            let job = theme::tracked(
+                &txt,
+                theme::size::MICRO,
+                if active { theme::Weight::SemiBold } else { theme::Weight::Medium },
+                if active { tk.silver } else { tk.muted },
+                0.2,
+            );
+            let galley = ui.fonts(|f| f.layout_job(job));
+            p.galley(
+                egui::pos2(seg_rect.left() + 18.0, seg_rect.top() + 8.0),
+                galley,
+                if active { tk.silver } else { tk.muted },
+            );
+            let duty_pct = reading.controls_pct.get(i).copied().flatten().unwrap_or(0.0);
+            let bar = egui::Rect::from_min_size(
+                egui::pos2(seg_rect.left() + 2.0, seg_rect.bottom() - 5.0),
+                egui::vec2(
+                    (seg_rect.width() - 4.0) * (duty_pct / 100.0).clamp(0.0, 1.0),
+                    2.0,
+                ),
+            );
+            p.rect_filled(bar, egui::Rounding::ZERO, if active { tk.silver } else { tk.accent });
+            if resp.clicked() && i != sel {
+                picked = Some(i);
+            }
+        }
+        if let Some(i) = picked {
+            self.selected_fan = i;
+        }
+
+        // --- Bottom action row: 36 px ---
+        ui.add_space(12.0);
+        ui.horizontal(|ui| {
+            ui.set_height(36.0);
+            if theme::action_button(ui, i18n::tr("保存配置"), true, 28.0).clicked() {
+                let msg = save_toast(cfg, i18n::tr("配置已保存").into());
+                self.toast = Some((msg, Instant::now()));
+            }
+            if theme::action_button(ui, i18n::tr("静音"), false, 28.0).clicked() {
+                let (old, new) = self.change_override(OverrideChoice::Quiet);
+                apply_override_effect(&self.nct, cfg, &reading.temps, snap, old, new);
+                self.toast = Some((save_toast(cfg, i18n::tr("已静音（40%）").into()), Instant::now()));
+            }
+            if theme::action_button(ui, i18n::tr("全速"), false, 28.0).clicked() {
+                let (old, new) = self.change_override(OverrideChoice::Full);
+                apply_override_effect(&self.nct, cfg, &reading.temps, snap, old, new);
+                self.toast = Some((save_toast(cfg, i18n::tr("已全速（100%）").into()), Instant::now()));
+            }
+            if theme::action_button(ui, i18n::tr("恢复 BIOS"), false, 28.0).clicked() {
+                let (old, new) = self.change_override(OverrideChoice::Restore);
+                apply_override_effect(&self.nct, cfg, &reading.temps, snap, old, new);
+                self.restore_all_auto(cfg, ovr);
+                self.toast = Some((save_toast(cfg, i18n::tr("已交还 BIOS 控制").into()), Instant::now()));
+            }
+            if crate::config::fan_control_locked() {
+                if theme::action_button(ui, i18n::tr("仍然启用（风险自负）"), false, 28.0).clicked() {
+                    cfg.allow_laptop_fan_control = true;
+                    crate::config::apply_laptop_lockout(cfg);
+                    self.toast = Some((
+                        save_toast(cfg, i18n::tr("已允许在便携设备上控制风扇（风险自负）").into()),
+                        Instant::now(),
+                    ));
+                    glog("laptop fan control enabled by user");
+                }
+            }
+            // Identify: 3 s full-speed pulse
+            if theme::action_button(ui, i18n::tr("识别"), false, 28.0).clicked() {
+                *self.pulse.lock().unwrap_or_else(|e| e.into_inner()) =
+                    Some((sel, Instant::now() + Duration::from_secs(3)));
+                self.toast = Some((
+                    i18n::trf(
+                        "{}:满速 3 秒 —— 注意听/看是哪一个",
+                        &[&channel_display_name(&cfg.channels[sel])],
+                    ),
+                    Instant::now(),
+                ));
+            }
+            // Hardware capability / first-run info in a collapsible drawer.
+            if let Some(rows) = capability {
+                let drawer = egui::CollapsingHeader::new(
+                    theme::micro(i18n::tr("硬件能力"), tk.muted),
+                )
+                .id_salt("capability-drawer")
+                .show(ui, |ui| {
+                    for row in rows {
+                        ui.horizontal(|ui| {
+                            theme::status_badge(
+                                ui,
+                                if row.ok { "✓" } else { "–" },
+                                if row.ok { tk.silver } else { tk.line_dim },
+                            );
+                            ui.label(theme::label(&row.name, tk.fg));
+                            ui.label(theme::label(&row.detail, tk.fg_soft));
+                        });
+                    }
+                    if theme::chip(ui, i18n::tr("知道了"), false).clicked() {
+                        cfg.first_run_done = true;
+                        self.toast = Some((
+                            save_toast(cfg, i18n::tr("开始使用提示已关闭").into()),
+                            Instant::now(),
+                        ));
+                    }
+                });
+                let _ = drawer;
+            }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let (dr, dresp) =
+                    ui.allocate_exact_size(egui::vec2(12.0, 28.0), egui::Sense::hover());
+                ui.painter().circle_filled(dr.center(), 3.0, *health_dot);
+                dresp.on_hover_text(exp_tip);
+            });
+        });
+    }
+
 }
 
 impl eframe::App for App {
-    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+    fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
+        let wgpu_active = frame.wgpu_render_state().is_some();
         // Publish this attempt's context for the tray / sentinel threads, so a
         // renderer fallback is picked up without restarting those threads.
         *self.ctx_slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(ctx.clone());
+        // ---- first-frame settle (once): zoom, then fill the work area ----
+        // `apply_ui_scale` ran before the window reported its real DPI, so the
+        // zoom factor was derived from native = 1.0. Re-apply now that the real
+        // value is known, then let `fit_window` size the panel — done here, not
+        // in the channel stage, so every tab starts on a full-size window.
+        if !self.window_fitted {
+            self.window_fitted = true;
+            apply_ui_scale(ctx, self.cfg.lock().unwrap_or_else(|e| e.into_inner()).ui_scale);
+        }
+        self.fit_window(ctx);
         // graceful maintenance stop: exit through the normal path (daemon
         // takes over) so the driver is released cleanly; the config file is
         // deliberately left as-is on disk during a maintenance exit
@@ -4078,10 +5131,9 @@ impl eframe::App for App {
         if animating && !theme::reduce_motion() {
             self.spin_phase += ctx.input(|i| i.stable_dt).min(0.1);
         }
-        let spin_t = if theme::reduce_motion() { 0.0 } else { self.spin_phase };
+        let _spin_t = if theme::reduce_motion() { 0.0 } else { self.spin_phase };
         // boot ceremony runs on the wall clock: focus must never hold the UI
         // hostage
-        let boot_t = self.boot_start.elapsed().as_secs_f32();
 
         // Intercept the window X button: closing the window must NEVER kill
         // the control loop (the fan duty is being written from this process).
@@ -4143,6 +5195,12 @@ impl eframe::App for App {
             }
         }
         all_sources.extend(reading.temps.iter().map(|(n, _)| format!("nct:{n}")));
+        // ITE boards have no PECI; expose the MSR CPU temperature as a real
+        // source so a channel can be bound to `cpu:0` (and the default PECI
+        // key still resolves via the fallback in control::resolve).
+        if !core_temps.is_empty() {
+            all_sources.push("cpu:0".to_string());
+        }
         for d in &snap.drive_infos {
             all_sources.push(format!("nvme:{}", d.index));
         }
@@ -4155,13 +5213,13 @@ impl eframe::App for App {
         // alert banner: control-pass channel faults first (highest priority),
         // then the thermal alerts
         let mut alerts = channel_status_alerts(safe_channels, write_failing);
-        alerts.extend(build_alerts(&reading.temps, &drive_temps));
+        alerts.extend(build_alerts(&reading.temps, &core_temps, &drive_temps));
 
         // power roll-up for the rail/instruments; the platform estimate is
         // fetched (borrowed from the cache) only right before the sensor rail
         // renders, so the mutable borrow does not span the rest of the frame
-        let measured = measured_power(&snap.cpu_power, &snap.gpu_samples);
-        let est_fans = self.nct.fan_count();
+        let _measured = measured_power(&snap.cpu_power, &snap.gpu_samples);
+        let _est_fans = self.nct.fan_count();
 
         // first-run capability checklist (plain data assembled once, drawn at
         // the top of the overview stage when the flag is still unset)
@@ -4176,7 +5234,7 @@ impl eframe::App for App {
                     None => (false, self.rgb_note.clone()),
                 }
             };
-            let cpu_temp_ok = reading.temps.iter().any(|(n, _)| n.contains("PECI"));
+            let cpu_temp_ok = cpu_temperature(&reading.temps, &core_temps).is_some();
             let gpu_name = snap.gpu_samples.first().map(|g| g.name.as_str());
             let font_name = theme::cjk_font_name();
             Some(capability_rows(
@@ -4197,1791 +5255,293 @@ impl eframe::App for App {
             None
         };
 
-        // Boot self-test log, built from the *real* machine state (drawn as an
-        // overlay at the very end of update, after cfg is published back).
-        let boot_lines: Option<Vec<String>> = if !theme::reduce_motion() && boot_t < BOOT_DUR {
+        // Boot self-test log: written to the GUI log only, no visual overlay.
+        if !theme::reduce_motion() {
             let armed = cfg
                 .channels
                 .iter()
                 .filter(|c| c.managed() && matches!(c.mode, FanMode::Budget))
                 .count();
-            Some(vec![
-                i18n::tr("FAN-TUNE · 风扇调校台 · SELF-TEST").to_string(),
-                i18n::trf("RING0 后端 ·················· {}", &[&chip]),
-                i18n::trf("风扇通道 ···················· {}", &[&format!("{fans:02}")]),
-                i18n::trf(
-                    "温度源 ······················ NCT {} · NVME {} · GPU {}",
-                    &[
-                        &reading.temps.len(),
-                        &snap.drives.len(),
-                        &if snap.gpus.is_empty() {
-                            i18n::tr("无")
-                        } else {
-                            i18n::tr("在线")
-                        },
-                    ],
-                ),
-                i18n::trf(
-                    "控制档位 ···················· {}",
-                    &[&match cfg.profile {
-                        FanProfile::Standard => i18n::tr("标准"),
-                        FanProfile::Gaming => i18n::tr("游戏"),
-                        FanProfile::Server => i18n::tr("服务器"),
-                    }],
-                ),
-                i18n::trf(
-                    "闭环预算 ···················· {}",
-                    &[&if armed > 0 {
-                        i18n::trf("{} 通道 ARMED", &[&armed])
-                    } else {
-                        i18n::tr("未启用").to_string()
-                    }],
-                ),
-                i18n::trf(
-                    "调色板 ······················ {}",
-                    &[&theme::theme_id().to_uppercase()],
-                ),
-                i18n::tr("自检完成 ····················· LIVE").to_string(),
-            ])
+            glog(&format!(
+                "self-test: chip={chip} fans={fans:02} temps={} drives={} gpus={} budget_armed={armed} backend={}",
+                reading.temps.len(),
+                snap.drives.len(),
+                snap.gpus.len(),
+                backend_label(cfg.backend),
+            ));
+        }
+
+        // ------- THERMAL CORE v2: 3-zone responsive instrument -------
+        // One top bar, one sensor rail, one stage. The single pure-white
+        // anchor is the operable 270° core; everything else recedes into
+        // grey and 1 px hairlines.
+        let tk = theme::t();
+        let (clock, _dateline) = clock_strings();
+        let shown = self
+            .nct
+            .fan_count()
+            .min(cfg.channels.len())
+            .min(reading.fans_rpm.len())
+            .min(reading.controls_pct.len())
+            .min(targets.len());
+        if self.selected_fan >= shown && shown > 0 {
+            self.selected_fan = shown - 1;
+        }
+        let sel = self.selected_fan.min(shown.saturating_sub(1));
+        let cpu_t = cpu_temperature(&reading.temps, &core_temps);
+        // G6: reserve red for stale data and critical alerts; ordinary warnings
+        // (65 C drive, 85 C CPU, safe duty) are amber, per the color budget.
+        let health_bad = !alerts.is_empty() || age >= 3.0;
+        let health_dot = if age >= 3.0 {
+            hot()
+        } else if alerts.iter().any(|a| a.contains("85") || a.contains(&i18n::tr("写入失败"))) {
+            hot()
+        } else if !alerts.is_empty() {
+            warn()
         } else {
-            None
+            silver()
+        };
+        let health_tip = if !alerts.is_empty() {
+            alerts.join(" · ")
+        } else if age >= 3.0 {
+            i18n::tr("数据未更新").to_string()
+        } else {
+            i18n::trf("{} · {} 路通道 · 正常", &[&chip, &format!("{shown}")])
+        };
+        let exp_tip = if self.nct.is_experimental() {
+            format!("{}\n{}", i18n::tr("实验性芯片支持：未在真机验证"), health_tip)
+        } else {
+            health_tip.clone()
         };
 
-        // ------- header: a two-row HUD -------
-        //
-        // Row 1 carries identity (wordmark, view tabs, clock), row 2 the live
-        // context (chip, average duty, control profile, link state). Hairlines
-        // separate them - no fills, no rounded cards, no shadows.
-        let tk = theme::t();
-        let (clock, dateline) = clock_strings();
-        let avg_duty = average_duty(&reading.controls_pct).unwrap_or(0.0);
-
-        egui::TopBottomPanel::top("hud")
-            .frame(egui::Frame::none().fill(bg()))
+        // ---- Zone 1: 48 px top bar, 1 px bottom hairline ----
+        egui::TopBottomPanel::top("topbar")
+            .frame(
+                egui::Frame::none()
+                    .fill(tk.bg)
+                    .inner_margin(egui::Margin::symmetric(16.0, 8.0))
+                    .stroke(egui::Stroke::new(1.0_f32, tk.hair)),
+            )
             .show(ctx, |ui| {
-                ui.spacing_mut().item_spacing = egui::vec2(theme::space::UNIT, 0.0);
-
-                // ---- row 1: wordmark - view tabs - clock ----
-                let r1 = ui
-                    .horizontal(|ui| {
-                        ui.add_space(theme::space::GUTTER);
-                        let (mark, _) =
-                            ui.allocate_exact_size(egui::vec2(20.0, 20.0), egui::Sense::hover());
-                        theme::box_line(ui.painter(), mark, tk.hair);
-                        let spin = spin_t * (0.8 + avg_duty / 100.0 * 2.4);
-                        draw_fan_icon(ui.painter(), mark.center(), 6.0, accent(), spin);
-                        ui.add_space(theme::space::UNIT);
-                        ui.label(theme::tracked(
-                            "FAN-TUNE",
-                            theme::size::TITLE,
-                            theme::Weight::SemiBold,
-                            text(),
-                            theme::track::WORDMARK,
-                        ));
-                        ui.add_space(theme::space::COL);
-                        for (v, num, name) in View::all() {
-                            if theme::chip(ui, &format!("{num} {name}"), self.view == v).clicked() {
-                                self.switch_view(v, animating);
-                            }
-                        }
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            ui.add_space(theme::space::GUTTER);
-                            ui.label(theme::micro(&dateline, text_dim()));
-                            ui.add_space(theme::space::COL);
-                            ui.label(theme::num(
-                                &clock,
-                                theme::size::TITLE,
-                                theme::Weight::Regular,
-                                text(),
-                            ));
-                        });
-                    })
-                    .response
-                    .rect;
-                theme::hline(
-                    ui.painter(),
-                    egui::Rangef::new(r1.left(), r1.right()),
-                    r1.bottom(),
-                    tk.hair,
-                );
-
-                // ---- row 2: chip + average duty - profile - link ----
-                let r2 = ui
-                    .horizontal(|ui| {
-                        ui.add_space(theme::space::GUTTER);
-                        let (dot, _) =
-                            ui.allocate_exact_size(egui::vec2(8.0, 8.0), egui::Sense::hover());
-                        ui.painter().rect_filled(dot, egui::Rounding::ZERO, accent());
-                        ui.add_space(theme::space::HALF);
-                        let chip_line = if self.nct.is_experimental() {
-                            format!(
-                                "{chip} · AVG DUTY {avg_duty:.0}% · {}",
-                                i18n::tr("实验性芯片支持：未在真机验证")
-                            )
-                        } else {
-                            format!("{chip} · AVG DUTY {avg_duty:.0}%")
-                        };
-                        ui.label(theme::micro(&chip_line, text_dim()));
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            ui.add_space(theme::space::GUTTER);
-                            let live = age < 3.0;
-                            let (lamp, _) =
-                                ui.allocate_exact_size(egui::vec2(6.0, 6.0), egui::Sense::hover());
-                            // The lamp breathes while the link is up — but only
-                            // while someone is watching: `spin_t` freezes with the
-                            // `animating` gate, so a hidden window pays nothing.
-                            let beat = if live && animating {
-                                0.55 + 0.45 * (spin_t * std::f32::consts::TAU / 1.6).sin()
-                            } else {
-                                1.0
-                            };
-                            ui.painter().rect_filled(
-                                lamp,
-                                egui::Rounding::ZERO,
-                                if live {
-                                    accent().gamma_multiply(beat)
-                                } else {
-                                    hot()
-                                },
-                            );
-                            ui.add_space(theme::space::HALF);
-                            ui.label(theme::micro(
-                                if live { "LIVE" } else { "NO DATA" },
-                                if live { text_dim() } else { hot() },
-                            ));
-                            ui.add_space(theme::space::COL);
-                            // nested left-to-right row: inside the header's
-                            // right-to-left layout the chips would otherwise
-                            // land in reverse reading order
-                            ui.horizontal(|ui| {
-                            for (p, label, tip) in [
-                                (
-                                    FanProfile::Standard,
-                                    i18n::tr("标准"),
-                                    i18n::tr("每条通道按自己的曲线 / 手动 / 自动运行"),
-                                ),
-                                (
-                                    FanProfile::Gaming,
-                                    i18n::tr("游戏"),
-                                    i18n::tr("更早响应：曲线按“温度 +5°C”提前拉\n（偏移量 gaming_temp_offset 可在 fantune.json 调整）"),
-                                ),
-                                (
-                                    FanProfile::Server,
-                                    i18n::tr("服务器"),
-                                    i18n::tr("长期稳定优先：限速 3%/s + 迟滞 3°C + 平滑\n通道温度 ≥85°C 时强制 100%（server_guard_c 可调）"),
-                                ),
-                            ] {
-                                let on = cfg.profile == p;
-                                if theme::chip(ui, label, on).on_hover_text(tip).clicked() && !on {
-                                    cfg.profile = p;
-                                    let msg = match p {
-                                        FanProfile::Standard => i18n::tr("已切回标准模式").to_string(),
-                                        FanProfile::Gaming => {
-                                            i18n::tr("游戏模式：曲线按 +5°C 提前响应").to_string()
-                                        }
-                                        FanProfile::Server => {
-                                            i18n::tr("服务器模式：缓跟随（限速+迟滞+平滑）").to_string()
-                                        }
-                                    };
-                                    self.toast = Some((save_toast(&cfg, msg), Instant::now()));
-                                }
-                            }
-                            });
-                        });
-                    })
-                    .response
-                    .rect;
-                // A heavy rule closes the header: the reference separates its
-                // chrome from the stage with a 2 px line, not another hairline.
-                theme::hline(
-                    ui.painter(),
-                    egui::Rangef::new(r2.left(), r2.right()),
-                    r2.bottom(),
-                    tk.line_dim,
-                );
-            });
-
-        // ------- alert banner: hazard tape -------
-        if !alerts.is_empty() {
-            egui::TopBottomPanel::top("alerts")
-                .frame(egui::Frame::none().fill(bg()))
-                .show(ctx, |ui| {
-                    let (bar, _) = ui.allocate_exact_size(
-                        egui::vec2(ui.available_width(), 24.0),
-                        egui::Sense::hover(),
-                    );
-                    let tape = egui::Rect::from_min_size(bar.min, egui::vec2(84.0, bar.height()));
-                    theme::hazard_stripes(ui.painter(), tape, 7.0, hot(), bg());
-                    let p = ui.painter();
-                    p.text(
-                        egui::Pos2::new(bar.left() + 12.0, bar.center().y),
-                        egui::Align2::LEFT_CENTER,
-                        "ALERT",
-                        theme::Weight::SemiBold.font(theme::size::MICRO),
-                        bg(),
-                    );
-                    p.text(
-                        egui::Pos2::new(bar.left() + 100.0, bar.center().y),
-                        egui::Align2::LEFT_CENTER,
-                        alerts.join("   ·   "),
-                        theme::Weight::Medium.font(theme::size::LABEL),
-                        hot(),
-                    );
-                });
-        }
-
-        // ------- laptop lock banner: portable hardware is monitor-only -------
-        if crate::config::fan_control_locked() {
-            let mut enable = false;
-            egui::TopBottomPanel::top("laptop_lock")
-                .frame(egui::Frame::none().fill(bg()))
-                .show(ctx, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.add_space(theme::space::GUTTER);
-                        let (tape, _) = ui.allocate_exact_size(
-                            egui::vec2(84.0, 22.0),
-                            egui::Sense::hover(),
-                        );
-                        theme::hazard_stripes(ui.painter(), tape, 7.0, warn(), bg());
-                        ui.painter().text(
-                            tape.center(),
-                            egui::Align2::CENTER_CENTER,
-                            "LOCKED",
-                            theme::Weight::SemiBold.font(theme::size::MICRO),
-                            bg(),
-                        );
-                        ui.add_space(theme::space::UNIT);
-                        ui.label(theme::micro(
-                            i18n::tr("笔记本/便携设备：默认只监测不控速（风扇由主板 EC 控制，写错寄存器风险高）"),
-                            warn(),
-                        ));
-                        if theme::chip(ui, i18n::tr("仍然启用（风险自负）"), false)
-                            .on_hover_text(i18n::tr("解锁所有风扇写入。仅在确认本机 SuperIO 寄存器安全时使用"))
-                            .clicked()
-                        {
-                            enable = true;
-                        }
-                    });
-                });
-            if enable {
-                cfg.allow_laptop_fan_control = true;
-                crate::config::apply_laptop_lockout(&cfg);
-                let msg = save_toast(
-                    &cfg,
-                    i18n::tr("已允许在便携设备上控制风扇（风险自负）").to_string(),
-                );
-                self.toast = Some((msg, Instant::now()));
-                glog("laptop fan control enabled by user");
-            }
-        }
-
-        // ------- readout strip: six instruments -------
-        egui::TopBottomPanel::top("readouts")
-            .frame(egui::Frame::none().fill(bg()))
-            .show(ctx, |ui| {
-                let cpu_t = reading
-                    .temps
-                    .iter()
-                    .find(|(n, _)| n.contains("PECI"))
-                    .map(|(_, t)| *t);
-                let hottest_nvme = snap.drives.iter().max_by(|a, b| a.1.total_cmp(&b.1));
-                let pump_rpm = reading.fans_rpm.get(5).copied().flatten();
-                let max_duty = reading
-                    .controls_pct
-                    .iter()
-                    .filter_map(|x| *x)
-                    .fold(0.0f32, f32::max);
-
-                let gpu_now = snap.gpu_samples.first();
-                let gpu_label = match gpu_now.and_then(|g| g.util_pct) {
-                    Some(u) => format!("GPU TEMP · LOAD {u:.0}%"),
-                    None => "GPU TEMP".to_string(),
-                };
-                let gpu_temp = gpu_now.and_then(|g| g.temp_c);
-                let instruments: Vec<(String, String, &'static str, egui::Color32)> = vec![
-                    (
-                        "CPU TEMP · PECI".to_string(),
-                        cpu_t.map(|t| format!("{t:.1}")).unwrap_or_else(|| "—".into()),
-                        "°C",
-                        cpu_t.map(temp_color).unwrap_or(text_dim()),
-                    ),
-                    (
-                        gpu_label,
-                        gpu_temp.map(|t| format!("{t:.1}")).unwrap_or_else(|| "—".into()),
-                        "°C",
-                        gpu_temp.map(temp_color).unwrap_or(text_dim()),
-                    ),
-                    (
-                        "HOTTEST NVME".to_string(),
-                        hottest_nvme
-                            .map(|(_, t, _)| format!("{t:.1}"))
-                            .unwrap_or_else(|| "—".into()),
-                        "°C",
-                        hottest_nvme
-                            .map(|(_, t, _)| temp_color(*t))
-                            .unwrap_or(text_dim()),
-                    ),
-                    (
-                        "PUMP · 5.5K=MAX".to_string(),
-                        pump_rpm.map(|v| format!("{v:.0}")).unwrap_or_else(|| "—".into()),
-                        "RPM",
-                        pump_rpm
-                            .map(|v| if v > 4500.0 { text() } else { warn() })
-                            .unwrap_or(text_dim()),
-                    ),
-                    (
-                        "MAX DUTY".to_string(),
-                        format!("{max_duty:.0}"),
-                        "%",
-                        if max_duty >= 90.0 { hot() } else { accent() },
-                    ),
-                    (
-                        i18n::tr("POWER · 实测").to_string(),
-                        measured
-                            .total_w
-                            .map(|w| format!("{w:.0}"))
-                            .unwrap_or_else(|| "—".into()),
-                        "W",
-                        if measured.total_w.is_some() {
-                            theme::t().fg_soft
-                        } else {
-                            text_dim()
-                        },
-                    ),
-                ];
-
-                let mut rects: Vec<egui::Rect> = Vec::new();
                 ui.horizontal(|ui| {
-                    ui.add_space(theme::space::GUTTER);
-                    let n_inst = instruments.len() as f32;
-                    let w = ((ui.available_width() - theme::space::GUTTER * 2.0) / n_inst
-                        - theme::space::COL)
-                        .max(88.0);
-                    for (label, value, unit, color) in instruments {
-                        rects.push(theme::readout(ui, &label, &value, unit, color, w));
-                        ui.add_space(theme::space::COL);
+                    ui.set_height(theme::space::HEADER - 16.0);
+                    ui.label(theme::tracked(
+                        i18n::tr("fan-tune · 风扇调校"),
+                        theme::size::NUM,
+                        theme::Weight::SemiBold,
+                        text(),
+                        theme::track::WORDMARK,
+                    ));
+                    ui.add_space(theme::space::COL);
+                    for (v, _num, name) in View::all() {
+                        if theme::tab_chip(ui, name, self.view == v, 26.0).clicked() {
+                            self.switch_view(v, animating);
+                        }
                     }
-                });
-                for pair in rects.windows(2) {
-                    let x = (pair[0].right() + pair[1].left()) / 2.0;
-                    theme::vline(
-                        ui.painter(),
-                        x,
-                        egui::Rangef::new(pair[0].top(), pair[0].bottom() - 8.0),
-                        tk.hair,
-                    );
-                }
-            });
-
-        // ------- status + action bar -------
-        egui::TopBottomPanel::bottom("status")
-            .frame(egui::Frame::none().fill(bg()))
-            .show(ctx, |ui| {
-                let managed = cfg.channels.iter().filter(|c| c.managed()).count();
-                let budget = cfg.channels.iter().map(|c| c.budget_c).fold(0.0f32, f32::max);
-                let status = if budget > 0.0 {
-                    format!(
-                        "{} CH · {} ON · BUDGET {budget:.0}°C · UPD {age:.0}s",
-                        reading.controls_pct.len(),
-                        managed
-                    )
-                } else {
-                    format!(
-                        "{} CH · {} ON · UPD {age:.0}s",
-                        reading.controls_pct.len(),
-                        managed
-                    )
-                };
-                let r = ui
-                    .horizontal(|ui| {
-                        ui.add_space(theme::space::GUTTER);
-                        // registration crosses pin the corners of the chrome,
-                        // the way engineering drawings are framed
-                        let (cross_l, _) =
-                            ui.allocate_exact_size(egui::vec2(10.0, 10.0), egui::Sense::hover());
-                        theme::reg_cross(ui.painter(), cross_l.center(), 5.0, tk.mark);
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        // 6 px health dot (hover: chip / port / experimental warning)
+                        let (dr, dresp) =
+                            ui.allocate_exact_size(egui::vec2(12.0, 26.0), egui::Sense::hover());
+                        ui.painter()
+                            .circle_filled(egui::pos2(dr.center().x, dr.center().y), 3.0, health_dot);
+                        dresp.on_hover_text(&exp_tip);
                         ui.add_space(theme::space::UNIT);
-                        let (dot, _) =
-                            ui.allocate_exact_size(egui::vec2(8.0, 8.0), egui::Sense::hover());
-                        ui.painter().rect_filled(dot, egui::Rounding::ZERO, tk.hair);
-                        ui.add_space(theme::space::HALF);
-                        ui.label(theme::micro(&status, text_dim()));
+                        ui.label(theme::num(
+                            &clock,
+                            theme::size::MICRO,
+                            theme::Weight::Regular,
+                            tk.muted,
+                        ));
                         ui.add_space(theme::space::COL);
-                        ui.label(theme::micro(self.view.label(), tk.mark));
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            ui.add_space(theme::space::GUTTER);
-                            // the matching cross pins the other corner
-                            let (cross_r, _) =
-                                ui.allocate_exact_size(egui::vec2(10.0, 10.0), egui::Sense::hover());
-                            theme::reg_cross(ui.painter(), cross_r.center(), 5.0, tk.mark);
-                            ui.add_space(theme::space::UNIT);
-                            if theme::chip(ui, i18n::tr("收起"), false)
-                                .on_hover_text(i18n::tr("等同于点击右上角 X：收起到托盘（任务栏不留图标；点右下角托盘图标回来），控制循环继续运行。要真正退出请用托盘菜单的“退出”"))
+                        for (p, label, tip) in [
+                            (FanProfile::Standard, i18n::tr("标准"), i18n::tr("每条通道按自己的设置运行")),
+                            (FanProfile::Gaming, i18n::tr("游戏"), i18n::tr("更早响应：曲线按 +5°C 提前拉")),
+                            (FanProfile::Server, i18n::tr("服务器"), i18n::tr("缓跟随 + 85°C 保护")),
+                        ] {
+                            let on = cfg.profile == p;
+                            if theme::tab_chip(ui, label, on, 26.0)
+                                .on_hover_text(tip)
                                 .clicked()
+                                && !on
                             {
-                                self.hidden.store(true, Ordering::Relaxed);
-                                ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+                                cfg.profile = p;
+                                let msg = match p {
+                                    FanProfile::Standard => i18n::tr("已切回标准模式").to_string(),
+                                    FanProfile::Gaming => i18n::tr("游戏模式：曲线按 +5°C 提前响应").to_string(),
+                                    FanProfile::Server => i18n::tr("服务器模式：缓跟随（限速+迟滞+平滑）").to_string(),
+                                };
+                                self.toast = Some((save_toast(&cfg, msg), Instant::now()));
                             }
-                            if theme::chip(ui, i18n::tr("保存配置"), false).clicked() {
-                                self.toast = Some((
-                                    save_toast(&cfg, i18n::tr("配置已保存").into()),
-                                    Instant::now(),
-                                ));
-                            }
-                            if theme::chip(ui, i18n::tr("恢复 BIOS"), false)
-                                .on_hover_text(i18n::tr("所有通道交回主板，不再写入"))
-                                .clicked()
-                            {
-                                // Transition against the shared current value so
-                                // an override set from the tray cannot survive a
-                                // "restore BIOS" click.
-                                let _ = self.change_override(OverrideChoice::Restore);
-                                self.restore_all_auto(&mut cfg, &mut ovr);
-                            }
-                            if theme::chip(ui, i18n::tr("静音"), ovr == FanOverride::Quiet)
-                                .on_hover_text(i18n::tr("覆盖：所有通道 40%·再点一次取消"))
-                                .clicked()
-                            {
-                                // Transition against the shared current value
-                                // (not the frame-start copy): a tray-menu
-                                // override that landed mid-frame must not be
-                                // silently overwritten by stale state.
-                                let (old, new) = self.change_override(OverrideChoice::Quiet);
-                                ovr = new;
-                                apply_override_effect(
-                                    self.nct.as_ref(),
-                                    &cfg,
-                                    &reading.temps,
-                                    &snap,
-                                    old,
-                                    new,
-                                );
-                                self.toast = Some((
-                                    if new == FanOverride::Quiet {
-                                        i18n::tr("静音模式：所有通道 40%").into()
-                                    } else {
-                                        i18n::tr("已取消静音，恢复常规控制").into()
-                                    },
-                                    Instant::now(),
-                                ));
-                            }
-                            if theme::chip(ui, i18n::tr("全速"), ovr == FanOverride::Full)
-                                .on_hover_text(i18n::tr("覆盖：所有通道 100%·再点一次取消"))
-                                .clicked()
-                            {
-                                let (old, new) = self.change_override(OverrideChoice::Full);
-                                ovr = new;
-                                apply_override_effect(
-                                    self.nct.as_ref(),
-                                    &cfg,
-                                    &reading.temps,
-                                    &snap,
-                                    old,
-                                    new,
-                                );
-                                self.toast = Some((
-                                    if new == FanOverride::Full {
-                                        i18n::tr("全速散热：所有通道 100%").into()
-                                    } else {
-                                        i18n::tr("已取消全速，恢复常规控制").into()
-                                    },
-                                    Instant::now(),
-                                ));
-                            }
-                        });
-                    })
-                    .response
-                    .rect;
-                theme::hline(
-                    ui.painter(),
-                    egui::Rangef::new(r.left(), r.right()),
-                    r.top(),
-                    tk.hair,
-                );
+                        }
+                        ui.add_space(theme::space::COL);
+                    });
+                });
             });
 
-        // ------- left sensor list -------
-        let estimate = self.platform_estimate(&cfg, &snap, &sys, est_fans);
-        egui::SidePanel::left("sensors")
+        // ---- Zone 2: responsive sensor rail, clamp(184, 21vw, 248) ----
+        let win_w = ctx.screen_rect().width();
+        let rail_w = (win_w * 0.21).clamp(184.0, 248.0);
+        egui::SidePanel::left("rail")
             .resizable(false)
-            .exact_width(292.0)
-            // One step up from the page background: the rail reads as its own
-            // instrument stack instead of blending into the centre stage.
-            .frame(egui::Frame::none().fill(panel()).inner_margin(egui::Margin::symmetric(12.0, 8.0)))
-            .show(ctx, |ui| {
-                // sensor list scrolls; the history chart stays pinned below it
-                // (legend ~18 + spacing 8 + chart 100 + separator ~10 + pad;
-                // the extra power legend row takes another ~18 when present)
-                let power_legend = hist
-                    .iter()
-                    .any(|hp| hp.cpu_w.is_some() || hp.gpu_w.is_some());
-                let list_h = (ui.available_height() - 150.0
-                    - if power_legend { 18.0 } else { 0.0 })
-                .max(120.0);
-                egui::ScrollArea::vertical().max_height(list_h).show(ui, |ui| {
-                    // ---- headline instrument: heat reactor + core spectrum ----
-                    // The reactor's gauge sweeps with CPU temp (30..95 °C), its
-                    // blades spin with the average duty — the phase comes from
-                    // spin_t, so it freezes when nobody is watching. The dense
-                    // spectrum next to it is the sixteen core temps.
-                    if let Some(cpu_t) = reading
-                        .temps
-                        .iter()
-                        .find(|(n, _)| n.contains("PECI"))
-                        .map(|(_, t)| *t)
-                    {
-                        let heat = (cpu_t - 30.0) / (95.0 - 30.0);
-                        ui.horizontal(|ui| {
-                            let (reactor_rect, _) = ui.allocate_exact_size(
-                                egui::vec2(44.0, 42.0),
-                                egui::Sense::hover(),
-                            );
-                            theme::reactor(
-                                ui.painter(),
-                                reactor_rect.center(),
-                                17.0,
-                                heat,
-                                spin_t * (0.35 + avg_duty / 100.0 * 1.8),
-                            );
-                            ui.add_space(theme::space::UNIT);
-                            ui.vertical(|ui| {
-                                ui.add_space(1.0);
-                                ui.label(theme::micro(
-                                    &(if core_temps.is_empty() {
-                                        format!("CORE HEAT · {cpu_t:.0}°C")
-                                    } else {
-                                        format!(
-                                            "CORE HEAT · {cpu_t:.0}°C · MAX {:.0}°",
-                                            core_temps
-                                                .iter()
-                                                .map(|(_, t)| *t)
-                                                .fold(f32::MIN, f32::max)
-                                        )
-                                    }),
-                                    tk.fg_soft,
-                                ));
-                                if !core_temps.is_empty() {
-                                    let n = core_temps.len();
-                                    let (spec, _) = ui.allocate_exact_size(
-                                        egui::vec2(ui.available_width(), 26.0),
-                                        egui::Sense::hover(),
-                                    );
-                                    let gap = 2.0;
-                                    let cw = ((spec.width() - gap * (n.max(1) - 1) as f32)
-                                        / n.max(1) as f32)
-                                        .clamp(1.5, 12.0);
-                                    for (k, (_, t)) in core_temps.iter().enumerate() {
-                                        let f = ((t - 40.0) / (90.0 - 40.0)).clamp(0.06, 1.0);
-                                        let x = spec.left() + k as f32 * (cw + gap);
-                                        ui.painter().rect_filled(
-                                            egui::Rect::from_min_size(
-                                                egui::pos2(
-                                                    x,
-                                                    spec.bottom() - spec.height() * f,
-                                                ),
-                                                egui::vec2(cw, spec.height() * f),
-                                            ),
-                                            egui::Rounding::ZERO,
-                                            temp_color(*t),
-                                        );
-                                    }
-                                    theme::hline(
-                                        ui.painter(),
-                                        egui::Rangef::new(spec.left(), spec.right()),
-                                        spec.bottom() + 1.0,
-                                        tk.line_faint,
-                                    );
-                                }
-                            });
-                        });
-                        ui.add_space(theme::space::UNIT);
-                    }
-
-                    // The rail reads as one ruled instrument sheet: section rules
-                    // in the header style, then rows whose values all land on the
-                    // same right edge.
-                    // detailed_temps additionally carries the filtered-out
-                    // readings (floating = true) — they are "no signal" rows now
-                    let temp_rows: Vec<(String, f32, bool)> = if reading.detailed_temps.is_empty() {
-                        reading.temps.iter().map(|(n, t)| (n.clone(), *t, false)).collect()
-                    } else {
-                        reading
-                            .detailed_temps
-                            .iter()
-                            .map(|r| (r.name.clone(), r.celsius, r.floating))
-                            .collect()
-                    };
-                    theme::section(ui, i18n::tr("温度"), Some(&format!("{:02}", temp_rows.len())));
-                    for (name, t, floating) in &temp_rows {
-                        // A floating pin is not a reading, it is wire noise: drop
-                        // it to the dimmest token and say so, rather than
-                        // colouring a number that means nothing.
-                        let color = if *floating { tk.mark } else { temp_color(*t) };
-                        let label = if *floating {
-                            i18n::trf("{} 悬空", &[&name])
-                        } else {
-                            name.clone()
-                        };
-                        let value = if *floating {
-                            "—".to_string()
-                        } else {
-                            format!("{t:.1} °C")
-                        };
-                        sensor_row(ui, &label, &value, color, RowIcon::Temp(color));
-                    }
-                    // (per-core chart used to live here — it moved up next to
-                    // the reactor as the rail's headline spectrum)
-                    ui.add_space(theme::space::HALF);
-                    // drives: temp row + remaining-life bar + SMART footnote
-                    for d in &snap.drive_infos {
-                        let Some(t) = d.temp_c else { continue; };
-                        let color = temp_color(t);
-                        let name = drive_display_name(d.index, &d.model);
-                        let value = format!("{t:.1} °C");
-                        let resp = sensor_row(ui, &name, &value, color, RowIcon::Drive(tk.mark));
-                        let mut hover = d.model.clone();
-                        if !d.serial_masked.is_empty() {
-                            if !hover.is_empty() {
-                                hover.push_str(" · ");
-                            }
-                            hover.push_str(&format!("S/N …{}", d.serial_masked));
-                        }
-                        if !hover.is_empty() {
-                            resp.on_hover_text(&hover);
-                        }
-                        // extra sensors (composite + per-sensor for NVMe drives)
-                        if d.sensors_c.len() > 1 {
-                            let sensors = d
-                                .sensors_c
-                                .iter()
-                                .enumerate()
-                                .map(|(k, v)| format!("S{k} {v:.0}°"))
-                                .collect::<Vec<_>>()
-                                .join(" · ");
-                            ui.horizontal(|ui| {
-                                ui.add_space(16.0);
-                                ui.add(
-                                    egui::Label::new(theme::micro(
-                                        &i18n::trf("传感器 {}", &[&sensors]),
-                                        tk.line_dim,
-                                    ))
-                                    .wrap_mode(egui::TextWrapMode::Truncate),
-                                )
-                                .on_hover_text(sensors);
-                            });
-                        }
-                        if !d.ext.is_empty() {
-                            let fields = &d.ext;
-                            let life = fields.iter().find(|(k, _)| k == crate::nvme::FIELD_LIFE).and_then(|(_, v)| {
-                                v.trim_end_matches('%').trim().parse::<f32>().ok()
-                            });
-                            let smart = fields
-                                .iter()
-                                .filter(|(k, _)| k != crate::nvme::FIELD_LIFE)
-                                .map(|(k, v)| format!("{} {v}", crate::nvme::field_label(k)))
-                                .collect::<Vec<_>>()
-                                .join(" · ");
-                            ui.horizontal(|ui| {
-                                ui.add_space(16.0);
-                                let bar_w = if life.is_some() { 92.0 } else { 0.0 };
-                                if let Some(life) = life {
-                                    // remaining life: quiet ink while healthy,
-                                    // the state colours only as it runs out
-                                    let fill = if life < 15.0 {
-                                        hot()
-                                    } else if life < 30.0 {
-                                        warn()
-                                    } else {
-                                        tk.fg_soft
-                                    };
-                                    let (bar, _) = ui.allocate_exact_size(
-                                        egui::vec2(bar_w, 3.0),
-                                        egui::Sense::hover(),
-                                    );
-                                    theme::bar_at(ui.painter(), bar, life, fill);
-                                    ui.add_space(theme::space::HALF);
-                                    ui.label(theme::micro(
-                                        &i18n::trf("余量 {}%", &[&format!("{life:.0}")]),
-                                        tk.line_dim,
-                                    ));
-                                }
-                                if !smart.is_empty() {
-                                    // never let a long SMART string widen the
-                                    // row (and with it the whole panel + the
-                                    // centre stage): truncate, full text on
-                                    // hover
-                                    ui.add(
-                                        egui::Label::new(theme::micro(&smart, tk.line_dim))
-                                            .wrap_mode(egui::TextWrapMode::Truncate),
-                                    )
-                                    .on_hover_text(&smart);
-                                }
-                            });
-                        }
-                    }
-                    ui.add_space(theme::space::HALF);
-                    // GPU: temp row + load/VRAM bars + power footnote
-                    for g in &snap.gpu_samples {
-                        let label = if snap.gpu_samples.len() > 1 {
-                            i18n::trf("显卡 {}", &[&g.index])
-                        } else {
-                            i18n::tr("显卡").to_string()
-                        };
-                        let temp = g.temp_c;
-                        let util = g.util_pct;
-                        if temp.is_some() || util.is_some() {
-                            let mut right = String::new();
-                            if let Some(t) = temp {
-                                right.push_str(&format!("{t:.1} °C"));
-                            }
-                            if let Some(u) = util {
-                                if !right.is_empty() {
-                                    right.push_str(" · ");
-                                }
-                                right.push_str(&format!("{u:.0}%"));
-                            }
-                            sensor_row(
-                                ui,
-                                &label,
-                                &right,
-                                temp.map(temp_color).unwrap_or(text_dim()),
-                                RowIcon::Chip(tk.mark),
-                            );
-                        }
-                        if let Some(u) = util {
-                            ui.horizontal(|ui| {
-                                ui.add_space(16.0);
-                                let (bar, _) = ui.allocate_exact_size(
-                                    egui::vec2(ui.available_width() - 16.0, 3.0),
-                                    egui::Sense::hover(),
-                                );
-                                theme::bar_at(ui.painter(), bar, u, tk.load_color(u));
-                            });
-                            ui.label(theme::micro(
-                                &i18n::trf("负载 {}%", &[&format!("{u:.0}")]),
-                                tk.line_dim,
-                            ));
-                        }
-                        if let (Some(used), Some(total)) = (g.vram_used_mb, g.vram_total_mb) {
-                            if total > 0.0 {
-                                let pct = (used / total * 100.0).clamp(0.0, 100.0) as f32;
-                                ui.horizontal(|ui| {
-                                    ui.add_space(16.0);
-                                    let (bar, _) = ui.allocate_exact_size(
-                                        egui::vec2(ui.available_width() - 16.0, 3.0),
-                                        egui::Sense::hover(),
-                                    );
-                                    theme::bar_at(ui.painter(), bar, pct, tk.load_color(pct));
-                                });
-                                ui.label(theme::micro(
-                                    &i18n::trf(
-                                        "显存 {}% · {} / {} MB",
-                                        &[
-                                            &format!("{pct:.0}"),
-                                            &format!("{used:.0}"),
-                                            &format!("{total:.0}"),
-                                        ],
-                                    ),
-                                    tk.line_dim,
-                                ));
-                            }
-                        }
-                        if let Some(t) = g.mem_temp_c {
-                            sensor_row(
-                                ui,
-                                i18n::tr("显存温度"),
-                                &format!("{t:.1} °C"),
-                                temp_color(t),
-                                RowIcon::None,
-                            );
-                        }
-                        if let Some(f) = g.fan_pct {
-                            sensor_row(
-                                ui,
-                                i18n::tr("GPU 风扇"),
-                                &format!("{f:.0} %"),
-                                tk.line_dim,
-                                RowIcon::None,
-                            );
-                        }
-                    }
-                    // POWER: measured rows first, then the estimate (weakened
-                    // colour + "估" suffix) so real readings are never confused
-                    // with modelled ones.
-                    ui.add_space(theme::space::HALF);
-                    theme::section(ui, i18n::tr("功耗"), Some("POWER"));
-                    match snap.cpu_power.package_w {
-                        Some(w) => {
-                            sensor_row(
-                                ui,
-                                i18n::tr("CPU 封装"),
-                                &format!("{w:.1} W"),
-                                tk.fg_soft,
-                                RowIcon::Chip(tk.mark),
-                            );
-                        }
-                        None => {
-                            sensor_row(ui, i18n::tr("CPU 封装"), "—", tk.line_dim, RowIcon::Chip(tk.line_dim));
-                        }
-                    }
-                    if let Some(w) = snap.cpu_power.cores_w {
-                        sensor_row(ui, i18n::tr("CPU 核心"), &format!("{w:.1} W"), tk.fg_soft, RowIcon::None);
-                    }
-                    if let Some(w) = snap.cpu_power.dram_w {
-                        sensor_row(ui, i18n::tr("CPU 内存域"), &format!("{w:.1} W"), tk.fg_soft, RowIcon::None);
-                    }
-                    let gpu_power_rows = snap
-                        .gpu_samples
-                        .iter()
-                        .filter(|g| g.power_w.is_some())
-                        .count();
-                    for g in &snap.gpu_samples {
-                        let Some(p) = g.power_w.filter(|w| w.is_finite() && *w >= 0.0) else {
-                            continue;
-                        };
-                        let label = if gpu_power_rows > 1 {
-                            i18n::trf("显卡 {} 功耗", &[&g.index])
-                        } else {
-                            i18n::tr("GPU 功耗").to_string()
-                        };
-                        let value = match g.power_limit_w {
-                            Some(limit) if limit > 0.0 => format!("{p:.1} / {limit:.0} W"),
-                            _ => format!("{p:.1} W"),
-                        };
-                        sensor_row(ui, &label, &value, tk.fg_soft, RowIcon::None);
-                    }
-                    sensor_row(
-                        ui,
-                        i18n::tr("实测合计"),
-                        &measured
-                            .total_w
-                            .map(|w| format!("{w:.1} W"))
-                            .unwrap_or_else(|| "—".to_string()),
-                        if measured.total_w.is_some() {
-                            tk.fg_soft
-                        } else {
-                            tk.line_dim
-                        },
-                        RowIcon::None,
-                    )
-                    .on_hover_text(i18n::tr("CPU 封装 + 显卡整卡功耗，只累加实际读到的项"));
-                    if let Some(est) = estimate {
-                        ui.label(theme::micro(i18n::tr("估算值 · 仅供参考"), tk.line_dim));
-                        for (name, w) in &est.parts {
-                            if name == crate::power::PART_CPU || name == crate::power::PART_GPU {
-                                continue; // already shown above as measurements
-                            }
-                            let part_label = if name == crate::power::PART_GPU {
-                                i18n::tr(crate::power::PART_GPU)
-                            } else if name == crate::power::PART_RAM {
-                                i18n::tr(crate::power::PART_RAM)
-                            } else if name == crate::power::PART_DRIVE {
-                                i18n::tr(crate::power::PART_DRIVE)
-                            } else if name == crate::power::PART_BOARD {
-                                i18n::tr(crate::power::PART_BOARD)
-                            } else if name == crate::power::PART_FANS {
-                                i18n::tr(crate::power::PART_FANS)
-                            } else {
-                                name.as_str()
-                            };
-                            sensor_row(
-                                ui,
-                                &i18n::trf("{}（估）", &[&part_label]),
-                                &format!("{w:.1} W"),
-                                tk.line_dim,
-                                RowIcon::None,
-                            );
-                        }
-                        sensor_row(
-                            ui,
-                            i18n::tr("整机 DC（估）"),
-                            &format!("{:.1} W", est.estimated_w),
-                            tk.line_dim,
-                            RowIcon::None,
-                        )
-                        .on_hover_text(i18n::tr("含已测 CPU/显卡与其余部件估算（power::estimate_platform）"));
-                        sensor_row(
-                            ui,
-                            i18n::tr("墙插（估）"),
-                            &format!("{:.1} W", est.wall_w),
-                            tk.line_dim,
-                            RowIcon::None,
-                        )
-                        .on_hover_text(i18n::tr("含电源损耗估算（按 80Plus Gold 约 90% 效率折算）"));
-                    }
-                    ui.add_space(theme::space::HALF);
-                    theme::section(ui, i18n::tr("系统"), None);
-                    // CPU load + RAM, each with an inline utilisation bar
-                    let cpu_color = tk.load_color(sys.cpu_load);
-                    sensor_row(
-                        ui,
-                        i18n::tr("CPU 负载"),
-                        &format!("{:.1} %", sys.cpu_load),
-                        cpu_color,
-                        RowIcon::Chip(tk.mark),
-                    );
-                    ui.horizontal(|ui| {
-                        ui.add_space(16.0);
-                        let (bar, _) = ui.allocate_exact_size(
-                            egui::vec2(ui.available_width() - 16.0, 3.0),
-                            egui::Sense::hover(),
-                        );
-                        theme::bar_at(ui.painter(), bar, sys.cpu_load, cpu_color);
-                    });
-                    let ram_color = tk.load_color(sys.ram_load);
-                    sensor_row(
-                        ui,
-                        i18n::tr("内存占用"),
-                        &format!("{:.1}% {:.0} / {:.0} GB", sys.ram_load, sys.ram_used, sys.ram_total),
-                        ram_color,
-                        RowIcon::Drive(tk.mark),
-                    );
-                    ui.horizontal(|ui| {
-                        ui.add_space(16.0);
-                        let (bar, _) = ui.allocate_exact_size(
-                            egui::vec2(ui.available_width() - 16.0, 3.0),
-                            egui::Sense::hover(),
-                        );
-                        theme::bar_at(ui.painter(), bar, sys.ram_load, ram_color);
-                    });
-                    ui.add_space(theme::space::UNIT);
-                    theme::section(ui, i18n::tr("风扇"), Some(&format!("{:02}", reading.fans_rpm.len())));
-                    for (i, rpm) in reading.fans_rpm.iter().enumerate() {
-                        let duty = reading.controls_pct.get(i).copied().flatten().unwrap_or(0.0);
-                        let rpm_s = rpm.map(|v| format!("{v:.0}")).unwrap_or_else(|| "—".into());
-                        // same name as the channel card — "通道 3" told the user nothing
-                        let chan_name = cfg
-                            .channels
-                            .get(i)
-                            .map(channel_display_name)
-                            .unwrap_or_else(|| i18n::trf("通道 {}", &[&i]));
-                        // a stopped fan is a dim row, not a coloured one
-                        let live = rpm.unwrap_or(0.0) > 100.0;
-                        let color = if live { tk.fg_soft } else { tk.line_dim };
-                        sensor_row(
-                            ui,
-                            &chan_name,
-                            &format!("{rpm_s} rpm · {duty:.0}%"),
-                            color,
-                            RowIcon::Fan {
-                                color: if live { tk.mark } else { tk.line_faint },
-                                spin: spin_t * (0.5 + duty / 100.0 * 2.0),
-                            },
-                        );
-                        // duty bar with this tick's target as a tick mark —
-                        // the same working-ink rule as the channel cards
-                        let fill = if !live {
-                            tk.line_faint
-                        } else if duty >= 90.0 {
-                            hot()
-                        } else {
-                            accent()
-                        };
-                        let target = targets.get(i).copied().flatten();
-                        ui.horizontal(|ui| {
-                            ui.add_space(16.0);
-                            let (bar, _) = ui.allocate_exact_size(
-                                egui::vec2(ui.available_width() - 16.0, 3.0),
-                                egui::Sense::hover(),
-                            );
-                            theme::bar_at(ui.painter(), bar, duty, fill);
-                            if let Some(tg) = target {
-                                if (0.0..=100.0).contains(&tg) {
-                                    let x = bar.left() + 1.0
-                                        + (bar.width() - 2.0) * tg.clamp(0.0, 100.0) / 100.0;
-                                    theme::vline(
-                                        ui.painter(),
-                                        x,
-                                        egui::Rangef::new(bar.top() - 2.0, bar.bottom() + 2.0),
-                                        tk.fg,
-                                    );
-                                }
-                            }
-                        });
-                    }
-                    ui.add_space(theme::space::UNIT);
-                    // voltages: raw SuperIO readings only — guessing rail names
-                    // ("VCore?") misfired on several pins and read as wrong data,
-                    // so the whole thing is a collapsed reference list now
-                    egui::CollapsingHeader::new(theme::micro(
-                        &i18n::trf("电压 · {} 路", &[&reading.voltages.len()]),
-                        tk.muted,
-                    ))
-                    .id_salt("voltages")
-                    .default_open(false)
-                    .show(ui, |ui| {
-                        egui::Grid::new("voltage_grid")
-                            .num_columns(4)
-                            .spacing([theme::space::COL, theme::space::HALF])
-                            .show(ui, |ui| {
-                                for (k, (name, v)) in reading.voltages.iter().enumerate() {
-                                    ui.label(theme::micro(name, tk.mark));
-                                    ui.label(theme::num(
-                                        &format!("{v:.2} V"),
-                                        theme::size::LABEL,
-                                        theme::Weight::Regular,
-                                        tk.fg_soft,
-                                    ));
-                                    if k % 2 == 1 {
-                                        ui.end_row();
-                                    }
-                                }
-                            });
-                    });
-                    ui.add_space(theme::space::HALF);
-                });
-                theme::hline(
-                    ui.painter(),
-                    egui::Rangef::new(ui.max_rect().left(), ui.max_rect().right()),
-                    ui.cursor().top(),
-                    tk.hair,
-                );
-                ui.add_space(theme::space::UNIT);
-                draw_history(ui, &hist);
-            });
-
-        // ------- main panel: the centre stage -------
-        // The header, readout strip, sensor rail and status bar stay put, so
-        // switching views never costs you the live context; only this block
-        // responds to `self.view`.
-        egui::CentralPanel::default()
-            .frame(egui::Frame::none().fill(bg()).inner_margin(egui::Margin::symmetric(16.0, 8.0)))
+            .exact_width(rail_w)
+            .frame(
+                egui::Frame::none()
+                    .fill(tk.panel)
+                    .inner_margin(egui::Margin::symmetric(16.0, 12.0))
+                    .stroke(egui::Stroke::new(1.0_f32, tk.hair)),
+            )
             .show(ctx, |ui| {
                 egui::ScrollArea::vertical().show(ui, |ui| {
-                    // Scene layer, under everything: blueprint grid over the
-                    // scroll extent (it scrolls with the content, like paper),
-                    // gated by the 纸感 switch together with the grain. The
-                    // vignette was cut — a black veil over a black page reads
-                    // as dirt, not depth.
-                    if theme::grain_on() {
-                        let stage = ui.available_rect_before_wrap();
-                        theme::blueprint_grid(ui.painter(), stage);
-                    }
-                    // Ghost word: the view's Latin name, huge and barely there,
-                    // stamped behind the stage like the reference does. Pure
-                    // paint — drawn first so every widget lands on top of it.
-                    let stage = ui.available_rect_before_wrap();
-                    theme::ghost_text(
-                        ui.painter(),
-                        egui::pos2(stage.right() - 6.0, stage.top() + 2.0),
-                        egui::Align2::RIGHT_TOP,
-                        self.view.label(),
-                        64.0,
-                        theme::t().line_faint,
-                    );
-                    match self.view {
-                    View::Channels => {
-                    // The rack is the whole stage here: RGB and the curve plot
-                    // Cards follow the chip, not the config: `default_with_7`
-                    // always builds 7 channels, and a 5-fan chip would other-
-                    // wise show two dead cards with no hardware behind them.
-                    let shown = self
-                        .nct
-                        .fan_count()
-                        .min(cfg.channels.len())
-                        .min(reading.fans_rpm.len())
-                        .min(reading.controls_pct.len())
-                        .min(targets.len());
-                    // have their own tabs, so the cards get the full height and
-                    // seven channels read in one glance.
-                    // First-run capability report: what this machine actually
-                    // exposes, and the one sentence that makes the write
-                    // contract unmistakable.
-                    if let Some(rows) = capability.as_deref() {
-                        theme::panel_frame().show(ui, |ui| {
-                            ui.set_width(ui.available_width());
-                            theme::section(ui, i18n::tr("开始使用"), Some("GETTING STARTED"));
-                            ui.label(theme::label(i18n::tr("这台机器上程序目前能读到的东西："), tk.fg_soft));
-                            for row in rows {
-                                ui.horizontal(|ui| {
-                                    let mark_color = if row.ok { accent() } else { theme::t().line_dim };
+                let primary =
+                    |ui: &mut egui::Ui, label: &str, value: String, color: egui::Color32| {
+                        ui.allocate_ui_with_layout(
+                            egui::vec2(ui.available_width(), 28.0),
+                            egui::Layout::left_to_right(egui::Align::Center),
+                            |ui| {
+                                ui.label(theme::label(label, tk.fg_soft));
+                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                                     ui.label(theme::num(
-                                        if row.ok { "✓" } else { "–" },
-                                        theme::size::LABEL,
+                                        &value,
+                                        theme::size::NUM,
                                         theme::Weight::Medium,
-                                        mark_color,
+                                        color,
                                     ));
-                                    ui.add_space(theme::space::HALF);
-                                    ui.label(theme::label(
-                                        &row.name,
-                                        if row.ok { tk.fg } else { tk.muted },
-                                    ));
-                                    ui.add_space(theme::space::UNIT);
-                                    ui.label(theme::label(&row.detail, theme::t().fg_soft));
                                 });
-                            }
-                            ui.add_space(theme::space::HALF);
-                            ui.label(theme::label(
-                                i18n::tr("在你把某条通道设为「交给本程序」（并从「自动」改成曲线/手动）之前，程序不会写任何风扇寄存器。"),
-                                tk.fg_soft,
-                            ));
-                            if theme::chip(ui, i18n::tr("知道了"), false).clicked() {
-                                cfg.first_run_done = true;
-                                self.toast = Some((
-                                    save_toast(&cfg, i18n::tr("开始使用提示已关闭").into()),
-                                    Instant::now(),
-                                ));
-                            }
-                        });
-                        ui.add_space(theme::space::UNIT);
-                    }
-                    theme::section(
+                            },
+                        );
+                    };
+                let secondary =
+                    |ui: &mut egui::Ui, label: &str, value: String, color: egui::Color32| {
+                        ui.allocate_ui_with_layout(
+                            egui::vec2(ui.available_width(), 22.0),
+                            egui::Layout::left_to_right(egui::Align::Center),
+                            |ui| {
+                                ui.label(theme::label(label, tk.muted));
+                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                    ui.label(theme::label(&value, color));
+                                });
+                            },
+                        );
+                    };
+                ui.label(theme::micro(i18n::tr("实时读数"), tk.muted));
+                primary(
+                    ui,
+                    i18n::tr("CPU 温度"),
+                    cpu_t.map(|t| format!("{t:.1}°")).unwrap_or_else(|| "—".into()),
+                    cpu_t.map(temp_color).unwrap_or(text_dim()),
+                );
+                let gt = snap.gpu_samples.first().and_then(|g| g.temp_c);
+                primary(
+                    ui,
+                    i18n::tr("显卡温度"),
+                    gt.map(|t| format!("{t:.1}°")).unwrap_or_else(|| "—".into()),
+                    gt.map(temp_color).unwrap_or(text_dim()),
+                );
+                let hot_nvme = snap
+                    .drives
+                    .iter()
+                    .max_by(|a, b| a.1.total_cmp(&b.1))
+                    .map(|(_, t, _)| *t);
+                primary(
+                    ui,
+                    i18n::tr("最热硬盘"),
+                    hot_nvme.map(|t| format!("{t:.1}°")).unwrap_or_else(|| "—".into()),
+                    hot_nvme.map(temp_color).unwrap_or(text_dim()),
+                );
+
+                ui.add_space(theme::space::UNIT);
+                ui.label(theme::micro(i18n::tr("温度 / 电压"), tk.muted));
+                secondary(
+                    ui,
+                    i18n::tr("CPU 功耗"),
+                    snap.cpu_power.package_w.map(|w| format!("{w:.1} W")).unwrap_or_else(|| "—".into()),
+                    tk.fg,
+                );
+                secondary(
+                    ui,
+                    i18n::tr("显卡功耗"),
+                    gpu_power_total(&snap.gpu_samples).map(|w| format!("{w:.0} W")).unwrap_or_else(|| "—".into()),
+                    tk.fg,
+                );
+                for (name, t) in &reading.temps {
+                    secondary(ui, name, format!("{t:.1}°"), temp_color(*t));
+                }
+                for (name, v) in &reading.voltages {
+                    secondary(ui, name, format!("{v:.3} V"), tk.muted);
+                }
+                if sys.cpu_load > 0.0 {
+                    secondary(ui, i18n::tr("CPU 负载"), format!("{:.0}%", sys.cpu_load), tk.fg);
+                }
+                if sys.ram_total > 0.0 {
+                    secondary(
                         ui,
-                        i18n::tr("风扇通道"),
-                        Some(&format!("{:02}", shown)),
+                        i18n::tr("内存"),
+                        format!("{:.1} / {:.0} GB", sys.ram_used, sys.ram_total),
+                        tk.fg,
                     );
-                    for i in 0..shown {
-                        let rpm = reading.fans_rpm.get(i).copied().flatten();
-                        let duty = reading.controls_pct.get(i).copied().flatten().unwrap_or(0.0);
-                        let target = targets.get(i).copied().flatten();
-                        let is_sel = self.selected_fan == i;
-                        let empty_channel = self.chan_stats.get(i).map_or(false, |st| st.empty_channel());
-                        let safe = safe_channels.get(i).copied().unwrap_or(false);
-                        let fail_counting = failing.get(i).copied().unwrap_or(false);
-                        let write_fail = write_failing.get(i).copied().unwrap_or(false);
-                        let display_name = channel_display_name(&cfg.channels[i]);
-                        let editing = matches!(&self.rename, Some((ri, _)) if *ri == i);
+                }
+                for i in 0..shown {
+                    let rpm = reading.fans_rpm.get(i).copied().flatten();
+                    let val = rpm.map(|r| format!("{r:.0} rpm")).unwrap_or_else(|| "—".into());
+                    secondary(
+                        ui,
+                        &channel_display_name(&cfg.channels[i]),
+                        val,
+                        if i == sel { tk.silver } else { tk.muted },
+                    );
+                }
 
-                        // The case colour eases towards the lifted tone on selection.
-                        // Animate only while someone is watching: an egui animation
-                        // re-requests a repaint every frame it is in flight, and
-                        // these targets change continuously — that alone pinned the
-                        // app to the monitor's refresh rate. The selection *state*
-                        // is carried by the outline and corner marks, so a frozen
-                        // ease here still shows the right thing instantly.
-                        let card_id = egui::Id::new(("card_hover", i));
-                        let hover_f = if animating {
-                            ctx.animate_bool_with_time(card_id, is_sel, 0.15)
-                        } else if is_sel {
-                            1.0
-                        } else {
-                            0.0
-                        };
-                        let bg = lerp_color(card(), card_hover(), hover_f);
-
-                        let mut rename_commit: Option<String> = None;
-                        let mut rename_cancel = false;
-
-// The card is an instrument case: zero radius, hairline,
-                        // and — when selected — an accent outline plus corner
-                        // crop marks, which is how this language says "focused".
-                        // Two tight rows (identity+mode, duty+gauge+speed): the
-                        // rack has to fit seven channels without scrolling.
-                        let card = theme::panel_frame()
-                            .inner_margin(egui::Margin::symmetric(10.0, 5.0))
-                            .fill(bg)
-                            .show(ui, |ui| {
-                                ui.set_width(ui.available_width());
-                                let mode_prev = cfg.channels[i].mode;
-                                let mut mode_now = mode_prev;
-
-                                // ---- row A: fan · index · name · mode chips ----
-                                ui.horizontal(|ui| {
-                                    let c = &mut cfg.channels[i];
-                                    // the fan glyph spins with the real speed —
-                                    // the one piece of motion that is data, not
-                                    // decoration (frozen with `animating`)
-                                    let (ig, _) =
-                                        ui.allocate_exact_size(egui::vec2(16.0, 16.0), egui::Sense::hover());
-                                    draw_fan_icon(
-                                        ui.painter(),
-                                        ig.center(),
-                                        6.0,
-                                        if is_sel { accent() } else { theme::t().mark },
-                                        spin_t * (0.5 + duty / 100.0 * 2.5),
-                                    );
-                                    ui.add_space(theme::space::HALF);
-                                    // The zero-padded index is the rail's anchor:
-                                    // it survives every rename.
-                                    ui.label(theme::num(
-                                        &format!("{i:02}"),
-                                        16.0,
-                                        theme::Weight::Light,
-                                        if is_sel { accent() } else { theme::t().mark },
-                                    ));
-                                    ui.add_space(theme::space::HALF);
-                                    if editing {
-                                        // inline rename: label wins over name once committed
-                                        let buf = &mut self.rename.as_mut().expect("editing implies rename is set").1;
-                                        let resp = ui.add(
-                                            egui::TextEdit::singleline(buf)
-                                                .desired_width(140.0)
-                                                .font(theme::Weight::Medium.font(theme::size::BODY))
-                                                .hint_text(i18n::tr("通道名称")),
-                                        );
-                                        if resp.lost_focus() {
-                                            rename_commit = Some(buf.trim().to_string());
-                                        }
-                                        if ui.input(|inp| inp.key_pressed(egui::Key::Escape)) {
-                                            rename_cancel = true;
-                                        }
-                                    } else {
-                                        // The name is the loudest text on the card:
-                                        // body-size medium at full ink, clickable,
-                                        // double-click to rename.
-                                        let name_resp = ui
-                                            .label(theme::tracked(
-                                                &display_name,
-                                                theme::size::BODY + 1.5,
-                                                theme::Weight::Medium,
-                                                if is_sel { accent() } else { theme::t().fg },
-                                                0.4,
-                                            ))
-                                            .interact(egui::Sense::click())
-                                            .on_hover_text(i18n::tr("单击选中 • 双击改名"));
-                                        if name_resp.clicked() {
-                                            self.selected_fan = i;
-                                        }
-                                        if name_resp.double_clicked() {
-                                            self.rename = Some((i, c.label.clone()));
-                                        }
-                                        ui.add_space(theme::space::HALF);
-                                        if theme::chip(ui, i18n::tr("改名"), false)
-                                            .on_hover_text(i18n::tr("给这个通道起个名字(双击名称也可以)"))
-                                            .clicked()
-                                        {
-                                            self.rename = Some((i, c.label.clone()));
-                                        }
-                                        if i < fans
-                                            && theme::chip(ui, i18n::tr("识别"), false)
-                                                .on_hover_text(i18n::tr(
-                                                    "让这个通道满速转 3 秒,靠听/看确认它到底是哪个风扇;结束后自动交还给原设定(不写入的通道直接还回 BIOS)",
-                                                ))
-                                                .clicked()
-                                        {
-                                            *self.pulse.lock().unwrap_or_else(|e| e.into_inner()) =
-                                                Some((i, Instant::now() + Duration::from_secs(3)));
-                                            self.toast = Some((
-                                                i18n::trf(
-                                                    "{}:满速 3 秒 —— 注意听/看是哪一个",
-                                                    &[&display_name],
-                                                ),
-                                                Instant::now(),
-                                            ));
-                                        }
-                                        if i >= fans {
-                                            theme::chip_raw(ui, i18n::tr("本机无此通道"), false, theme::t().muted)
-                                                .on_hover_text(i18n::tr(
-                                                    "检测到的芯片没有这么多风扇通道:这些通道的寄存器属于别的功能,程序不会写它们。",
-                                                ));
-                                        }
-                                        if empty_channel {
-                                            theme::chip_raw(ui, i18n::tr("空接口"), false, theme::t().muted)
-                                                .on_hover_text(i18n::tr(
-                                                    "累计采样 ≥60 次、转速始终为 0,且读到过 ≥40% 占空——大概率未接风扇",
-                                                ));
-                                        }
-                                        if !c.enabled {
-                                            theme::chip_raw(ui, i18n::tr("未启用·不写入"), false, theme::t().warn)
-                                                .on_hover_text(i18n::tr(
-                                                    "enabled = false:程序完全不碰这个通道(曲线、手动、一键全速/静音、安全兜底都不写),风扇只由 BIOS 控制。要交给我们管,把它改成 true(改完点保存)。",
-                                                ));
-                                        }
-                                        if safe {
-                                            // Inverted solid block: the staging
-                                            // language's "current state" stamp.
-                                            theme::chip_raw(
-                                                ui,
-                                                &format!("SAFE {SAFE_DUTY:.0}%"),
-                                                true,
-                                                warn(),
-                                            )
-                                            .on_hover_text(
-                                                i18n::tr("温度源连续失效，已进入安全占空兜底（控制循环持续写入该占空）"),
-                                            );
-                                        } else if fail_counting {
-                                            theme::chip_raw(ui, i18n::tr("温度源异常（计数中）"), false, warn())
-                                                .on_hover_text(i18n::tr(
-                                                    "温度源失效，连续失败计数尚未到切换安全占空的阈值",
-                                                ));
-                                        }
-                                        if write_fail {
-                                            theme::chip_raw(ui, i18n::tr("写入失败"), false, hot())
-                                                .on_hover_text(i18n::tr(
-                                                    "硬件拒绝了占空写入——风扇当前未受本程序控制",
-                                                ));
-                                        }
-                                    }
-                                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                        // mode chips are hidden while the channel is
-                                        // not managed: the program never writes it,
-                                        // so offering modes is noise — and four chips
-                                        // are the widest row-A item (on the empty
-                                        // channels, which already carry two state
-                                        // chips, they used to push the rack past the
-                                        // window and drag a black band across the
-                                        // stage)
-                                        if c.enabled {
-                                            // chips, not radios: the active one inverts
-                                            // to a solid block (the language's "current")
-                                            let mut pick = |ui: &mut egui::Ui, want: FanMode, label: &str| {
-                                                let on_this = c.mode == want;
-                                                if theme::chip(ui, label, on_this).clicked() {
-                                                    c.mode = want;
-                                                    quick_save = true;
-                                                }
-                                            };
-                                            pick(ui, FanMode::Curve, i18n::tr("曲线"));
-                                            pick(ui, FanMode::Budget, i18n::tr("预算"));
-                                            pick(ui, FanMode::Manual, i18n::tr("手动"));
-                                            pick(ui, FanMode::Auto, i18n::tr("自动"));
-                                        }
-                                        mode_now = c.mode;
-                                    });
-                                });
-
-                                // ---- row B: duty · gauge · rpm · target · apply ----
-                                // The accent is the working ink of the card: the
-                                // hero number and the gauge fill share it, so the
-                                // eye lands on the speed in one move. Grey means
-                                // the channel is not being driven; red is reserved
-                                // for a fan pinned near 100%.
-                                let driven = !matches!(cfg.channels[i].mode, FanMode::Auto);
-                                let hero = if !driven {
-                                    text_dim()
-                                } else if duty >= 90.0 {
-                                    hot()
-                                } else {
-                                    accent()
-                                };
-                                let mut apply_now = false;
-                                ui.horizontal(|ui| {
-                                    ui.label(theme::num(
-                                        &format!("{duty:.0}"),
-                                        theme::size::NUM + 5.0,
-                                        theme::Weight::Light,
-                                        hero,
-                                    ));
-                                    ui.label(theme::micro("%", theme::t().muted));
-                                    ui.add_space(theme::space::HALF);
-                                    // No egui value animation here, on purpose:
-                                    // the duty reading changes every control
-                                    // tick, so an eased bar never settles and
-                                    // egui re-requests a repaint every vsync —
-                                    // the exact pattern that once pinned this
-                                    // app to the monitor's refresh rate. The
-                                    // bar snaps; the number itself is live.
-                                    let duty_anim = duty;
-                                    let reserved = 170.0 + if driven { 54.0 } else { 0.0 };
-                                    let bar_w = (ui.available_width() - reserved).max(90.0);
-                                    let (bar_rect, bar_resp) = ui.allocate_exact_size(
-                                        egui::vec2(bar_w, 10.0),
-                                        egui::Sense::hover(),
-                                    );
-                                    let painter = ui.painter();
-                                    painter.rect_filled(bar_rect, egui::Rounding::ZERO, theme::t().well);
-                                    theme::box_line(painter, bar_rect, theme::t().hair);
-                                    let f = (duty_anim / 100.0).clamp(0.0, 1.0);
-                                    if f > 0.005 {
-                                        painter.rect_filled(
-                                            egui::Rect::from_min_size(
-                                                egui::pos2(bar_rect.left() + 1.0, bar_rect.top() + 1.0),
-                                                egui::vec2(
-                                                    (bar_rect.width() - 2.0) * f,
-                                                    bar_rect.height() - 2.0,
-                                                ),
-                                            ),
-                                            egui::Rounding::ZERO,
-                                            hero,
-                                        );
-                                    }
-                                    if let Some(tg) = target {
-                                        let x = bar_rect.left()
-                                            + 1.0
-                                            + (bar_rect.width() - 2.0) * (tg.clamp(0.0, 100.0) / 100.0);
-                                        theme::vline(
-                                            painter,
-                                            x,
-                                            egui::Rangef::new(bar_rect.top() - 2.0, bar_rect.bottom() + 2.0),
-                                            theme::t().fg,
-                                        );
-                                    }
-                                    bar_resp.on_hover_text(match target {
-                                        Some(t) => i18n::trf(
-                                            "实际 {}% · 目标 {}% · 细线 = 近 96 秒轨迹",
-                                            &[&format!("{duty:.0}"), &format!("{t:.0}")],
-                                        ),
-                                        None => i18n::trf(
-                                            "实际 {}% · 当前无目标 · 细线 = 近 96 秒轨迹",
-                                            &[&format!("{duty:.0}")],
-                                        ),
-                                    });
-                                    // the recent duty trace rides the track:
-                                    // ~96 s of history as a single hairline
-                                    // (samples land once per sensor tick)
-                                    if let Some(h) = self.duty_hist.get_mut(i) {
-                                        theme::spark(
-                                            painter,
-                                            bar_rect,
-                                            h.make_contiguous(),
-                                            0.0,
-                                            100.0,
-                                            theme::t().fg.gamma_multiply(0.55),
-                                        );
-                                    }
-                                    // a 0..100 ruler under the track, ticks every 5
-                                    theme::ruler(
-                                        painter,
-                                        egui::Rangef::new(bar_rect.left(), bar_rect.right()),
-                                        bar_rect.bottom() + 2.0,
-                                        4.0,
-                                        21,
-                                        5,
-                                        theme::t().line_faint,
-                                    );
-                                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                        if driven
-                                            && theme::chip(ui, i18n::tr("应用"), false)
-                                                .on_hover_text(i18n::tr("立即把当前设置写入风扇(控制循环每 2 秒也会自动写)"))
-                                                .clicked()
-                                        {
-                                            apply_now = true;
-                                        }
-                                        ui.label(theme::num(
-                                            &format!("{:.0} rpm", rpm.unwrap_or(0.0)),
-                                            theme::size::LABEL,
-                                            theme::Weight::Regular,
-                                            if rpm.unwrap_or(0.0) > 100.0 {
-                                                theme::t().fg_soft
-                                            } else {
-                                                theme::t().line_dim
-                                            },
-                                        ));
-                                        ui.add_space(theme::space::COL);
-                                        ui.label(theme::micro(
-                                            &match target {
-                                                Some(t) => i18n::trf(
-                                                    "目标 {}%",
-                                                    &[&format!("{t:.0}")],
-                                                ),
-                                                None => i18n::tr("目标 —").to_string(),
-                                            },
-                                            theme::t().muted,
-                                        ));
-                                    });
-                                });
-                                if mode_now != mode_prev {
-                                    match mode_now {
-                                        FanMode::Auto => self.restore_channel_auto(i, &mut cfg),
-                                        _ => self.apply_channel(i, &cfg),
-                                    }
-                                }
-                                if apply_now {
-                                    self.apply_channel(i, &cfg);
-                                }
-                                if let FanMode::Manual = cfg.channels[i].mode {
-                                    ui.horizontal(|ui| {
-                                        let c = &mut cfg.channels[i];
-                                        ui.label(theme::micro(i18n::tr("占空比"), theme::t().muted));
-                                        let dragged = ui
-                                            .add(
-                                                egui::Slider::new(&mut c.manual_duty, 0.0..=100.0)
-                                                    .show_value(false),
-                                            )
-                                            .dragged();
-                                        let v = c.manual_duty;
-                                        ui.label(theme::num(
-                                            &format!("{v:.0}%"),
-                                            theme::size::LABEL,
-                                            theme::Weight::Regular,
-                                            theme::t().fg_soft,
-                                        ));
-                                        if dragged {
-                                            self.apply_channel(i, &cfg);
-                                        }
-                                    });
-                                }
-                                if let FanMode::Budget = cfg.channels[i].mode {
-                                    ui.horizontal(|ui| {
-                                        let c = &mut cfg.channels[i];
-                                        ui.label(theme::micro(i18n::tr("预算"), theme::t().muted));
-                                        let dragged = ui
-                                            .add(
-                                                egui::Slider::new(&mut c.budget_c, 40.0..=95.0)
-                                                    .show_value(false),
-                                            )
-                                            .dragged();
-                                        let v = c.budget_c;
-                                        ui.label(theme::num(
-                                            &format!("{v:.0}°C"),
-                                            theme::size::LABEL,
-                                            theme::Weight::Regular,
-                                            theme::t().fg_soft,
-                                        ));
-                                        if dragged {
-                                            self.apply_channel(i, &cfg);
-                                        }
-                                    });
-                                    ui.label(theme::micro(
-                                        i18n::tr("温度停在预算内,转速用刚好够的;低于预算的热是免费的(不吵)"),
-                                        theme::t().line_dim,
-                                    ));
-                                }
-                                // C4: per-channel algorithm settings, written
-                                // straight into the frame-local config copy.
-                                // The header summarises active non-default knobs
-                                // so the state is readable while collapsed.
-                                let algo_title = {
-                                    let c = &cfg.channels[i];
-                                    let mut knobs: Vec<String> = Vec::new();
-                                    if c.budget_c > 0.0 {
-                                        knobs.push(i18n::trf(
-                                            "预算 {}°C",
-                                            &[&format!("{:.0}", c.budget_c)],
-                                        ));
-                                    }
-                                    if !c.sources.is_empty() {
-                                        knobs.push(i18n::trf("多源×{}", &[&c.sources.len()]));
-                                    }
-                                    if c.hysteresis_c > 0.0 {
-                                        knobs.push(i18n::trf(
-                                            "迟滞 {}°",
-                                            &[&format!("{:.0}", c.hysteresis_c)],
-                                        ));
-                                    }
-                                    if c.ramp_up_pct_s > 0.0 {
-                                        knobs.push(i18n::trf(
-                                            "升 {}%/s",
-                                            &[&format!("{:.0}", c.ramp_up_pct_s)],
-                                        ));
-                                    }
-                                    if c.ramp_down_pct_s > 0.0 {
-                                        knobs.push(i18n::trf(
-                                            "降 {}%/s",
-                                            &[&format!("{:.0}", c.ramp_down_pct_s)],
-                                        ));
-                                    }
-                                    if c.ema_alpha < 0.999 {
-                                        knobs.push(i18n::trf(
-                                            "平滑 {}%",
-                                            &[&format!("{:.0}", (1.0 - c.ema_alpha) * 100.0)],
-                                        ));
-                                    }
-                                    if c.spin_up {
-                                        knobs.push(i18n::tr("助推").to_string());
-                                    }
-                                    // registration tail: index + lifetime peak
-                                    // RPM, straight from the sampler. Kept very
-                                    // short on purpose — the earlier long form
-                                    // outweighed the algo knobs and pushed the
-                                    // whole row past the window, which made
-                                    // egui shift the content (and clip it).
-                                    let peak = self
-                                        .chan_stats
-                                        .get(i)
-                                        .map(|st| st.max_rpm)
-                                        .unwrap_or(0.0);
-                                    let reg_tag = if peak > 0.0 {
-                                        format!(" · REG{i:02}·{peak:.0}")
-                                    } else {
-                                        format!(" · REG{i:02}")
-                                    };
-                                    if knobs.is_empty() {
-                                        i18n::trf("算法设置 · 默认{}", &[&reg_tag])
-                                    } else {
-                                        i18n::trf(
-                                            "算法设置 · {}{}",
-                                            &[&knobs.join(" · "), &reg_tag],
-                                        )
-                                    }
-                                };
-egui::CollapsingHeader::new(theme::tracked_fitted(
-                                    ui,
-                                    &format!("ALGO SETTINGS · {algo_title}"),
-                                    theme::size::MICRO,
-                                    theme::Weight::Medium,
-                                    theme::t().muted,
-                                    theme::track::MICRO,
-                                    // the header adds its own collapse icon +
-                                    // spacing on top of the text — leave room
-                                    (ui.available_width() - 40.0).max(140.0),
-                                ))
-                                .id_salt(("algo", i))
-                                .default_open(false)
-                                .show(ui, |ui| {
-                                    let c = &mut cfg.channels[i];
-                                    ui.label(theme::micro(
-                                        i18n::tr("通道绑定(这块主板这个接口是什么)"),
-                                        theme::t().line_dim,
-                                    ));
-                                    ui.horizontal(|ui| {
-                                        if ui
-                                            .checkbox(&mut c.enabled, theme::micro(i18n::tr("交给本程序"), theme::t().fg_soft))
-                                            .on_hover_text(i18n::tr(
-                                                "勾上 = 按下面的模式/曲线控制它,保存后立即生效。取消勾选 = 程序完全不写这个通道(泵、或不想动的东西),交给 BIOS。",
-                                            ))
-                                            .changed()
-                                        {
-                                            quick_save = true;
-                                        }
-                                        if ui
-                                            .checkbox(&mut c.protected, theme::micro(i18n::tr("保护"), theme::t().fg_soft))
-                                            .on_hover_text(i18n::tr(
-                                                "勾上 = 一键全速/静音、以及温度源失效兜底都不会碰它,只有它自己的模式/曲线会写它。给水泵这类不能随便降速的部件用。",
-                                            ))
-                                            .changed()
-                                        {
-                                            quick_save = true;
-                                        }
-                                    });
-                                    ui.label(theme::micro(
-                                        i18n::tr("温度源(多选;未选则沿用单一来源)"),
-                                        theme::t().line_dim,
-                                    ));
-                                    ui.horizontal_wrapped(|ui| {
-                                        ui.spacing_mut().item_spacing = egui::vec2(2.0, 2.0);
-                                        for key in &all_sources {
-                                            let on = c.sources.iter().any(|k| k == key);
-                                            if theme::chip_raw(ui, key, on, theme::t().fg_soft).clicked() {
-                                                if on {
-                                                    c.sources.retain(|k| k != key);
-                                                } else {
-                                                    c.sources.push(key.clone());
-                                                }
-                                                quick_save = true;
-                                            }
-                                        }
-                                    });
-                                    if c.sources.is_empty() {
-                                        ui.label(theme::micro(
-                                            &i18n::trf("单一来源:{}", &[&c.source]),
-                                            theme::t().line_dim,
-                                        ));
-                                    }
-                                    ui.add_space(theme::space::HALF);
-                                    ui.horizontal(|ui| {
-                                        ui.label(theme::micro(i18n::tr("多源合成"), theme::t().muted));
-                                        let mut pick = |ui: &mut egui::Ui, want: SourceCombine, label: &str| {
-                                            if theme::chip(ui, label, c.combine == want).clicked() {
-                                                c.combine = want;
-                                                quick_save = true;
-                                            }
-                                        };
-                                        pick(ui, SourceCombine::Max, i18n::tr("取最大"));
-                                        pick(ui, SourceCombine::Avg, i18n::tr("取平均"));
-                                    });
-                                    ui.horizontal(|ui| {
-                                        ui.label(theme::micro(i18n::tr("迟滞"), theme::t().muted));
-                                        ui.add(
-                                            egui::Slider::new(&mut c.hysteresis_c, 0.0..=10.0)
-                                                .suffix(" °C")
-                                                .fixed_decimals(1),
-                                        );
-                                        ui.label(theme::micro(i18n::tr("0 = 关闭"), theme::t().line_dim));
-                                    });
-                                    ui.horizontal(|ui| {
-                                        ui.label(theme::micro(i18n::tr("升速限制"), theme::t().muted));
-                                        ui.add(
-                                            egui::Slider::new(&mut c.ramp_up_pct_s, 0.0..=200.0)
-                                                .suffix(" %/s")
-                                                .fixed_decimals(0),
-                                        );
-                                        ui.label(theme::micro(i18n::tr("0 = 不限"), theme::t().line_dim));
-                                    });
-                                    ui.horizontal(|ui| {
-                                        ui.label(theme::micro(i18n::tr("降速限制"), theme::t().muted));
-                                        ui.add(
-                                            egui::Slider::new(&mut c.ramp_down_pct_s, 0.0..=200.0)
-                                                .suffix(" %/s")
-                                                .fixed_decimals(0),
-                                        );
-                                        ui.label(theme::micro(i18n::tr("0 = 不限"), theme::t().line_dim));
-                                    });
-                                    // slider shows smoothing %; alpha = 1 - pct/100
-                                    let mut smooth = ((1.0 - c.ema_alpha.clamp(0.1, 1.0)) * 100.0).round();
-                                    ui.horizontal(|ui| {
-                                        ui.label(theme::micro(i18n::tr("EMA 平滑"), theme::t().muted));
-                                        if ui
-                                            .add(
-                                                egui::Slider::new(&mut smooth, 0.0..=90.0)
-                                                    .suffix(" %")
-                                                    .fixed_decimals(0),
-                                            )
-                                            .changed()
-                                        {
-                                            c.ema_alpha = 1.0 - smooth / 100.0;
-                                        }
-                                        ui.label(theme::num(
-                                            &format!("α={:.2}", c.ema_alpha),
-                                            theme::size::LABEL,
-                                            theme::Weight::Regular,
-                                            theme::t().line_dim,
-                                        ));
-                                    });
-                                    ui.checkbox(
-                                        &mut c.spin_up,
-                                        theme::micro(i18n::tr("启动助推(从静止启动时短暂 100%)"), theme::t().fg_soft),
-                                    );
-                                });
-                            });
-                        // Selection is signalled twice: an accent hairline right on
-                        // the box and the four corner crop marks just outside it.
-                        // No fill, no radius — the marks are the state.
-                        if is_sel {
-                            let r = card.response.rect;
-                            theme::box_line(ui.painter(), r, accent());
-                            theme::corner_marks(ui.painter(), r, 6.0, accent());
-                        } else {
-                            theme::reg_cross(ui.painter(), card.response.rect.left_top(), 4.0, theme::t().line_faint);
-                        }
-                        // mounting brackets at the two bottom corners — the
-                        // specimen-case garnish. Pure paint, no state, and
-                        // deliberately unlike the selection crop marks.
-                        {
-                            let r = card.response.rect;
-                            let p = ui.painter();
-                            let s = egui::Stroke::new(theme::space::HAIR, theme::t().line_faint);
-                            for (cx, dir) in [(r.left() + 3.0, 1.0), (r.right() - 3.0, -1.0)] {
-                                p.line_segment(
-                                    [
-                                        egui::pos2(cx, r.bottom() - 3.0),
-                                        egui::pos2(cx + 4.0 * dir, r.bottom() - 3.0),
-                                    ],
-                                    s,
-                                );
-                                p.line_segment(
-                                    [
-                                        egui::pos2(cx, r.bottom() - 7.0),
-                                        egui::pos2(cx, r.bottom() - 3.0),
-                                    ],
-                                    s,
-                                );
-                            }
-                        }
-                        if rename_cancel {
-                            self.rename = None;
-                        } else if let Some(v) = rename_commit {
-                            let name = cfg.channels[i].name.clone();
-                            cfg.channels[i].label = v.clone();
-                            self.rename = None;
-                            self.toast = Some((
-                                if v.is_empty() {
-                                    i18n::trf("已清除 {} 的别名", &[&name])
-                                } else {
-                                    i18n::trf("通道已命名为 {}", &[&v])
-                                },
-                                Instant::now(),
-                            ));
-                        }
-                        // a visible gap between cases: the reference never lets
-                        // its specimen boxes touch
-                        ui.add_space(theme::space::UNIT);
-                    }
-                    }
-                    // Curve alone gets the height the channel rack would have
-                    // taken: one plot, read from across the room.
-                    View::Curve => {
-                        let h = (ui.available_height() * 0.8).max(280.0);
-                        self.curve_editor(ui, &mut cfg, &all_sources, h);
-                    }
-                    View::Lights => {
-                        self.rgb_panel(ui);
-                    }
-                    View::Appearance => {
-                        self.appearance_panel(ui, &mut cfg);
-                    }
-                    }
+                ui.add_space(theme::space::UNIT);
+                draw_history(ui, &hist);
                 });
+            });
+
+        // ---- Zone 3: stage ----
+        egui::CentralPanel::default()
+            .frame(
+                egui::Frame::none()
+                    .fill(tk.bg)
+                    .inner_margin(egui::Margin::symmetric(16.0, 16.0)),
+            )
+            .show(ctx, |ui| match self.view {
+                View::Channels => {
+                    if shown == 0 {
+                        ui.label(theme::label(i18n::tr("未检测到可控制的通道"), tk.fg_soft));
+                    } else {
+                        self.channels_stage(
+                            ui,
+                            ctx,
+                            &mut cfg,
+                            &reading,
+                            &snap,
+                            &targets,
+                            &all_sources,
+                            &core_temps,
+                            &failing,
+                            &safe_channels,
+                            &write_failing,
+                            capability.as_deref(),
+                            sel,
+                            shown,
+                            animating,
+                            wgpu_active,
+                            &health_dot,
+                            &exp_tip,
+                            &mut quick_save,
+                            &mut ovr,
+                        );
+                    }
+                }
+                View::Curve => {
+                    let h = (ui.available_height() - 48.0).max(280.0);
+                    self.curve_editor(ui, &mut cfg, &all_sources, h);
+                }
+                View::Lights => {
+                    self.rgb_panel(ui);
+                }
+                View::Appearance => {
+                    self.appearance_panel(ui, &mut cfg);
+                }
             });
 
         // ------- publish frame-local edits -------
@@ -6052,99 +5612,21 @@ egui::CollapsingHeader::new(theme::tracked_fitted(
             self.toast = None;
         }
 
-        // ---- grain + scan transition: drawn last, over everything ----
-        // Both are pure paint and never take input. The grain is a finish laid
-        // over the instruments — at a couple of percent of white it reads as a
-        // paper texture, not as a veil — and is a single static textured quad
-        // (no per-frame UV drift, so it costs nothing and never asks for a
-        // repaint of its own).
-        if theme::grain_on() {
-            if self.grain.is_none() {
-                self.grain = Some(theme::make_grain(ctx));
-            }
-            if let Some(tex) = &self.grain {
-                let full = ctx.screen_rect();
-                let p = ctx.layer_painter(egui::LayerId::new(
-                    egui::Order::Foreground,
-                    egui::Id::new("grain-layer"),
-                ));
-                theme::paint_grain(&p, full, tex);
-            }
-        }
-        // The scan band is the view-change transition. It only exists while
-        // `animating`, so a tray/background panel does not spin a tick trying
-        // to finish an animation nobody can see; with reduce-motion on it never
-        // starts at all (switch_view leaves `scan_at` None).
+        // Local-canvas view fade: opacity only, no deprecated layer transforms
+        // (translate_layer / set_transform_layer) and no decorative overlays.
         if let Some(t0) = self.scan_at {
             let el = t0.elapsed().as_secs_f32();
-            const DUR: f32 = 0.56;
-            if !animating || theme::reduce_motion() || el >= DUR {
+            if !animating || theme::reduce_motion() || el >= 0.16 {
                 self.scan_at = None;
             } else {
-                let f = el / DUR; // easeInOutCubic
-                let e = if f < 0.5 { 4.0 * f * f * f } else { 1.0 - (-2.0 * f + 2.0).powi(3) / 2.0 };
-                let full = ctx.screen_rect();
-                let band_w = 220.0;
-                let x = full.left() + (full.width() + band_w) * e - band_w;
-                let band = egui::Rect::from_min_size(
-                    egui::Pos2::new(x, full.top()),
-                    egui::vec2(band_w, full.height()),
-                );
                 let p = ctx.layer_painter(egui::LayerId::new(
                     egui::Order::Foreground,
-                    egui::Id::new("scan"),
+                    egui::Id::new("core-view-fade"),
                 ));
-                let mut clip = p.clone();
-                clip.set_clip_rect(full);
-                clip.rect_filled(band, egui::Rounding::ZERO, theme::t().bg.gamma_multiply(0.55));
-                theme::vline(&clip, x + band_w - 1.0, egui::Rangef::new(full.top(), full.bottom()), theme::t().accent);
-            }
-        }
-
-        // ---- boot self-test sequence: the one-shot opening ceremony ----
-        // Types the log line by line, holds, then the veil fades and hands
-        // the stage over. Runs on wall clock from process start, so it always
-        // finishes in 3.4 s even if the window never gets focus; reduce-motion
-        // never starts it (boot_lines stays None).
-        if let Some(lines) = &boot_lines {
-            let el = boot_t;
-            const LEAD: f32 = 0.15;
-            const PER: f32 = 0.22;
-            let shown = (((el - LEAD) / PER).floor().max(0.0) as usize).min(lines.len());
-            let fade_start = LEAD + lines.len() as f32 * PER + 0.9;
-            let fade = (1.0 - (el - fade_start) / 0.45).clamp(0.0, 1.0);
-            let p = ctx.layer_painter(egui::LayerId::new(
-                egui::Order::Foreground,
-                egui::Id::new("boot"),
-            ));
-            let full = ctx.screen_rect();
-            let mut clip = p.clone();
-            clip.set_clip_rect(full);
-            clip.rect_filled(full, egui::Rounding::ZERO, tk.bg.gamma_multiply(fade));
-            let mut y = full.top() + 96.0;
-            for (k, line) in lines.iter().enumerate().take(shown) {
-                clip.text(
-                    egui::pos2(full.left() + theme::space::GUTTER + 8.0, y),
-                    egui::Align2::LEFT_TOP,
-                    line,
-                    theme::Weight::Medium.font(theme::size::LABEL),
-                    if k == 0 {
-                        tk.fg.gamma_multiply(fade)
-                    } else {
-                        tk.fg_soft.gamma_multiply(fade)
-                    },
-                );
-                y += 20.0;
-            }
-            // blinking cursor on the line still being typed
-            if shown < lines.len() && (boot_t * 3.0).fract() < 0.6 {
-                clip.text(
-                    egui::pos2(full.left() + theme::space::GUTTER + 8.0, y),
-                    egui::Align2::LEFT_TOP,
-                    "▊",
-                    theme::Weight::Medium.font(theme::size::LABEL),
-                    tk.accent.gamma_multiply(fade),
-                );
+                let alpha = (1.0 - el / 0.16).clamp(0.0, 1.0);
+                let mut fade = p.clone();
+                fade.set_opacity(alpha * 0.12);
+                fade.rect_filled(ctx.screen_rect(), egui::Rounding::ZERO, tk.bg);
             }
         }
     }
@@ -6158,13 +5640,13 @@ mod tests {
     #[test]
     fn alerts_fire_at_the_documented_thresholds() {
         let cpu = |t: f32| vec![("PECI_0 (CPU)".to_string(), t)];
-        assert!(build_alerts(&cpu(84.9), &[]).is_empty());
-        assert_eq!(build_alerts(&cpu(85.0), &[]).len(), 1, "85 C is the CPU threshold");
-        assert!(any_alert(&cpu(90.0), &[]));
+        assert!(build_alerts(&cpu(84.9), &[], &[]).is_empty());
+        assert_eq!(build_alerts(&cpu(85.0), &[], &[]).len(), 1, "85 C is the CPU threshold");
+        assert!(any_alert(&cpu(90.0), &[], &[]));
 
         // drives: index and temperature both appear in the message
         let hot = vec![(0usize, 65.0f32), (1, 40.0)];
-        let a = build_alerts(&[], &hot);
+        let a = build_alerts(&[], &[], &hot);
         assert_eq!(a.len(), 1);
         assert!(a[0].contains('0'), "names the drive: {a:?}");
         assert!(!a[0].contains('1'), "a cool drive is not reported");
@@ -6176,7 +5658,21 @@ mod tests {
     #[test]
     fn no_peci_reading_means_no_cpu_alert() {
         let temps = vec![("SYSTIN".to_string(), 95.0), ("CPUTIN".to_string(), 90.0)];
-        assert!(build_alerts(&temps, &[]).is_empty());
+        assert!(build_alerts(&temps, &[], &[]).is_empty());
+    }
+
+    /// On ITE boards there is no PECI; the MSR temperature (Tctl on AMD) is
+    /// the real CPU reading and must drive both the banner and the display.
+    #[test]
+    fn msr_cpu_temperature_falls_back_when_no_peci_exists() {
+        let core = vec![("Tctl".to_string(), 86.0f32)];
+        assert_eq!(cpu_temperature(&[], &core), Some(86.0));
+        assert_eq!(build_alerts(&[], &core, &[]).len(), 1);
+        assert_eq!(
+            cpu_temperature(&[("PECI_0 (CPU)".into(), 55.0)], &core),
+            Some(55.0),
+            "PECI wins when the chip actually provides it"
+        );
     }
 
     /// Only the first argument after the exe path may be `daemon`. A directory
@@ -6552,6 +6048,13 @@ mod tests {
             ("src/rgb/profile.rs", "Segment::new(\"ARGB 通道 1（待识别）\"", "factory profile content"),
             ("src/rgb/profile.rs", "Segment::new(\"ARGB 通道 2（待识别）\"", "factory profile content"),
             ("src/rgb/profile.rs", "board: \"铭瑄 B760M", "factory profile content"),
+            // Theme display names are const table data; the appearance panel
+            // wraps them with i18n::tr when it renders the picker.
+            ("src/ui/theme.rs", "name: \"银蓝 · 仪器\"", "Theme display key, translated at use site"),
+            ("src/ui/theme.rs", "name: \"石墨 · 中性\"", "Theme display key, translated at use site"),
+            ("src/ui/theme.rs", "name: \"炭火 · 暖调\"", "Theme display key, translated at use site"),
+            ("src/ui/theme.rs", "name: \"青碧 · 冷光\"", "Theme display key, translated at use site"),
+            ("src/ui/theme.rs", "name: \"纸白 · 日光\"", "Theme display key, translated at use site"),
             // Canonical field keys: cached language-neutral and translated at
             // display time through nvme::field_label.
             ("src/nvme.rs", "pub const FIELD_LIFE", "canonical field key, translated by field_label"),

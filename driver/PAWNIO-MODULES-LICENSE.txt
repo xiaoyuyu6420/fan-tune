@@ -1,7 +1,8 @@
 PawnIO module binaries in this folder
 =====================================
-  LpcIO.bin    (raw I/O port access + SuperIO helpers)  sha256 3dcf8b2bc80ff642d97c4608511a818642b5bf315ff53df3df393d043e71d101
-  IntelMSR.bin (MSR reads)                              sha256 f3ab69f0a2686813de2f47efcda6271e176c4ee50fab5f107254f7d6a4e77361
+  LpcIO.bin      (raw I/O port access + SuperIO helpers)  sha256 3dcf8b2bc80ff642d97c4608511a818642b5bf315ff53df3df393d043e71d101
+  IntelMSR.bin   (MSR reads)                              sha256 f3ab69f0a2686813de2f47efcda6271e176c4ee50fab5f107254f7d6a4e77361
+  AMDFamily17.bin (AMD MSR + SMN reads, family 17h+)      sha256 cd59598344b54a23178ccf9223239f60a3111bd86ff2c7bea2c9d1cef89e095b
 
 These are compiled PawnIO modules, taken from the official PawnIO.Modules
 release (https://github.com/namazso/PawnIO.Modules) as vendored by
@@ -11,11 +12,57 @@ License: LGPL-2.1
   https://www.gnu.org/licenses/old-licenses/lgpl-2.1.html
   https://github.com/namazso/PawnIO.Modules/blob/master/LICENSE
 Corresponding source: https://github.com/namazso/PawnIO.Modules
+The full LGPL-2.1 text ships with fan-tune (repo copy `driver/LGPL-2.1.txt`,
+bundled in the release zip as `LGPL-2.1.txt`) so the terms travel with the
+.bin files. The GPL-2.0 text for the driver itself ships as `GPL-2.0.txt`.
 
-The PawnIO kernel driver itself is NOT redistributed with fan-tune. Install it
-from https://pawnio.eu (LibreHardwareMonitor and FanControl install it the same
-way). fan-tune only loads these modules into the already-installed driver.
+The PawnIO kernel driver itself is NOT redistributed as a bare .sys with
+fan-tune. Install it from https://pawnio.eu (LibreHardwareMonitor and
+FanControl install it the same way) or via the bundled installer below;
+fan-tune only loads these modules into the already-installed driver.
 
 Why they are here: with WinRing0 being flagged by Defender and blocked when
 HVCI / Smart App Control enforce the vulnerable-driver list, PawnIO is the
-signed path that keeps working. Both files must sit next to fan-tune.exe.
+signed path that keeps working. All three files must sit next to fan-tune.exe
+(AMDFamily17.bin is only loaded on AMD family 17h+ CPUs; if it is missing, fan
+control still works but CPU temperature and power are unavailable).
+
+Bundled PawnIO_setup.exe and redistribution boundary
+====================================================
+Some fan-tune release bundles include the unmodified, signed PawnIO installer
+`PawnIO_setup.exe` (Authenticode signature `CN=namazso.eu`; sha256
+1f519a22e47187f70a1379a48ca604981c4fcf694f4e65b734aaa74a9fba3032 — the
+official 2.2.0 asset, hash-pinned by `.github/workflows/ci.yml`) so the driver
+can be installed with `PawnIO_setup.exe -install -silent`.
+
+What the permission to redistribute rests on (all verifiable online):
+
+- The installer is published by the PawnIO author himself in
+  https://github.com/namazso/PawnIO.Setup ("PawnIO official releases"; the
+  repository carries no separate license file) — and the download button on
+  https://pawnio.eu links exactly that repository's release asset
+  (`releases/latest/download/PawnIO_setup.exe`). Handing the author's own
+  published installer to users verbatim, with its signature intact, is the
+  use that channel exists for.
+- The only license text the PawnIO project publishes for the driver is
+  GPL-2.0: https://github.com/namazso/PawnIO/blob/master/COPYING ("PawnIO -
+  Input-output driver, Copyright (C) 2026 namazso"), with an exception clause
+  that explicitly recommends the GNU LGPL version 2.1 for modules loaded into
+  the driver — which is what the three .bin files above are. Alternative
+  licensing contact per COPYING: admin@namazso.eu. GPL-2.0 grants copying and
+  distribution of the work as received; the corresponding source is
+  https://github.com/namazso/PawnIO.
+- The Setup repository publishes no separate license text for the installer
+  artifact itself, so fan-tune stays on the conservative line below.
+
+- Permitted: redistributing `PawnIO_setup.exe` verbatim, unmodified, with its
+  original signature, the source pointer above and this notice, as a
+  convenience installer alongside fan-tune; running it to install the PawnIO
+  driver on the user's machine.
+- Not permitted: extracting, repacking, or redistributing the `.sys` kernel
+  driver or `.dll` files contained in (or installed by) that installer, or
+  shipping any modified copy of the installer. The GPL-2.0 source obligations
+  recorded in COPYING attach to those payloads, a split distribution cannot
+  meet them the way the author's own installer does, and it would break the
+  signature users are asked to verify. Users who do not use the bundled
+  installer must obtain the driver from https://pawnio.eu.

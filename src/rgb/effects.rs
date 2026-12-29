@@ -308,7 +308,9 @@ fn wide_blocks(colors: &[[u8; 3]], blocks: usize) -> Vec<[u8; 3]> {
         .map(|i| {
             // the sample LED is the middle of the block this LED falls into
             let b = i * blocks / n;
-            let mid = ((b * n) + (n / blocks) / 2).min(n - 1);
+            let start = b * n / blocks;
+            let end = ((b + 1) * n / blocks).min(n);
+            let mid = (start + end) / 2;
             colors[mid]
         })
         .collect()
@@ -521,6 +523,27 @@ mod tests {
         s.diffusion = Diffusion::Guide;
         let (blocky, _) = render(&s, &inputs_with(45.0, None), &Style::default());
         assert!(distinct(&blocky) <= 2, "{blocky:?}");
+    }
+
+    #[test]
+    fn guide_collapses_a_gradient_into_wide_blocks_across_the_whole_run() {
+        // A smooth per-LED ramp: each output LED must take the *middle* sample
+        // of its block, not a single collapsed sample of the whole run.
+        let ramp: Vec<[u8; 3]> = (0..24).map(|i| [i as u8 * 10, 0, 0]).collect();
+        let out = wide_blocks(&ramp, 6);
+        assert_eq!(out.len(), 24);
+        let expected = [20u8, 60, 100, 140, 180, 220];
+        for (b, &v) in expected.iter().enumerate() {
+            for i in b * 4..(b + 1) * 4 {
+                assert_eq!(out[i], [v, 0, 0], "LED {i} in block {b} got {:?}", out[i]);
+            }
+        }
+        // A run shorter than the block count degrades gracefully.
+        let short = wide_blocks(&[[1, 0, 0], [2, 0, 0]], 6);
+        assert_eq!(short.len(), 2);
+        assert_eq!(short[0], [1, 0, 0]);
+        assert_eq!(short[1], [2, 0, 0]);
+        assert!(wide_blocks(&[], 6).is_empty());
     }
 
     #[test]

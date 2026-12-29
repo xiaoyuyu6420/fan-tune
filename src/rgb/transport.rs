@@ -45,6 +45,7 @@ pub const PRODUCT_IDS: [u16; 2] = [0x7750, 0x7758];
 pub const TRANSFER_TIMEOUT_MS: u32 = 1000;
 
 const ERROR_IO_PENDING: u32 = 997;
+const ERROR_IO_INCOMPLETE: u32 = 996;
 /// ERROR_ACCESS_DENIED — the WinUSB interface is claimed (one handle per
 /// interface), almost always by the GUI process.
 const ERROR_ACCESS_DENIED: u32 = 5;
@@ -226,6 +227,13 @@ fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
+/// The `vid_xxxx` token in a device-interface path, or `None` when absent.
+fn vid_from_path(path: &str) -> Option<u16> {
+    let lower = path.to_ascii_lowercase();
+    let at = lower.find("vid_")? + 4;
+    u16::from_str_radix(lower.get(at..at + 4)?, 16).ok()
+}
+
 /// The product id a device-interface path carries (`...&pid_7750&...`), or
 /// `None` when the path does not name one in four hex digits. Pure so the
 /// whitelist rule is testable without hardware.
@@ -233,6 +241,47 @@ fn pid_from_path(path: &str) -> Option<u16> {
     let lower = path.to_ascii_lowercase();
     let at = lower.find("pid_")? + 4;
     u16::from_str_radix(lower.get(at..at + 4)?, 16).ok()
+}
+
+/// True when the path names the one controller we are allowed to poke
+/// (`VID_0CF2` with PID 7750/7758). Pure so the whitelist is testable.
+fn is_our_controller(path: &str) -> bool {
+    vid_from_path(path) == Some(VENDOR_ID)
+        && pid_from_path(path).is_some_and(|pid| PRODUCT_IDS.contains(&pid))
+}
+
+/// `SP_DEVICE_INTERFACE_DETAIL_DATA_W.cbSize`: 4 + 2 bytes padded to the
+/// pointer alignment — 8 on x64, 6 on x86. This is only the value we must
+/// write *into* the first DWORD; it is not where the path starts.
+const DETAIL_CB_SIZE: u32 = if std::mem::size_of::<usize>() == 8 { 8 } else { 6 };
+/// The UTF-16 `DevicePath` begins immediately after the 4-byte `cbSize`
+/// field, at byte 4 on every architecture (verified against real
+/// SetupDiGetDeviceInterfaceDetailW output: `08 00 00 00 5C 00 5C 00 ...` =
+/// cbSize 8 followed by `\\?\...`). Reading from `cbSize` instead loses the
+/// leading `\\` and `CreateFileW` fails with Win32 123.
+const DETAIL_PATH_OFFSET: usize = 4;
+/// The get-detail call returns the path length in bytes via `RequiredSize`;
+/// cap it so a corrupted API result cannot make us allocate gigabytes.
+const MAX_DETAIL_BYTES: u32 = 64 * 1024;
+
+/// Decode the NUL-terminated path from a filled `SP_DEVICE_INTERFACE_DETAIL_DATA_W`
+/// buffer. The scan is bounded by the buffer itself, never an unguarded pointer
+/// walk — the API does not guarantee a terminator when the buffer is short.
+fn path_from_detail(buf: &[u8]) -> Option<String> {
+    let at = DETAIL_PATH_OFFSET;
+    if buf.len() < at + 2 {
+        return None;
+    }
+    let words = buf[at..].len() / 2;
+    let units: Vec<u16> = (0..words)
+        .map(|i| u16::from_ne_bytes([buf[at + i * 2], buf[at + i * 2 + 1]]))
+        .take_while(|&u| u != 0)
+        .collect();
+    if units.is_empty() {
+        None
+    } else {
+        Some(String::from_utf16_lossy(&units))
+    }
 }
 
 /// Symbolic paths of every present function registered under `guid`.
@@ -261,27 +310,37 @@ fn interface_paths(guid: &Guid) -> Vec<String> {
                 break;
             }
             index += 1;
-            let mut buf = vec![0u8; 1024];
-            // SP_DEVICE_INTERFACE_DETAIL_DATA_W.cbSize is 4 + 2 bytes padded to
-            // the pointer alignment: 8 on x64, 6 on x86.
-            let cb = if std::mem::size_of::<usize>() == 8 { 8u32 } else { 6u32 };
-            buf[0..4].copy_from_slice(&cb.to_ne_bytes());
+            // Size probe first: a fixed buffer silently truncates longer paths
+            // (SetupDi fails with ERROR_INSUFFICIENT_BUFFER and reports the
+            // needed size in `required`), and a short buffer risks an unterminated
+            // path. Passing NULL/0 is the documented way to ask for the size.
             let mut required = 0u32;
+            let _ = SetupDiGetDeviceInterfaceDetailW(
+                devices,
+                &mut data,
+                std::ptr::null_mut(),
+                0,
+                &mut required,
+                std::ptr::null_mut(),
+            );
+            if required < DETAIL_CB_SIZE + 2 || required > MAX_DETAIL_BYTES {
+                continue;
+            }
+            let mut buf = vec![0u8; required as usize];
+            buf[0..4].copy_from_slice(&DETAIL_CB_SIZE.to_ne_bytes());
+            let mut needed = 0u32;
             if SetupDiGetDeviceInterfaceDetailW(
                 devices,
                 &mut data,
                 buf.as_mut_ptr(),
                 buf.len() as u32,
-                &mut required,
+                &mut needed,
                 std::ptr::null_mut(),
             ) != 0
             {
-                let path_ptr = buf[4..].as_ptr() as *const u16;
-                let mut len = 0usize;
-                while *path_ptr.add(len) != 0 {
-                    len += 1;
+                if let Some(path) = path_from_detail(&buf) {
+                    out.push(path);
                 }
-                out.push(String::from_utf16_lossy(std::slice::from_raw_parts(path_ptr, len)));
             }
         }
         SetupDiDestroyDeviceInfoList(devices);
@@ -313,7 +372,7 @@ impl Device {
         }
         let path = paths
             .into_iter()
-            .next()
+            .find(|p| is_our_controller(p))
             .ok_or_else(|| {
                 OpenError::msg(i18n::tr(
                     "没找到 ARGB 控制器（VID_0CF2 / PID_7750）——设备不在或驱动没起来",
@@ -326,9 +385,8 @@ impl Device {
         // The path identifies the function; the vendor/product check keeps a
         // wrong device from being poked if the GUID ever collides. The product
         // ids are the ones the reference plugin enumerates (7750 / 7758).
-        let lower = path.to_ascii_lowercase();
         let wanted_vid = format!("vid_{VENDOR_ID:04x}");
-        if !lower.contains(&wanted_vid) {
+        if vid_from_path(path) != Some(VENDOR_ID) {
             return Err(OpenError::msg(i18n::trf(
                 "{} 不是 ARGB 控制器（缺少 {}）",
                 &[&path, &wanted_vid],
@@ -443,18 +501,37 @@ impl Device {
             if wait == WAIT_TIMEOUT {
                 // Both cancels are best-effort; the reap below is what makes
                 // it safe to close the event while a request was outstanding.
+                // A single blocking wait is not enough: CancelIoEx returns
+                // immediately while the IRP may still be completing, so loop
+                // until the kernel actually owns the OVERLAPPED no more.
                 unsafe {
                     let _ = CancelIoEx(self.handle, ov_ptr);
                     let _ = WinUsb_AbortPipe(self.iface, 0);
                     let mut got = 0u32;
-                    let _ = GetOverlappedResult(self.handle, ov_ptr, &mut got, 1);
+                    loop {
+                        if GetOverlappedResult(self.handle, ov_ptr, &mut got, 1) != 0 {
+                            break;
+                        }
+                        // ERROR_IO_INCOMPLETE (996) means the IRP has not
+                        // completed yet; anything else means it is no longer
+                        // pending (cancelled, or completed with an error).
+                        if GetLastError() != ERROR_IO_INCOMPLETE {
+                            break;
+                        }
+                        let _ = CancelIoEx(self.handle, ov_ptr);
+                    }
                     CloseHandle(event);
                 }
                 return Err(ERROR_SEM_TIMEOUT);
             }
             if wait == WAIT_FAILED {
                 let e = unsafe { GetLastError() };
-                unsafe { CloseHandle(event) };
+                unsafe {
+                    let _ = CancelIoEx(self.handle, ov_ptr);
+                    let mut got = 0u32;
+                    let _ = GetOverlappedResult(self.handle, ov_ptr, &mut got, 1);
+                    CloseHandle(event);
+                }
                 return Err(e);
             }
         }
@@ -514,11 +591,47 @@ mod tests {
     use super::*;
 
     #[test]
+    fn detail_path_is_bounded_by_the_buffer() {
+        // Shaped like real SetupDiGetDeviceInterfaceDetailW output: the cbSize
+        // DWORD sits at 0 and the UTF-16 DevicePath starts right after it at
+        // byte 4 — the `\\?\` prefix must survive the decode (decoding from
+        // cbSize instead drops the leading `\\` and CreateFileW fails 123).
+        let mut buf = vec![0u8; DETAIL_CB_SIZE as usize + 16];
+        buf[0..4].copy_from_slice(&DETAIL_CB_SIZE.to_ne_bytes());
+        for (i, u) in r"\\?\abc".encode_utf16().enumerate() {
+            buf[DETAIL_PATH_OFFSET + i * 2..DETAIL_PATH_OFFSET + i * 2 + 2]
+                .copy_from_slice(&u.to_ne_bytes());
+        }
+        assert_eq!(path_from_detail(&buf), Some(r"\\?\abc".to_string()));
+        // no NUL terminator: the scan must stop at the end of the buffer
+        assert_eq!(
+            path_from_detail(&buf[..DETAIL_PATH_OFFSET + 13]),
+            Some(r"\\?\ab".to_string())
+        );
+        assert_eq!(path_from_detail(&buf[..DETAIL_PATH_OFFSET + 3]), Some(r"\".to_string()));
+        assert_eq!(path_from_detail(&[]), None);
+        assert_eq!(path_from_detail(&buf[..DETAIL_PATH_OFFSET]), None);
+    }
+
+    #[test]
     fn pid_is_read_from_the_device_path() {
         let p = r"\\?\usb#vid_0cf2&pid_7750&mi_00#6&2c4afbc6&0&0000#{6987b675-8cbc-4bd3-a557-c627cea223dc}";
         assert_eq!(pid_from_path(p), Some(0x7750));
         let upper = r"\\?\usb#VID_0CF2&PID_7758&MI_00#6&2c4afbc6&0&0000#{DEE824EF-729B-4A0E-9C14-B7117D33A817}";
         assert_eq!(pid_from_path(upper), Some(0x7758));
+    }
+
+    #[test]
+    fn open_enumerates_only_whitelisted_vid_pid_paths() {
+        let good = r"\?\usb#vid_0cf2&pid_7750&mi_00#6&2c4afbc6&0&0000#{6987b675-8cbc-4bd3-a557-c627cea223dc}";
+        let good_b = r"\?\usb#VID_0CF2&PID_7758&MI_00#6&2c4afbc6&0&0000#{DEE824EF-729B-4A0E-9C14-B7117D33A817}";
+        let wrong_vid = r"\?\usb#vid_1234&pid_7750&mi_00#x";
+        let wrong_pid = r"\?\usb#vid_0cf2&pid_1234&mi_00#x";
+        assert!(is_our_controller(good));
+        assert!(is_our_controller(good_b));
+        assert!(!is_our_controller(wrong_vid));
+        assert!(!is_our_controller(wrong_pid));
+        assert!(!is_our_controller(r"\?\usb#pid_7750&mi_00#x"));
     }
 
     #[test]

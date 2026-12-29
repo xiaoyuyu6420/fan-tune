@@ -164,7 +164,11 @@ impl RgbEngine {
                     return Err(e);
                 }
             }
-            // the handle is re-opened by the next render tick (take_device)
+            // Do not re-open the handle here: if the engine is suspended (lights
+            // handed back to the board) or the breaker tripped, taking the
+            // device back would undo that decision and seize the WinUSB handle
+            // that calibration may still be using. `take_device` enforces the
+            // same guard and is called by the render tick or explicit resume.
         }
         Ok(())
     }
@@ -376,7 +380,13 @@ fn build_frames(
         [Vec::new(), Vec::new(), Vec::new(), Vec::new()];
     let mut missing = Vec::new();
     for (idx, seg) in profile.segments.iter().enumerate() {
-        if seg.output >= OUTPUTS.len() || matches!(seg.strategy, Strategy::Off) {
+        if seg.output >= OUTPUTS.len() {
+            continue;
+        }
+        // A pulsed Off segment must still be drawn: skipping it whole used to
+        // make the 识别 button do nothing on unlit segments.
+        let pulsing = matches!(pulse, Some((who, until)) if who == idx && now < until);
+        if matches!(seg.strategy, Strategy::Off) && !pulsing {
             continue;
         }
         let out = OUTPUTS[seg.output];
@@ -385,10 +395,8 @@ fn build_frames(
             missing.push(seg.name.clone());
         }
         // the 识别 flash overrides whatever the strategy produced
-        if let Some((who, until)) = pulse {
-            if who == idx && now < until {
-                colors = vec![[255, 255, 255]; colors.len()];
-            }
+        if pulsing {
+            colors = vec![[255, 255, 255]; colors.len()];
         }
         let start = seg.first_led as usize;
         // A segment starting past the end of the chain (hand-edited profile)
@@ -415,6 +423,7 @@ fn build_frames(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Duration;
 
     fn profile_with(segments: Vec<Segment>) -> RgbProfile {
         let mut p = RgbProfile::uncalibrated_identify();
@@ -495,6 +504,17 @@ mod tests {
         assert_eq!(&frames[0][4..6], &[[0, 0, 255]; 2]);
         // untouched middle stays black rather than shifting positions
         assert_eq!(&frames[0][2..4], &[[0, 0, 0]; 2]);
+    }
+
+    #[test]
+    fn an_off_segment_still_flashes_when_identified() {
+        let p = profile_with(vec![static_seg("unlit", 0, 2, 4, [0, 0, 0])]);
+        let until = Instant::now() + Duration::from_secs(3);
+        let (frames, _) = build_frames(&p, &Inputs::default(), Some((0, until)), Instant::now());
+        assert_eq!(&frames[0][2..6], &[[255, 255, 255]; 4]);
+        // without the pulse, an Off segment contributes only its cold colour
+        let (frames, _) = build_frames(&p, &Inputs::default(), None, Instant::now());
+        assert_eq!(&frames[0][2..6], &[[0, 0, 0]; 4]);
     }
 
     #[test]

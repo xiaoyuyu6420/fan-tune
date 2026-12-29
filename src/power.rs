@@ -236,6 +236,21 @@ const MIN_SAMPLE_INTERVAL: Duration = Duration::from_millis(200);
 /// wrap or a garbage register read exceeds it and is discarded.
 const MAX_VALID_W: f32 = 2000.0;
 
+/// Longest interval over which a 32-bit energy counter's modulo difference is
+/// still exact: at [`MAX_VALID_W`] — the largest power we would ever accept —
+/// one interval must not consume more than one full 2^32 sweep, otherwise
+/// `wrapping_sub` aliases to an arbitrary (plausibly small) wattage. How much
+/// wall clock a full sweep is depends on the counter's energy unit: Intel's
+/// typical 61 µJ gives ~260 kJ (~131 s at the ceiling — suspend/resume
+/// territory), but the 2^-16 J unit shared by Zen and newer Intel parts
+/// reaches full scale at just 65 536 J (~33 s) — a busy package at a fixed
+/// 120 s cap could wrap several times and pass as a quiet one. The cap is
+/// therefore derived from the unit on every sample.
+fn max_counter_interval(unit_j: f32) -> Duration {
+    let full_scale_j = (u32::MAX as f64 + 1.0) * unit_j as f64;
+    Duration::from_secs_f64(full_scale_j / MAX_VALID_W as f64)
+}
+
 /// One energy domain's differencing state.
 #[derive(Clone, Copy)]
 struct DomainState {
@@ -266,9 +281,12 @@ impl DomainState {
 ///   span, keeping quantization noise out);
 /// * wall clock stepped backwards (suspend/NTP) → re-baseline, None;
 /// * the counter wraps modulo 2^32 — `wrapping_sub` is exact as long as one
-///   interval consumes < 2^32 increments (at Intel's typical 61 µJ unit that
-///   is ~260 kJ — over four minutes at a full kilowatt, far above any real
-///   interval here);
+///   interval consumes < 2^32 increments, which is guaranteed only while
+///   `dt` stays under [`max_counter_interval`] (unit-dependent: ~131 s at
+///   Intel's typical 61 µJ, only ~33 s at the 2^-16 J unit Zen and newer
+///   Intel parts use); a longer interval (e.g. suspend/resume) makes the wrap
+///   count ambiguous, so it re-baselines instead of turning a 32-bit wrap
+///   into a fake power reading;
 /// * non-finite or > [`MAX_VALID_W`] → None, baseline still advances: whatever
 ///   the counter holds *now* is the truth the next delta must start from.
 fn counter_energy(
@@ -291,6 +309,14 @@ fn counter_energy(
     };
     if dt < MIN_SAMPLE_INTERVAL {
         return None; // too fresh: keep the older baseline for a longer span
+    }
+    if dt > max_counter_interval(unit_j) {
+        // Suspend/resume or a long stall: relative to this counter's energy
+        // unit the interval is long enough that the 32-bit counter may have
+        // wrapped more than once, so a modulo difference would be a
+        // fabricated power reading. Re-baseline from here and return nothing.
+        *prev = Some((c, now));
+        return None;
     }
     *prev = Some((c, now));
     let watts = (c.wrapping_sub(p) as f64 * unit_j as f64) / dt.as_secs_f64();
@@ -348,6 +374,9 @@ pub struct CpuPowerSampler {
     tdp_w: Option<f32>,
     pl1_w: Option<f32>,
     pl2_w: Option<f32>,
+    /// True once 0x606 decoded successfully; PL1/PL2/TDP are retried on the
+    /// next sample whenever one of their MSR reads fails transiently.
+    units_ok: bool,
 }
 
 impl CpuPowerSampler {
@@ -376,6 +405,7 @@ impl CpuPowerSampler {
             tdp_w: None,
             pl1_w: None,
             pl2_w: None,
+            units_ok: false,
         }
     }
 
@@ -412,11 +442,8 @@ impl CpuPowerSampler {
     }
 
     fn sample_intel(&mut self, driver: &Driver, now: Instant, out: &mut CpuPower) {
-        // Units + static limits: read once. The power limits are firmware
-        // constants (they only change through a BIOS update or an OC tool,
-        // neither of which this process competes with). A failed read here
-        // leaves everything None and the sampler stays silent.
-        if self.energy_unit_j.is_none() {
+        // Units: read once, since 0x606 is a static hardware constant.
+        if !self.units_ok {
             let Some(unit_msr) = driver.read_msr(MSR_RAPL_POWER_UNIT) else {
                 return;
             };
@@ -426,27 +453,43 @@ impl CpuPowerSampler {
             }
             self.energy_unit_j = Some(eu);
             self.power_unit_w = Some(pu);
-            let limit = driver.read_msr(MSR_PKG_POWER_LIMIT).unwrap_or(0);
-            let info = driver.read_msr(MSR_PKG_POWER_INFO).unwrap_or(0);
-            let (tdp, pl1, pl2) = pkg_power_limits(limit, info, pu);
-            self.tdp_w = tdp;
-            self.pl1_w = pl1;
-            self.pl2_w = pl2;
+            self.units_ok = true;
         }
         let Some(eu) = self.energy_unit_j else { return };
+        let Some(pu) = self.power_unit_w else { return };
+
+        // PL1/PL2/TDP are firmware constants, but a single transient MSR read
+        // failure must not cache None permanently: retry on each sample until
+        // both limit MSRs answer, even if one of them is legitimately None.
+        // A failed read only skips this refresh — the energy counters below
+        // still run, so one dead limits register cannot discard a live
+        // measurement for the sample.
+        {
+            if let Some(limit) = driver.read_msr(MSR_PKG_POWER_LIMIT) {
+                if let Some(info) = driver.read_msr(MSR_PKG_POWER_INFO) {
+                    let (tdp, pl1, pl2) = pkg_power_limits(limit, info, pu);
+                    self.tdp_w = tdp;
+                    self.pl1_w = pl1;
+                    self.pl2_w = pl2;
+                }
+            }
+        }
 
         // Package and core-rail counters are real measurements — reported even
-        // when they read 0 (a halted CPU genuinely draws ~0).
+        // when they read 0 (a halted CPU genuinely draws ~0). Keep each raw
+        // read in a local so the source check below does not re-read the MSRs.
+        let pkg_raw = driver.read_msr(MSR_PKG_ENERGY_STATUS);
         out.package_w = domain_power(
             &mut self.pkg,
-            driver.read_msr(MSR_PKG_ENERGY_STATUS).map(|v| v as u32),
+            pkg_raw.map(|v| v as u32),
             now,
             eu,
             false,
         );
+        let pp0_raw = driver.read_msr(MSR_PP0_ENERGY_STATUS);
         out.cores_w = domain_power(
             &mut self.pp0,
-            driver.read_msr(MSR_PP0_ENERGY_STATUS).map(|v| v as u32),
+            pp0_raw.map(|v| v as u32),
             now,
             eu,
             false,
@@ -454,16 +497,18 @@ impl CpuPowerSampler {
         // DRAM and graphics planes are optional hardware: consumer desktops
         // often have neither (no iGPU, board without the DRAM plane) and the
         // register answers 0 forever — retired to None after two zero deltas.
+        let dram_raw = driver.read_msr(MSR_DRAM_ENERGY_STATUS);
         out.dram_w = domain_power(
             &mut self.dram,
-            driver.read_msr(MSR_DRAM_ENERGY_STATUS).map(|v| v as u32),
+            dram_raw.map(|v| v as u32),
             now,
             eu,
             true,
         );
+        let pp1_raw = driver.read_msr(MSR_PP1_ENERGY_STATUS);
         out.graphics_w = domain_power(
             &mut self.pp1,
-            driver.read_msr(MSR_PP1_ENERGY_STATUS).map(|v| v as u32),
+            pp1_raw.map(|v| v as u32),
             now,
             eu,
             true,
@@ -471,7 +516,18 @@ impl CpuPowerSampler {
         out.tdp_w = self.tdp_w;
         out.pl1_w = self.pl1_w;
         out.pl2_w = self.pl2_w;
-        out.source = PowerSource::IntelRapl;
+        // Only claim the Intel RAPL source when at least one energy domain
+        // actually answered a read this sample. Otherwise the driver/MSR path
+        // is dead (PawnIO module missing, VM, locked CPU) and reporting
+        // `IntelRapl` with all-None fields would make the UI claim a working
+        // measurement that does not exist.
+        if pkg_raw.is_some()
+            || pp0_raw.is_some()
+            || dram_raw.is_some()
+            || pp1_raw.is_some()
+        {
+            out.source = PowerSource::IntelRapl;
+        }
     }
 
     fn sample_amd(&mut self, driver: &Driver, now: Instant, out: &mut CpuPower) {
@@ -487,13 +543,13 @@ impl CpuPowerSampler {
         }
         let Some(eu) = self.energy_unit_j else { return };
 
-        out.package_w = domain_power(
-            &mut self.pkg,
-            driver.read_msr(AMD_MSR_PKG_ENERGY_STATUS).map(|v| v as u32),
-            now,
-            eu,
-            false,
-        );
+        // One read feeds both the differencing and the source check below:
+        // re-reading the register for the source check could answer
+        // differently and advertise `AmdRapl` next to all-None fields (or the
+        // reverse) — the Intel path keeps its reads in locals for the same
+        // reason.
+        let pkg_raw = driver.read_msr(AMD_MSR_PKG_ENERGY_STATUS);
+        out.package_w = domain_power(&mut self.pkg, pkg_raw.map(|v| v as u32), now, eu, false);
         // NOT reading AMD_MSR_CORE_ENERGY_STATUS (0xC001029A): per-core counter
         // (turbostat `has_per_core_rapl` — "AMD specific"). One unpinned read
         // yields one arbitrary core's energy, and presenting that as the
@@ -508,7 +564,11 @@ impl CpuPowerSampler {
         out.tdp_w = None;
         out.pl1_w = None;
         out.pl2_w = None;
-        out.source = PowerSource::AmdRapl;
+        // As on Intel: only advertise the RAPL source if the energy counter
+        // actually answered this sample.
+        if pkg_raw.is_some() {
+            out.source = PowerSource::AmdRapl;
+        }
     }
 }
 
@@ -799,6 +859,45 @@ mod tests {
         assert_eq!(counter_energy(&mut prev, Some(200), t0, 1.0), None);
         // baseline advanced to (200, t0): the next sample works normally
         assert_eq!(counter_energy(&mut prev, Some(300), t0 + Duration::from_secs(1), 1.0), Some(100.0));
+    }
+
+    /// After suspend/resume the wall clock can jump far beyond a 32-bit
+    /// counter's unambiguous wrap period; wrapping_sub could then report a
+    /// fabricated power spike. Re-baseline instead.
+    #[test]
+    fn counter_energy_rebaselines_after_a_long_gap() {
+        let t0 = Instant::now();
+        let unit_j = 1.0;
+        let mut prev = Some((0xFFFF_FF00u32, t0));
+        let t1 = t0 + max_counter_interval(unit_j) + Duration::from_millis(1000);
+        assert_eq!(counter_energy(&mut prev, Some(0x3F), t1, unit_j), None);
+        assert_eq!(prev, Some((0x3F, t1)));
+        let t2 = t1 + Duration::from_millis(1000);
+        assert_eq!(counter_energy(&mut prev, Some(0x3F + 1000), t2, unit_j), Some(1000.0));
+    }
+
+    /// The 2^-16 J unit (Zen, newer Intel) reaches full scale at 65 536 J —
+    /// ~33 s at the plausibility ceiling. A cap derived from Intel's 61 µJ
+    /// unit (~131 s) would let a busy interval wrap several times and alias
+    /// to a small, plausible-looking wattage; with the per-unit cap the same
+    /// gap re-baselines instead.
+    #[test]
+    fn counter_energy_small_unit_caps_before_the_second_wrap() {
+        let unit_j = 2f32.powi(-16);
+        assert_eq!(
+            max_counter_interval(unit_j),
+            Duration::from_secs_f64(65_536.0 / MAX_VALID_W as f64)
+        );
+        let t0 = Instant::now();
+        let mut prev = Some((0xFFFF_FF00u32, t0));
+        let t1 = t0 + max_counter_interval(unit_j) + Duration::from_millis(1000);
+        assert_eq!(counter_energy(&mut prev, Some(0x3F), t1, unit_j), None);
+        assert_eq!(prev, Some((0x3F, t1)));
+        // sanity on the other side: Intel's 61 µJ unit still spans ~131 s
+        assert_eq!(
+            max_counter_interval(1.0 / 16384.0),
+            Duration::from_secs_f64((u32::MAX as f64 + 1.0) / 16384.0 / MAX_VALID_W as f64)
+        );
     }
 
     #[test]

@@ -15,9 +15,15 @@ fan-tune-*.req
 fan-tune-hardware.lock
 
 # kernel driver blobs + PawnIO modules are deployment artifacts,
-# not source (see driver/README for where they come from)
+# not source (see driver/README.md for where they come from)
 driver/*.sys
 driver/*.bin
+# Untracked LHM WinRing0 resource blobs with an extra 0xFF header:
+# provenance unconfirmed, pending cleanup, NEVER packaged (see driver/README.md)
+driver/*.gz
+# the bundled installer: CI fetches it hash-pinned per release
+# (.github/workflows/ci.yml), never tracked
+driver/PawnIO_setup.exe
 
 # local scaffolding
 .zcode/

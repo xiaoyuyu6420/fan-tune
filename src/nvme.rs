@@ -73,7 +73,10 @@ pub struct DriveInfo {
     /// Stable slot: rank of this drive's (model, serial) among the drives
     /// present. This is the `nvme:N` key space the fan curves use.
     pub index: usize,
-    /// Windows PhysicalDrive number (re-derivable, not stable).
+    /// Windows PhysicalDrive number (re-derivable, not stable). Internal
+    /// bookkeeping only — open_drive and the slot identity use it; it is not
+    /// part of any user-facing surface.
+    #[allow(dead_code)]
     pub physical: u32,
     pub model: String,
     /// Serial with all but the last 4 characters masked — enough to tell
@@ -281,6 +284,10 @@ impl StorageReader {
     /// remembered per drive; a drive whose native query keeps failing keeps
     /// its last reading (the GUI ages it out — flapping to None would make
     /// the control loop distrust the source on every hiccup).
+    ///
+    /// A native failure leaves `temp` and `source` UNTOUCHED: unlike a
+    /// `smartctl` sweep, the native legs return no DriveInfo at all on
+    /// failure, so only a fresh result may overwrite the last known reading.
     fn poll_drive_native(&mut self, idx: usize) {
         let mut modes: Vec<u32> = vec![0, GENERIC_READ, GENERIC_READ | GENERIC_WRITE];
         if self.drives[idx].open_mode_known {
@@ -319,6 +326,11 @@ impl StorageReader {
             }
             close_drive(h);
         }
+        // Every native leg failed: keep the old temperature and source so the
+        // telemetry stamp ages at the true rate instead of being refreshed by
+        // a failure (or falsely cleared to TempSource::None).
+        self.drives[idx].temp = None;
+        self.drives[idx].source = TempSource::None;
     }
 
     /// Fresh smartctl sweep; entries are matched into the drive table by
@@ -603,7 +615,33 @@ fn protocol_query(handle: HANDLE, data_type: u32, req: u32, sub: u32, data_len: 
     if n <= 48 {
         return None;
     }
-    Some(output[48..n].to_vec())
+    Some(parse_protocol_data(&output[..n])?.to_vec())
+}
+
+/// Slice the NVMe payload out of a STORAGE_PROTOCOL_DATA_DESCRIPTOR using the
+/// echoed `Size` (offset 4) and the `ProtocolDataOffset` / `ProtocolDataLength`
+/// of the STORAGE_PROTOCOL_SPECIFIC_DATA block at offset 8. Both offsets are
+/// relative to the start of that protocol block; the common case is Size=48
+/// and ProtocolDataOffset=40, so the payload starts at 8+40=48 — but a driver
+/// is free to return a larger descriptor header or a different offset/length,
+/// and hardcoding [48..n] would then slice into the header.
+fn parse_protocol_data(buf: &[u8]) -> Option<&[u8]> {
+    if buf.len() < 48 {
+        return None;
+    }
+    let desc_size = le32(&buf[4..8]) as usize;
+    if desc_size < 48 || desc_size > buf.len() {
+        return None;
+    }
+    let protocol = &buf[8..desc_size];
+    if protocol.len() < 24 {
+        return None;
+    }
+    let data_off = le32(&protocol[16..20]) as usize; // ProtocolDataOffset
+    let data_len = le32(&protocol[20..24]) as usize; // ProtocolDataLength
+    let start = 8usize.checked_add(data_off)?;
+    let end = start.checked_add(data_len)?;
+    (start >= 48 && data_len > 0 && end <= buf.len()).then(|| &buf[start..end])
 }
 
 /// Identity as reported by StorageDeviceProperty (PropertyId 0).
@@ -925,7 +963,7 @@ fn smartctl_path() -> Option<&'static String> {
         for exe in smartctl_candidates() {
             let mut cmd = std::process::Command::new(&exe);
             cmd.arg("--version");
-            if run_tool(&mut cmd, Duration::from_secs(4)).is_some() {
+            if run_smartctl(&mut cmd, Duration::from_secs(4)).is_some() {
                 return Some(exe);
             }
         }
@@ -954,6 +992,13 @@ fn drives() -> Vec<String> {
 
 /// Run an external tool with a deadline, reading its output through a pipe.
 ///
+/// Returns `None` on spawn failure, timeout or a **non-zero exit code**: a
+/// failing `smartctl` / `nvidia-smi` prints its own error text to stdout, and
+/// treating that text as a successful report would parse error messages as
+/// drive/GPU data. smartctl callers use [`run_smartctl`] instead — its exit
+/// codes are a bitmask where some non-zero codes still carry a complete
+/// report (see [`smartctl_exit_ok`]).
+///
 /// `Command::output()` has no timeout: a wedged smartctl or nvidia-smi would
 /// freeze the calling thread for ever — in the GUI that is the thread feeding
 /// the control loop, and a frozen reading is worse than a missing one. The
@@ -967,6 +1012,34 @@ fn drives() -> Vec<String> {
 /// grandchild that inherited the pipe handle (scoop shims do) could keep it
 /// open past our deadline, and blocking on that would defeat the timeout.
 pub fn run_tool(cmd: &mut std::process::Command, timeout: Duration) -> Option<Vec<u8>> {
+    run_tool_checked(cmd, timeout, |code| code == 0)
+}
+
+/// [`run_tool`] for smartctl: a non-zero exit composed only of smartctl(8)'s
+/// health-history bits still comes with a complete report and is accepted
+/// (see [`smartctl_exit_ok`]).
+pub fn run_smartctl(cmd: &mut std::process::Command, timeout: Duration) -> Option<Vec<u8>> {
+    run_tool_checked(cmd, timeout, smartctl_exit_ok)
+}
+
+/// smartctl(8) EXIT STATUS: the code is a bitmask. Bits 0-3 mean the report
+/// itself is missing or unusable (command line, device open, device command,
+/// low-power wake); bits 4-7 (16/32/64/128) are only health *history* flags —
+/// records in the error log, attribute thresholds exceeded in the past,
+/// self-test log entries. Those do not stop smartctl from printing the full
+/// report, temperature included, so a disk with a past must not lose its fan
+/// curve over them.
+fn smartctl_exit_ok(code: i32) -> bool {
+    code & 0x0f == 0
+}
+
+/// Shared runner. `exit_ok` judges the child's exit code: nvidia-smi only
+/// ever means "report is good" with 0, smartctl with the bitmask rule above.
+fn run_tool_checked(
+    cmd: &mut std::process::Command,
+    timeout: Duration,
+    exit_ok: impl Fn(i32) -> bool,
+) -> Option<Vec<u8>> {
     use std::io::Read;
     use std::os::windows::process::CommandExt;
     use std::process::Stdio;
@@ -991,20 +1064,28 @@ pub fn run_tool(cmd: &mut std::process::Command, timeout: Duration) -> Option<Ve
     });
     let deadline = Instant::now() + timeout;
     let mut timed_out = false;
-    loop {
-        let exited = matches!(child.try_wait(), Ok(Some(_)));
-        if exited && reader.is_finished() {
-            break;
+    let status = loop {
+        if let Ok(Some(status)) = child.try_wait() {
+            if reader.is_finished() {
+                break status;
+            }
         }
         if Instant::now() >= deadline {
             let _ = child.kill();
             let _ = child.wait(); // reap the child, close our handle
             timed_out = true;
-            break;
+            break std::process::ExitStatus::default();
         }
         std::thread::sleep(Duration::from_millis(15));
-    }
+    };
     if timed_out {
+        return None;
+    }
+    let usable = match status.code() {
+        Some(code) => exit_ok(code),
+        None => false, // killed abnormally — no code to judge
+    };
+    if !usable {
         return None;
     }
     reader.join().ok().flatten().filter(|b| !b.is_empty())
@@ -1064,15 +1145,64 @@ fn probe_device(exe: &str, dev: &str) -> Option<String> {
     for dtype in Some("nvme").into_iter().chain(Some("sat")) {
         let mut cmd = std::process::Command::new(exe);
         cmd.args(["-a", "-d", dtype, &path]);
-        if let Some(bytes) = run_tool(&mut cmd, SMARTCTL_PROBE_TIMEOUT) {
+        if let Some(bytes) = run_smartctl(&mut cmd, SMARTCTL_PROBE_TIMEOUT) {
             let text = String::from_utf8_lossy(&bytes).into_owned();
-            if text.contains("Temperature:") {
+            // A successful `-d nvme` report carries its temperature; a later
+            // `-d sat` probe that merely succeeds (e.g. an error page without
+            // a temperature) must not overwrite that good text.
+            if smartctl_has_temperature(&text) {
                 return Some(text);
             }
-            last = Some(text);
+            if last.is_none() {
+                last = Some(text);
+            }
         }
     }
     last
+}
+
+/// Both NVMe (`Temperature: 55 Celsius`) and SATA (`194 Temperature_Celsius`
+/// in the SMART attribute table) report temperatures, so either form counts
+/// as a usable probe result.
+fn smartctl_has_temperature(text: &str) -> bool {
+    text.lines().any(|line| smartctl_line_temp(line).is_some())
+}
+
+/// Temperature from one smartctl line, either the NVMe "Temperature:" field
+/// or a SATA SMART attribute row. Both go through the same -50..150 °C
+/// sanity window, so a garbage field can never become a fan target.
+fn smartctl_line_temp(line: &str) -> Option<f32> {
+    if let Some((key, rest)) = line.split_once(':') {
+        if key.trim() == "Temperature" {
+            return parse_smart_temp(rest.trim());
+        }
+    }
+    parse_sata_attribute_temp(line)
+}
+
+/// Parse a smartctl temperature into °C, with a sanity window so a garbage
+/// string (or a normalized attribute value) can never become a fan target.
+/// The minus sign is kept (first_number only collects digits and '.').
+fn parse_smart_temp(rest: &str) -> Option<f32> {
+    let neg = rest.trim_start().starts_with('-');
+    let t = first_number(rest)? as f32;
+    let t = if neg { -t } else { t };
+    (-50.0..=150.0).contains(&t).then_some(t)
+}
+
+/// SATA SMART attribute row:
+/// `194 Temperature_Celsius 0x0022 032 064 000 Old_age Always - 32 (Min/Max 20/45)`
+/// has no colon; the raw temperature is the last numeric field before any
+/// parenthesised "(Min/Max ...)" note, while 032 is the normalized value.
+fn parse_sata_attribute_temp(line: &str) -> Option<f32> {
+    let mut fields = line.split_whitespace();
+    let id = fields.next()?.parse::<u8>().ok()?;
+    if id != 194 || fields.next() != Some("Temperature_Celsius") {
+        return None;
+    }
+    let before_paren = line.split('(').next().unwrap_or(line);
+    let t = before_paren.split_whitespace().rev().find_map(|s| s.parse::<f32>().ok())?;
+    (-50.0..=150.0).contains(&t).then_some(t)
 }
 
 /// All drives, one thread each (bounded so a pathological FANTUNE_DRIVES
@@ -1113,16 +1243,20 @@ fn parse_smart_full(text: &str) -> SmartOut {
     let mut hours: Option<f64> = None;
     let mut written: Option<String> = None;
     for line in text.lines() {
+        // First check the NVMe "Temperature: 55 Celsius" field, which has a
+        // colon; otherwise try the SATA SMART attribute row.
+        if let Some((key, rest)) = line.split_once(':') {
+            if key.trim() == "Temperature" && out.temp.is_none() {
+                out.temp = parse_smart_temp(rest.trim());
+            }
+        } else if out.temp.is_none() {
+            out.temp = parse_sata_attribute_temp(line);
+        }
         let Some((key, rest)) = line.split_once(':') else {
             continue;
         };
         let rest = rest.trim();
         match key.trim() {
-            "Temperature" => {
-                if out.temp.is_none() {
-                    out.temp = first_number(rest).map(|v| v as f32);
-                }
-            }
             "Model Number" => {
                 if out.model.is_empty() && !rest.is_empty() {
                     // collapse the alignment padding smartctl emits
@@ -1453,6 +1587,23 @@ Media and Data Integrity Errors:    0
         assert!(!smart_temperature_applies(TempSource::NativeProperty));
     }
 
+    /// smartctl(8) EXIT STATUS is a bitmask: the low bits (bad command line,
+    /// open, device command, low-power wake) invalidate the report, while the
+    /// health-history bits 16/32/64/128 — singly or combined — still come
+    /// with a complete report a drive keeps its temperature from.
+    #[test]
+    fn smartctl_exit_code_only_low_bits_are_fatal() {
+        assert!(smartctl_exit_ok(0));
+        for fatal in [1, 2, 4, 8, 3, 6, 9, 12, 15, 127] {
+            assert!(!smartctl_exit_ok(fatal), "code {fatal} must stay fatal");
+        }
+        for history in [16, 32, 64, 128, 16 + 32, 16 + 128, 32 + 64 + 128, 240] {
+            assert!(smartctl_exit_ok(history), "code {history} is history only");
+        }
+        // One fatal bit taints the whole code, history bits included.
+        assert!(!smartctl_exit_ok(16 + 2));
+    }
+
     /// Read-only live check (no hardware writes): what does StorageReader
     /// see on this machine right now? Run with
     /// `cargo test --bin fan-tune storage_live -- --ignored --nocapture`.
@@ -1613,6 +1764,53 @@ Media and Data Integrity Errors:    0
         assert_eq!(first_number("13,773"), Some(13773.0));
         assert_eq!(first_number("38 C"), Some(38.0));
         assert_eq!(first_number("Temperature: 41 Celsius"), Some(41.0));
+    }
+
+    /// SATA SMART attributes print the raw temperature in the last numeric
+    /// field before "(Min/Max ...)"; the normalized value must not be used.
+    #[test]
+    fn parses_sata_temperature_celsius_attribute() {
+        let text = "\
+Model Number:                       Samsung SSD 870 EVO 1TB
+194 Temperature_Celsius 0x0022 032 064 032    (Min/Max 20/45)
+";
+        let out = parse_smart_full(text);
+        assert_eq!(out.model, "Samsung SSD 870 EVO 1TB");
+        assert_eq!(out.temp, Some(32.0));
+        assert!(smartctl_has_temperature(text));
+    }
+
+    /// A temperature outside -50..150 °C is a misparse, never a fan target.
+    #[test]
+    fn smartctl_temperature_is_range_checked() {
+        assert!(parse_smart_full("Temperature: 55 Celsius\n").temp.is_some());
+        assert_eq!(parse_smart_full("Temperature: 999 Celsius\n").temp, None);
+        assert_eq!(parse_smart_full("Temperature: -99 Celsius\n").temp, None);
+        assert!(!smartctl_has_temperature("Temperature: 999 Celsius\n"));
+    }
+
+    /// The descriptor echoes Size, ProtocolDataOffset and ProtocolDataLength;
+    /// the payload must be sliced by them rather than hardcoded to [48..n].
+    #[test]
+    fn protocol_data_slices_by_descriptor_offset_and_size() {
+        let mut buf = vec![0u8; 80];
+        put32(&mut buf, 4, 56); // descriptor Size (8 header + 48 protocol block)
+        put32(&mut buf, 8 + 16, 40); // ProtocolDataOffset
+        put32(&mut buf, 8 + 20, 12); // ProtocolDataLength
+        buf[48..60].copy_from_slice(&[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]);
+        assert_eq!(parse_protocol_data(&buf), Some(&buf[48..60][..]));
+        // a larger offset must be honoured too
+        put32(&mut buf, 4, 72);
+        put32(&mut buf, 8 + 16, 56);
+        put32(&mut buf, 8 + 20, 8);
+        buf[64..72].copy_from_slice(&[9, 8, 7, 6, 5, 4, 3, 2]);
+        assert_eq!(parse_protocol_data(&buf), Some(&buf[64..72][..]));
+        // truncated or out-of-range descriptor fields → None, never a panic
+        put32(&mut buf, 8 + 20, 500);
+        assert_eq!(parse_protocol_data(&buf), None);
+        put32(&mut buf, 4, 999);
+        assert_eq!(parse_protocol_data(&buf), None);
+        assert_eq!(parse_protocol_data(&buf[..20]), None);
     }
 
     /// Fallback leg 3 in its purest form: when the native enumeration finds

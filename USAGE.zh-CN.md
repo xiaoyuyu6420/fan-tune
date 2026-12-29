@@ -64,14 +64,29 @@ Get-Content .\SHA256SUMS.txt
 | `IntelMSR.bin` | PawnIO 模块：Intel CPU 的 MSR 读取（Intel 机必需） |
 | `AMDFamily17.bin` | PawnIO 模块：AMD CPU 的 MSR + SMN（Zen 温度/功耗用；缺失时风扇仍可控，只是没有 CPU 温度/功耗） |
 | `fantune.json` | 中性默认配置：7 条通道全部 `enabled: false`、`mode: Auto`，不写任何风扇 |
-| `LICENSE`、`NOTICE.md`、`PAWNIO-MODULES-LICENSE.txt` | 许可与第三方声明 |
-| `README.md`、`USAGE.zh-CN.md` | 文档 |
+| `LICENSE`、`NOTICE.md`、`PAWNIO-MODULES-LICENSE.txt`、`LGPL-2.1.txt`、`GPL-2.0.txt`、`THIRD-PARTY-CRATES.md`、`LHM-LICENSE` | 许可与第三方声明（`LHM-LICENSE` 为 MPL-2.0 全文，仅适用于 NOTICE 中列出的 LibreHardwareMonitor 移植部分；`LGPL-2.1.txt` 为 PawnIO 模块的许可全文，`GPL-2.0.txt` 为 PawnIO 驱动本体的许可全文） |
+| `README.md`、`USAGE.zh-CN.md`、`CHANGELOG.md` | 文档 |
+| `PawnIO_setup.exe` | 未修改的 PawnIO 驱动官方签名安装器（CI 从 namazso/PawnIO.Setup 拉取 2.2.0 资产并校验 SHA-256）；可原样再分发，禁止拆出 `.sys`/`.dll`，见 `PAWNIO-MODULES-LICENSE.txt` |
 
-**包里不含 `WinRing0x64.sys`**（可选兜底后端，需自备，不推荐，见 §2.3）。
+**包里不含 `WinRing0x64.sys`**（可选兜底后端，需自备，不推荐，见 §2.3），也不含 `driver/` 下来源未确认的 `.gz` blob（见 `driver/README.md`）。
 
 ### 2.2 安装 PawnIO（一次）
 
-从 <https://pawnio.eu> 安装 PawnIO 驱动。fan-tune 不重新分发它，只把上述签名模块加载进该驱动。装好后 `doctor` 的 `PawnIO` 一行会显示 `installed`。
+从 <https://pawnio.eu> 安装 PawnIO 驱动，或使用发布包附带的 `PawnIO_setup.exe` 自动安装。fan-tune 只把上述签名模块加载进该驱动，不重新分发驱动本体。装好后 `doctor` 的 `PawnIO` 一行会显示 `installed`。
+
+**使用内置安装器 `PawnIO_setup.exe`**：
+
+1. 先校验 SHA-256（随包的 2.2.0 官方构建为 `1f519a22e47187f70a1379a48ca604981c4fcf694f4e65b734aaa74a9fba3032`）与 Authenticode 签名（`Get-AuthenticodeSignature` 应为 `Valid`，签名者 `CN=namazso.eu`）；哈希或签名对不上就不要运行。
+2. 在管理员终端执行一次：
+
+   ```powershell
+   .\PawnIO_setup.exe -install -silent
+   ```
+
+3. **退出码 `0`（安装完成）或 `3010`（`ERROR_SUCCESS_REBOOT_REQUIRED`，安装成功但需重启以完成驱动加载）都视为成功**；其它退出码按失败处理，检查 `sc query PawnIO` 或改从 <https://pawnio.eu> 手动安装。
+4. 首次运行 `fan-tune.exe` 时 Windows 会弹 **UAC 提示**（exe 清单要求 `requireAdministrator`）——打开 ring-0 驱动、写风扇寄存器必须要这个提权；若安装器未提前运行，安装器自身也会弹一次 UAC。
+
+再分发边界：安装器可原样分发（它是作者官方发布仓 namazso/PawnIO.Setup 的制品——<https://pawnio.eu> 的下载按钮指向的就是它；驱动本体公布的许可是带模块链接例外的 GPL-2.0，见 `github.com/namazso/PawnIO` 的 COPYING），**不得**把其中的 `.sys` / `.dll` 拆出单独分发；依据与细节详见 `driver/PAWNIO-MODULES-LICENSE.txt`。
 
 - Intel 机：`LpcIO.bin` + `IntelMSR.bin`。
 - AMD Zen 机：`LpcIO.bin` + `AMDFamily17.bin`。缺少 `AMDFamily17.bin` 时程序仍能用 PawnIO 控风扇（不会退回 WinRing0），但没有 CPU 温度与 CPU 功耗。
@@ -143,7 +158,7 @@ fan-tune.exe uninstall   # 删除 FanTune 与旧任务 FanCurveDaemon
 
 - **顶栏**：当前档案切换（标准/游戏/服务器）、一键“静音”(40%) / “全速”(100%)、窗口控制（X 隐藏到托盘）。
 - **顶栏仪表条**（6 个）：`CPU TEMP · PECI`、`GPU TEMP · LOAD`、`HOTTEST NVME`、`PUMP · 5.5K=MAX`、`MAX DUTY`、`POWER · 实测`。
-  - 注意：`PUMP` 仪表固定读**第 5 通道**（`fans_rpm[5]`），这是当前版本的界面布局假设；如果你的水泵不接通道 5，这一格不代表你的泵。示例配置里水泵接通道 5，仅作示例。
+  - 注意：`PUMP` 仪表固定读**第 5 通道**（`fans_rpm[5]`），这是当前版本的界面布局假设；如果你的水泵不接通道 5，这一格不代表你的泵。示例配置中第 5 通道留空，仅作格式示例。
 - **左栏**：历史曲线（每 2 秒采样、保留 300 点 ≈ 10 分钟：CPU/硬盘温度、占空、CPU/GPU 功耗）、传感器列表（风扇、温度、电压、硬盘、显卡“温度/占用/显存/风扇/功耗”）、**功耗 POWER 块**（实测 + 估算）、系统（CPU 占用、内存占用）。
 - **告警条（ALERT）**：出现时在窗口顶部显示警示胶带条。优先级：通道故障（写入失败在前，安全占空在后）→ 温度告警（CPU PECI ≥ 85 °C、任意硬盘 ≥ 65 °C）。
 - **笔记本横幅（LOCKED）**：便携机箱默认锁定时出现，右侧有“仍然启用（风险自负）”按钮（见 §8.5）。
@@ -407,7 +422,7 @@ fan-tune.exe uninstall   # 删除 FanTune 与旧任务 FanCurveDaemon
 - **原子保存**：写 `fantune.json.new` → 把旧的 `fantune.json` 复制为 `fantune.json.bak`（存在时）→ 重命名替换主文件。断电/崩溃不会留下半个文件。
 - **加载**：主文件解析失败 → 改名为 `fantune.json.corrupt`（不静默覆盖）→ 尝试 `.bak`，能解析就用它并给出提示；`.bak` 也坏/不存在则用默认配置并明确警告。主文件缺失但 `.bak` 存在且可解析时也会用 `.bak`。
 - **自动修复（`sanitize`，只在内存里，直到下次保存）**：补齐/截断到 7 条通道（新补的通道 `enabled: false`）；`interval_ms` 夹到 500–10000；`gaming_temp_offset` 0–20；`server_guard_c` 0–110；`ui_scale` 0.6–2.5；`manual_duty` 0–100；`budget_c` 0–110；`hysteresis_c` 0–20；`ramp_*` 0–1000；`ema_alpha` 0.01–1；曲线点丢弃非有限值、温度夹到 −20..150、占空夹到 0–100、按温度排序、0.01 °C 内的重复点合并；少于 2 个点的曲线恢复成默认 `[[40,40],[70,100]]`。NaN/inf 的输入按各自默认值处理。
-- **`fan-tune-originals.json`**：首次接管某通道前抓到的 BIOS 寄存器原值（`mode`, `pwm_cmd`），按通道保存并带启动时间戳（`now − uptime`）。只信任**本次启动**抓到的值：跨重启的本文件会被忽略（因为 BIOS 在 POST 时会重新初始化芯片，旧记录可能正是上次遗留的软件模式）。`restore_auto` 写回原值失败时保留记录以便下次重试；从未接管过的通道调用它是无操作，不会写 0。
+- **`fan-tune-originals-<芯片>-<端口:04X>.json`**（Nuvoton）与 **`fan-tune-ite-originals-<芯片>-<端口:04X>.json`**（ITE）：首次接管某通道前抓到的 BIOS 寄存器原值，按芯片+端口分文件。Nuvoton 存 `(mode, pwm_cmd)` 两字节；ITE 的 `IteOriginal`（`pwm_ctrl`、`pwm_ctrl_ext`、`output_mode_enabled`，含 0x13 的 bit）比两字节更丰富。两族都带**机器开机时间戳**（`now − uptime`）：只信任**本次开机**抓到的值——真正的重启（BIOS 重新 POST 初始化芯片）之后旧文件会被忽略；而进程崩溃/重启不改变开机时间戳，sidecar 仍然有效，下一次启动时（GUI 与 daemon 都会执行 `restore_pending` 启动自愈）把上次崩溃遗留的软件模式通道自动交还 BIOS 自动模式。`restore_auto` 写回原值失败时保留记录以便下次重试；从未接管过的通道调用它是无操作，不会写 0。
 
 ---
 
@@ -473,7 +488,7 @@ JSON 枚举拼写必须完全一致（区分大小写）：
 
 ### 9.4 `examples/fantune.example.json`
 
-这是作者机器上的一份调好的示例配置（两条曲线跟 `nvme:0`，第 5 通道标作“水泵”且未启用）。**它只是格式与用法示例**：通道角色（哪条通道接机箱扇/冷排/水泵）、`nvme:0` 指的是哪块盘、通道索引都要按你自己的主板与硬盘重新核对（盘位索引是稳定排序后的名次，不是固定的物理口）。不要直接覆盖你的 `fantune.json`。
+这是作者机器上的一份调好的示例配置（两条曲线跟 `nvme:0`，第 5 通道留空未启用，**不是**水泵预留位；`PUMP` 仪表只是固定读 `fans_rpm[5]` 的界面假设）。**它只是格式与用法示例**：通道角色（哪条通道接机箱扇/冷排/水泵）、`nvme:0` 指的是哪块盘、通道索引都要按你自己的主板与硬盘重新核对（盘位索引是稳定排序后的名次，不是固定的物理口）。不要把水泵设为 `enabled: true` 后套低温曲线；不需要本程序控的水泵请保持 `enabled: false` 或设 `protected: true`。不要直接覆盖你的 `fantune.json`。
 
 ### 9.5 失败时的表现
 
@@ -496,7 +511,7 @@ JSON 枚举拼写必须完全一致（区分大小写）：
 | `install` | 注册计划任务 `FanTune`（见 §2.5）。 |
 | `uninstall` | 删除计划任务 `FanTune` 与旧名 `FanCurveDaemon`。 |
 | `uninstall-driver` | 停止并删除 `FtuneR0`、`FtuneR0B`、`FtuneFan`、`FtuneFanB` 内核服务；PawnIO 不动。 |
-| `help` | 打印用法。 |
+| `help` | 打印用法。注意 `src/main.rs` 帮助文本仍写着 `(fan control: Nuvoton NCT6779D..6799D)`，未同步 NCT668x / ITE IT87xx；支持芯片以 §7.2 与 README 为准。 |
 
 ### `doctor` 输出内容
 
@@ -667,18 +682,19 @@ cargo build --release --bin fan-tune --bin rgb-tool
 # 4. 校验提权清单
 powershell -File tools/verify-manifest.ps1 -Exe target/release/fan-tune.exe
 
-# 5. 测试（无需管理员/硬件；200+ 个测试，另有 1 个 #[ignore] 的实时 NVML 测试）
+# 5. 测试（无需管理员/硬件；286 个 `#[test]`，另有 2 个 `#[ignore]` 只读实机检查）
 cargo test --locked
-# 可选，真实 NVIDIA 驱动只读验证：
+# 可选，真实 NVIDIA 驱动 / 本机存储栈只读验证：
 cargo test nvml_live -- --ignored --nocapture
+cargo test storage_live -- --ignored --nocapture
 ```
 
 ### 13.3 CI 与发布包
 
 `.github/workflows/ci.yml`：
 
-- **msvc（主线）**：checkout → `fetch-driver-assets.ps1` → `cargo test --locked` → `cargo build --locked --release --bin fan-tune --bin rgb-tool` → `verify-manifest.ps1` → 打包 `dist/fan-tune-windows-x64.zip` 与 `dist/SHA256SUMS.txt` → 上传 artifact `fan-tune-windows-x64`。
-  - zip 内容：`fan-tune.exe`、`rgb-tool.exe`、`LpcIO.bin`、`IntelMSR.bin`、`AMDFamily17.bin`、`fantune.json`（仓库根的中性默认）、`LICENSE`、`README.md`、`USAGE.zh-CN.md`、`NOTICE.md`、`PAWNIO-MODULES-LICENSE.txt`；**不含 `WinRing0x64.sys`**。
+- **msvc（主线）**：checkout → `fetch-driver-assets.ps1` → 拉取 `PawnIO_setup.exe`（钉住 namazso/PawnIO.Setup 的 2.2.0 资产并校验 SHA-256）→ `cargo test --locked` → `cargo build --locked --release --bin fan-tune --bin rgb-tool` → `verify-manifest.ps1` → 打包 `dist/fan-tune-windows-x64.zip` 与 `dist/SHA256SUMS.txt` → 上传 artifact `fan-tune-windows-x64`。
+  - zip 内容：`fan-tune.exe`、`rgb-tool.exe`、`LpcIO.bin`、`IntelMSR.bin`、`AMDFamily17.bin`、`PawnIO_setup.exe`（原样分发的官方安装器）、`fantune.json`（仓库根的中性默认）、`LICENSE`、`README.md`、`USAGE.zh-CN.md`、`NOTICE.md`、`PAWNIO-MODULES-LICENSE.txt`、`LGPL-2.1.txt`、`GPL-2.0.txt`、`THIRD-PARTY-CRATES.md`、`CHANGELOG.md`、`LHM-LICENSE`（MPL-2.0 全文，仅适用于 NOTICE 中列出的 LibreHardwareMonitor 移植部分）；**不含 `WinRing0x64.sys` 与 `driver/*.gz`**。打包脚本用 `RUNNER_TEMP` 下的平铺暂存目录再 `Compress-Archive`，保证文件落在 zip 根目录。
   - `SHA256SUMS.txt` 记录 zip 的小写 SHA-256。
 - **gnu（实验，`continue-on-error: true`）**：安装 `stable-x86_64-pc-windows-gnu` 并把 `C:\msys64\mingw64\bin` 加入 PATH；测试、构建，再 `./update_manifest.ps1` + `verify-manifest.ps1`。
 - **release**：仅 `v*` 标签触发，依赖 msvc；下载 artifact，`gh release create/upload` 发布 zip 与 `SHA256SUMS.txt`。
@@ -695,7 +711,7 @@ cargo test nvml_live -- --ignored --nocapture
 | `fantune.json.bak` | 上一版配置。 |
 | `fantune.json.corrupt` | 解析失败时被挪走的坏文件。 |
 | `fantune.json.new` | 保存时的临时文件（成功后改名）。 |
-| `fan-tune-originals.json` | 本次启动抓到的 BIOS 风扇寄存器原值（跨启动自动作废）。 |
+| `fan-tune-originals-<芯片>-<端口>.json` / `fan-tune-ite-originals-<芯片>-<端口>.json` | BIOS 风扇寄存器原值（Nuvoton / ITE 各一套，按芯片+端口命名；只信任本次开机抓到的值，进程重启后由 `restore_pending` 启动自愈交还 BIOS）。 |
 | `fantune-rgb.json` | 灯光配置（存在即授权写灯）；`.bak` / `.corrupt` / `.new` 同理。 |
 | `fan-tune-hardware.lock` | 单控制者独占锁（0 字节；谁打开谁控制）。 |
 | `fan-tune-gui.log` / `fan-tune-gui.log.old` | GUI/tray 日志（512 KB 轮转）。 |
@@ -733,7 +749,7 @@ cargo test nvml_live -- --ignored --nocapture
 | `src/rgb/` | ENE 6k7750 传输/控制器/效果/配置。 |
 | `src/bin/rgb-tool.rs` | 免提权灯效校准/诊断 CLI。 |
 | `tools/` | `check-build-env.ps1`、`fetch-driver-assets.ps1`、`verify-manifest.ps1`。 |
-| `driver/` | PawnIO 模块许可；运行时二进制资产（不入 git）。 |
+| `driver/` | PawnIO 模块许可与 `README.md`（资产来源、`.gz` 待清理说明）；运行时二进制资产（不入 git）。 |
 | `docs/budget-mode-design.md` | Budget 模式设计文档。 |
 | `docs/dev/chip-upstream-notes.md` | LibreHardwareMonitor 上游资料笔记（ITE IT87xx / NCT668x 寄存器表）。 |
 | `examples/fantune.example.json` | 示例配置（来自作者机器，需自行核对）。 |
@@ -746,11 +762,12 @@ cargo test nvml_live -- --ignored --nocapture
 
 fan-tune 本体为 **MIT** 许可（见 `LICENSE`）。第三方素材与各自条款完整列在 **`NOTICE.md`**，要点：
 
-- **LibreHardwareMonitor（MPL-2.0）**：寄存器表（`Nct677X.cs` / `IT87XX.cs` / `LpcIO.cs` / `RawSuperIoRegister.cs`，master @ 7da52322f125211eb1a0f2a57b09dcb73333a1b1）、PawnIO 协议、AMD SMN/Tctl 解码、RAPL 单位解码、ADL/IGCL 绑定移植/参考自其源码；涉及 `src/nct.rs`、`src/ite.rs`、`src/driver.rs`、`src/cpu.rs`、`src/power.rs`、`src/gpu.rs`，这些部分的条款为 MPL-2.0（`refs/vendor/LHM-LICENSE`）。
-- **PawnIO 模块（LGPL-2.1）**：`LpcIO.bin`、`IntelMSR.bin`、`AMDFamily17.bin`，见 `driver/PAWNIO-MODULES-LICENSE.txt`；源码库不跟踪二进制，由 `tools/fetch-driver-assets.ps1` 从 LibreHardwareMonitor v0.9.5 下载并校验 SHA-256。PawnIO 驱动本身不随包分发，需自行从 <https://pawnio.eu> 安装。
-- **WinRing0x64.sys（OpenLibSys 1.2.0，BSD 风格）**：仅可选兜底后端使用；不随包、不自动下载（Windows 封禁、Defender 会报毒）；仅供了解协议的头文件在 `refs/vendor/OlsIoctl.h`。
-- **ENE 6k7750 协议**：来自社区 SignalRGB 插件（`refs/vendor/Maxsun_ENE_Chip_6k7750.js`），只转写了少量协议常量，该插件代码不编译、不随包。
+- **LibreHardwareMonitor（MPL-2.0）**：寄存器表（`Nct677X.cs` / `IT87XX.cs` / `LpcIO.cs` / `RawSuperIoRegister.cs`，master @ 7da52322f125211eb1a0f2a57b09dcb73333a1b1）、PawnIO 协议、AMD SMN/Tctl 解码、RAPL 单位解码、ADL/IGCL 绑定移植/参考自其源码；涉及 `src/nct.rs`、`src/ite.rs`、`src/driver.rs`、`src/cpu.rs`、`src/power.rs`、`src/gpu.rs`，**这些移植部分**的条款为 MPL-2.0（全文随包为 `LHM-LICENSE`、仓库内 `refs/vendor/LHM-LICENSE`），fan-tune 其余代码仍为 MIT（`LICENSE`）。
+- **PawnIO 模块（LGPL-2.1）**：`LpcIO.bin`、`IntelMSR.bin`、`AMDFamily17.bin`，见 `driver/PAWNIO-MODULES-LICENSE.txt`；源码库不跟踪二进制，由 `tools/fetch-driver-assets.ps1` 从 LibreHardwareMonitor v0.9.5 下载并校验 SHA-256。PawnIO 驱动本身不随包分发，可自行从 <https://pawnio.eu> 安装，或运行原样附带的 `PawnIO_setup.exe`（`-install -silent`，退出码 0/3010）；专有再分发边界见 `driver/PAWNIO-MODULES-LICENSE.txt`。
+- **WinRing0x64.sys（OpenLibSys 1.2.0，BSD 风格）**：仅可选兜底后端使用；不随包、不自动下载（Windows 封禁、Defender 会报毒）；仅供了解协议的头文件在 `refs/vendor/OlsIoctl.h`。`driver/` 下另有两个带多余 `0xFF` 头的 `.gz` blob，来源未确认、待清理，不随包分发（见 `driver/README.md`）。
+- **ENE 6k7750 协议**：来自社区 SignalRGB 插件（`refs/vendor/Maxsun_ENE_Chip_6k7750.js`），**无许可声明**；只转录少量寄存器地址与命令字节等协议常量，插件代码不编译、不随包，风险与依据见 `NOTICE.md`、`refs/vendor/Maxsun-README.md`。
 - **Geist Mono（OFL-1.1）**：内嵌于 `src/ui/fonts/`，许可 `src/ui/fonts/OFL.txt`。
+- **Rust crate 依赖**：`Cargo.lock` 的 462 个 crate（直接依赖均为 MIT OR Apache-2.0）概览与 `cargo about` / `cargo deny` 生成清单的方法见 `THIRD-PARTY-CRATES.md`。
 - `refs/vendor/` 里的上游文件仅作参考，不参与编译。
 
 ---

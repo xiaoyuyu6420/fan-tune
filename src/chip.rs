@@ -103,6 +103,14 @@ impl Chip {
         }
     }
 
+    /// Startup self-heal: restore every channel with a persisted BIOS original.
+    pub fn restore_pending(&self) -> usize {
+        match self {
+            Chip::Nct(nct) => nct.restore_pending(),
+            Chip::Ite(ite) => ite.restore_pending(),
+        }
+    }
+
     /// true for chip families whose support is new and has not been verified
     /// on real hardware: all ITE IT87xx chips and the Nuvoton NCT668x family.
     /// The original NCT677x family (developed and tested on real boards) is

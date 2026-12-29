@@ -45,12 +45,12 @@
     },
     {
       "enabled": false,
-      "name": "Fan #5 (水泵-勿动)",
-      "label": "水泵",
+      "name": "Fan #5",
+      "label": "",
       "mode": "Auto",
-      "manual_duty": 100.0,
+      "manual_duty": 50.0,
       "source": "nct:PECI_0 (CPU)",
-      "points": [[40.0, 100.0], [90.0, 100.0]]
+      "points": [[40.0, 40.0], [70.0, 100.0]]
     },
     {
       "enabled": false,

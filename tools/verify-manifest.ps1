@@ -78,16 +78,22 @@ if ($manifests.Count -eq 0) {
     Write-Error "$path has NO manifest resource - it would start unelevated and fail at the first hardware access"
     exit 1
 }
-$ok = $false
+# A single RT_MANIFEST resource may carry multiple <assembly> documents; a
+# second *resource* (e.g. the MinGW linker's default-manifest.o) used to be
+# tolerated as long as any one of them said requireAdministrator. That is
+# exactly the "multiple manifests" failure this check exists to catch: fail
+# unless every manifest resource asks for requireAdministrator and none asks
+# for asInvoker.
+$ok = $true
 for ($i = 0; $i -lt $manifests.Count; $i++) {
     $elevated = $manifests[$i] -match 'requireAdministrator'
     $asInvoker = $manifests[$i] -match 'asInvoker'
-    if ($elevated) { $ok = $true }
-    Write-Host ("manifest #{0}: {1} ({2} chars)" -f ($i + 1), $(if ($elevated) { 'requireAdministrator' } elseif ($asInvoker) { 'asInvoker' } else { 'no requestedExecutionLevel' }), $manifests[$i].Length)
+    if ($asInvoker -or -not $elevated) { $ok = $false }
+    Write-Host ("manifest #{0}: {1} ({2} chars)" -f ($i + 1), $(if ($elevated -and -not $asInvoker) { 'requireAdministrator' } elseif ($asInvoker) { 'asInvoker' } else { 'no requestedExecutionLevel' }), $manifests[$i].Length)
 }
 if (-not $ok) {
-    Write-Error "$path does not request requireAdministrator"
+    Write-Error "$path has $(if ($manifests.Count -gt 1) { 'conflicting manifest resources' } else { 'a manifest without requireAdministrator' }) - run update_manifest.ps1 and rebuild"
     exit 1
 }
-Write-Host "[+] $path requests requireAdministrator"
+Write-Host "[+] $path requests requireAdministrator (all $($manifests.Count) manifest resource(s))"
 exit 0

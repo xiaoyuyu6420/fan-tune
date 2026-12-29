@@ -1,15 +1,5 @@
 # fan-tune
 
-[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
-[![Platform: Windows](https://img.shields.io/badge/Platform-Windows-0078D6.svg)](#requirements)
-[![Release: v0.3.0](https://img.shields.io/badge/release-v0.3.0-blue.svg)](https://github.com/xiaoyuyu6420/fan-tune/releases/tag/v0.3.0)
-
-**A free, open-source (MIT) Windows fan controller and hardware monitor: temperature curves, closed-loop thermal budget, whole-machine power readout and ARGB lighting in one app.**
-
-- **Fan control** — per channel: `Auto`, fixed `Manual` duty, a draggable temperature `Curve`, or a closed-loop `Budget` thermostat that holds a temperature ceiling at the lowest duty that works.
-- **Hardware monitoring** — CPU / GPU / drive temperatures and power, board fan RPM and PWM duty, board temperatures and voltages, RAM usage and a whole-machine power estimate.
-- **ARGB lighting** — the ENE 6k7750 controller over WinUSB (no kernel driver), with temperature / duty / status-driven effects, diffusion presets and a calibration tool.
-
 fan-tune is a free, open-source (MIT) fan controller and hardware monitor for Windows. It reads temperatures, fan speeds, voltages and power draw, controls motherboard fans through temperature curves or a closed-loop temperature budget, and drives the ENE 6k7750 addressable-RGB controller found on some Maxsun boards. It runs as a desktop window, a tray resident, or a headless background daemon.
 
 The scope is deliberately narrow: fan control works only on the SuperIO chips listed under [Supported hardware](#supported-hardware) — the Nuvoton NCT6779D–NCT6799D family (plus NCT6701D), and the experimental Nuvoton NCT668x and ITE IT87xx families; lights only on the ENE 6k7750; and the sensor readers only on the hardware named there. If your machine is not covered, `fan-tune.exe doctor` is the place to start.
@@ -31,7 +21,7 @@ The scope is deliberately narrow: fan control works only on the SuperIO chips li
 
 - **Windows 10 (1709+) or Windows 11, x64.**
 - **Administrator rights** — `fan-tune.exe` carries a `requireAdministrator` manifest; `rgb-tool.exe` does not.
-- **PawnIO** — install the driver once from <https://pawnio.eu>; fan-tune does not redistribute it. The release carries the signed modules `LpcIO.bin`, `IntelMSR.bin` and `AMDFamily17.bin` next to the exe. Intel loads `LpcIO` + `IntelMSR`; AMD Zen loads `LpcIO` + `AMDFamily17` (missing `AMDFamily17.bin` loses CPU temperature/power but fan control still works).
+- **PawnIO** — install the driver once from <https://pawnio.eu>, or run the bundled unmodified `PawnIO_setup.exe` installer (see [Install and first run](#install-and-first-run)). The release carries the signed modules `LpcIO.bin`, `IntelMSR.bin` and `AMDFamily17.bin` next to the exe. Intel loads `LpcIO` + `IntelMSR`; AMD Zen loads `LpcIO` + `AMDFamily17` (missing `AMDFamily17.bin` loses CPU temperature/power but fan control still works).
 - **Optional: smartmontools** — only a fallback when the native Windows storage queries cannot read a drive's temperature; it also adds extended SMART fields (life left, power-on hours, bytes written). `FANTUNE_SMARTCTL` points at a non-standard install; `FANTUNE_DRIVES` overrides the smartctl `/dev/sdX` probe list.
 - **Optional: WinRing0 fallback** — not bundled and not recommended. Put `WinRing0x64.sys` next to the exe yourself if you must; Windows blocklists the driver and Defender flags it. `fan-tune.exe uninstall-driver` removes the services fan-tune created (PawnIO is left alone).
 - No other runtime needs to be installed.
@@ -73,11 +63,40 @@ A chip not in the tables is never guessed at: `doctor` and the GUI report what N
 ## Install and first run
 
 1. Download `fan-tune-windows-x64.zip` and `SHA256SUMS.txt` from the Releases page and verify the hash.
-2. Install PawnIO from <https://pawnio.eu> (once).
-3. Extract to a writable folder. The zip contains `fan-tune.exe`, `rgb-tool.exe`, `LpcIO.bin`, `IntelMSR.bin`, `AMDFamily17.bin`, the neutral `fantune.json`, `LICENSE`, `NOTICE.md`, `README.md`, `USAGE.zh-CN.md` and `PAWNIO-MODULES-LICENSE.txt` (no `WinRing0x64.sys`).
+2. Install PawnIO from <https://pawnio.eu> (once), or use the bundled `PawnIO_setup.exe` auto-install below.
+3. Extract to a writable folder. The zip contains `fan-tune.exe`, `rgb-tool.exe`, `LpcIO.bin`, `IntelMSR.bin`, `AMDFamily17.bin`, `PawnIO_setup.exe` (unmodified official installer), the neutral `fantune.json`, `LICENSE`, `NOTICE.md`, `README.md`, `USAGE.zh-CN.md`, `CHANGELOG.md`, `PAWNIO-MODULES-LICENSE.txt`, `LGPL-2.1.txt`, `GPL-2.0.txt`, `THIRD-PARTY-CRATES.md` and `LHM-LICENSE` (MPL-2.0; no `WinRing0x64.sys`, no `.gz` blobs).
 4. Run `fan-tune.exe` (UAC prompt). The first-run card shows what was detected. The shipped `fantune.json` has all seven channels `enabled: false` and `mode: Auto`, so nothing is written. Enable a channel and switch it from `Auto` to `Curve`, `Manual` or `Budget` — only then does fan-tune write that channel.
 5. Optional: `fan-tune.exe install` registers the logon task `FanTune` (tray GUI, highest privileges, restart on failure); `uninstall` removes it.
 6. Upgrading from v0.1.0: do not keep that release's `fantune.json` — it was the author's machine-specific config. Start from the bundled neutral file.
+
+### Bundled PawnIO auto-install
+
+The package includes the unmodified, signed official installer
+`PawnIO_setup.exe`; CI fetches it from the author's release repository
+(<https://github.com/namazso/PawnIO.Setup> — the URL <https://pawnio.eu>'s own
+download button points at) and pins both the release tag and the SHA-256. Run
+it once to install the PawnIO kernel driver without a separate download:
+
+1. Verify `PawnIO_setup.exe`'s SHA-256 (the bundled 2.2.0 build is
+   `1f519a22e47187f70a1379a48ca604981c4fcf694f4e65b734aaa74a9fba3032`)
+   and Authenticode signature (`Get-AuthenticodeSignature` → `Valid`,
+   signer `CN=namazso.eu`). Do not run an installer whose hash or signature
+   you cannot verify.
+2. Run `PawnIO_setup.exe -install -silent` from an elevated shell.
+3. Accept **exit code 0** (installed) or **3010** (`ERROR_SUCCESS_REBOOT_REQUIRED`,
+   installation succeeded and a reboot is needed to finish loading the driver).
+   Any other exit code is a failure — check `sc query PawnIO` and install
+   manually from <https://pawnio.eu>.
+4. On first launch of `fan-tune.exe`, Windows shows a **UAC prompt** because
+   the exe carries `requireAdministrator`; that elevation is required to open
+   the ring-0 driver and touch fan registers. A second UAC prompt from the
+   installer itself is normal if it was not pre-run.
+
+Redistribution boundary: the installer may be distributed verbatim — it is
+the author's own published artifact, and the driver's published license is
+GPL-2.0 with a module-linking exception (`github.com/namazso/PawnIO/COPYING`)
+— but its `.sys`/`.dll` payloads may not be extracted or shipped separately —
+see [driver/PAWNIO-MODULES-LICENSE.txt](driver/PAWNIO-MODULES-LICENSE.txt).
 
 ## Command line
 
@@ -91,13 +110,14 @@ A chip not in the tables is never guessed at: `doctor` and the GUI report what N
 | `doctor` | Diagnostic report for bug reports; stop the GUI/daemon first so it can probe. |
 | `install` / `uninstall` | Register / remove the logon autostart task. |
 | `uninstall-driver` | Stop and remove fan-tune's own WinRing0 kernel services. |
+| `help` | Print the CLI summary (see `src/main.rs`; it lists NCT6779D–NCT6799D, NCT668x and ITE IT87xx — the tables above are authoritative). |
 
 ## Tray, handover and logs
 
 - Closing the window with X hides the panel to the tray; the control loop keeps running. The tray menu has Show panel, Full speed (100 %), Quiet (40 %), a profile switch and Exit; a second launch of `fan-tune.exe` focuses the already-running panel instead of starting a second writer.
 - Starting the GUI first asks a running `daemon` to exit through `fan-tune-daemon-stop.req`, then opens the driver and hardware lock. A normal GUI exit saves the configuration and spawns a detached `tray` successor that takes over the lock. For maintenance, create `fan-tune-gui-stop.req` next to the exe (a fresh file only); the GUI exits without spawning a successor.
 - Logs: `fan-tune-gui.log` and `fan-tune-driver.log` are written next to the exe; the daemon's `fan-tune.log` is written in its working directory (the scheduled task sets that to the exe folder). The GUI and daemon logs rotate at 512 KB to `.log.old`.
-- Sidecar files live next to the exe: `fantune.json.bak`, `fantune-originals.json`, `fan-tune-hardware.lock`, `fan-tune-task.xml` (written by `install`), and the `.req` sentinels.
+- Sidecar files live next to the exe: `fantune.json.bak`, the per-chip BIOS-original sidecars `fan-tune-originals-<chip>-<port>.json` (Nuvoton) and `fan-tune-ite-originals-<chip>-<port>.json` (ITE), `fan-tune-hardware.lock`, `fan-tune-task.xml` (written by `install`), and the `.req` sentinels.
 
 ## Power readout
 
@@ -111,7 +131,7 @@ A chip not in the tables is never guessed at: `doctor` and the GUI report what N
 - **Freshness is per source kind** — chip 6 s, GPU 6 s, drive 45 s; a reading at or past its limit (or missing) is dead. One dead source fails the whole channel (it may be the hottest). After 5 consecutive failed passes (`SOURCE_FAIL_LIMIT`) that channel alone is written at the 70 % safe duty (`SAFE_DUTY`) each pass until the source recovers. Manual/Auto channels are unaffected; disabled/protected channels are never forced.
 - **Write failures are reported** — a rejected duty write is never shown as written. After 3 consecutive failures (`WRITE_FAIL_LIMIT`) the log states “the fan is NOT under control (last accepted: X %)” once per streak and the alert bar shows a write failure; the engine keeps steering from the last accepted duty and clears the flag on the first successful write.
 - **Config integrity** — saves are atomic (temp file + replace) with the previous revision kept as `fantune.json.bak`. A file that fails to parse is moved to `fantune.json.corrupt` and the `.bak` (or defaults, with a warning) is used. On load, an in-memory `sanitize` pads/truncates to 7 channels, clamps values, drops non-finite points, sorts curves and replaces curves with fewer than two points.
-- **Other guards** — BIOS fan register originals are captured before the first override and kept in `fan-tune-originals.json` (valid only for the same boot) so channels can be handed back; writes above a chip's fan count are refused; laptop write lock; alert bar for CPU ≥ 85 °C (PECI), drive ≥ 65 °C, safe duty and write failures.
+- **Other guards** — BIOS fan register originals are captured before the first override and kept in per-chip sidecars (`fan-tune-originals-<chip>-<port>.json` for Nuvoton chips, `(mode, pwm_cmd)` pairs; `fan-tune-ite-originals-<chip>-<port>.json` for ITE IT87xx, the richer `IteOriginal` state) so channels can be handed back — only same-boot captures are trusted, and on the next start a persisted original is handed back to the BIOS automatically; writes above a chip's fan count are refused; laptop write lock; alert bar for CPU ≥ 85 °C (PECI), drive ≥ 65 °C, safe duty and write failures.
 
 ## Lights
 
@@ -133,9 +153,9 @@ powershell -File tools/verify-manifest.ps1 -Exe target/release/fan-tune.exe
 cargo test --locked
 ```
 
-`build.rs` copies whatever is in `driver/` next to the built exe; a missing asset only warns and names the fetch script.
+`build.rs` copies four named runtime files (`WinRing0x64.sys`, `LpcIO.bin`, `IntelMSR.bin`, `AMDFamily17.bin`) from `driver/` next to the built exe — not arbitrary files in that folder (the two unexplained `.gz` blobs are skipped). A missing asset only warns and names the fetch script.
 
-`cargo test` needs no elevation or hardware (200+ tests; one ignored opt-in `nvml_live_read_on_this_machine` test talks to a real NVIDIA driver: `cargo test nvml_live -- --ignored --nocapture`). `tools/fetch-driver-assets.ps1` downloads the PawnIO modules from the LibreHardwareMonitor v0.9.5 tag and verifies their SHA-256; `WinRing0x64.sys` is never fetched automatically. CI runs one MSVC leg (test, build, verify manifest, package the zip + `SHA256SUMS.txt`) and one experimental GNU leg; a `v*` tag publishes the MSVC bundle to the GitHub release.
+`cargo test` needs no elevation or hardware (286 `#[test]` functions; two ignored opt-in live-read tests: `nvml_live_read_on_this_machine` for a real NVIDIA driver and `storage_live` for this machine's storage stack, run with `cargo test nvml_live -- --ignored --nocapture` / `cargo test storage_live -- --ignored --nocapture`). `tools/fetch-driver-assets.ps1` downloads the PawnIO modules from the LibreHardwareMonitor v0.9.5 tag and verifies their SHA-256; `WinRing0x64.sys` is never fetched automatically. CI (`.github/workflows/ci.yml`) runs one MSVC leg (fetch assets and the hash-pinned installer, `cargo test --locked`, `cargo build --locked --release`, verify manifest, package the zip + `SHA256SUMS.txt`) and one experimental GNU leg (`continue-on-error: true`); a `v*` tag publishes the MSVC bundle to the GitHub release.
 
 ## Repository layout
 
@@ -160,7 +180,7 @@ cargo test --locked
 | `src/rgb/` | ENE 6k7750 transport, controller, effects and light profile. |
 | `src/bin/rgb-tool.rs` | Unelevated light calibration/diagnostic CLI. |
 | `tools/` | Build environment check, driver asset fetch, manifest verifier. |
-| `driver/` | PawnIO module license; fetched runtime binary assets (not tracked). |
+| `driver/` | PawnIO module license and `README.md` (asset provenance); fetched runtime binary assets (not tracked; the `.gz` blobs are pending cleanup and never packaged). |
 | `docs/` | `budget-mode-design.md`, `dev/chip-upstream-notes.md` (LibreHardwareMonitor register-table notes for ITE IT87xx / NCT668x). |
 | `examples/` | `fantune.example.json` — an example from the author's machine. |
 | `refs/vendor/` | Upstream reference sources (LibreHardwareMonitor, SignalRGB plugin). |
@@ -175,4 +195,13 @@ cargo test --locked
 
 ## Third-party components and license
 
-Third-party components and their licenses are listed in [NOTICE.md](NOTICE.md) (LibreHardwareMonitor register maps and protocol notes under MPL-2.0, PawnIO modules under LGPL-2.1, Geist Mono under OFL-1.1, and others). fan-tune itself is MIT-licensed — see [LICENSE](LICENSE). Chinese documentation: [USAGE.zh-CN.md](USAGE.zh-CN.md). Change history: [CHANGELOG.md](CHANGELOG.md).
+fan-tune itself is MIT-licensed — see [LICENSE](LICENSE). Third-party components
+and their licenses are listed in [NOTICE.md](NOTICE.md) (LibreHardwareMonitor
+register maps and protocol notes under **MPL-2.0**, full text shipped as
+`LHM-LICENSE` in the release zip and at `refs/vendor/LHM-LICENSE`; PawnIO
+modules under LGPL-2.1, full text shipped as `LGPL-2.1.txt` alongside
+`GPL-2.0.txt` for the PawnIO driver; Geist Mono under OFL-1.1; the unlicensed
+ENE 6k7750 SignalRGB protocol reference; and others). The crates.io dependency inventory
+and regeneration commands are in [THIRD-PARTY-CRATES.md](THIRD-PARTY-CRATES.md).
+Chinese documentation: [USAGE.zh-CN.md](USAGE.zh-CN.md). Change history:
+[CHANGELOG.md](CHANGELOG.md).

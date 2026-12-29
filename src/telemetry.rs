@@ -227,22 +227,22 @@ impl State {
         self.gpus.sort_by_key(|g| g.value.index);
     }
 
-    /// Same rule for drives. Identity, rating and source are refreshed on
-    /// every poll (they are not time series); the temperature and its stamp
-    /// only move on a successful read.
+    /// Same rule for drives. Identity and rating are refreshed on every poll
+    /// (they are not time series); temperature, source and its stamp only move
+    /// on a successful read. A failed `smartctl` sweep can still return a
+    /// drive with `temp_c = None` (and `TempSource::None`), so a None here
+    /// must NOT re-stamp it or overwrite the last known source: the control
+    /// loop judges freshness by this stamp, and re-stamping a stale
+    /// temperature would keep the safe-duty fallback from ever firing.
     fn merge_drives(&mut self, drives: Vec<DriveInfo>, at: Instant) {
         for drive in drives {
             match self.drives.iter_mut().find(|d| d.value.index == drive.index) {
                 Some(slot) => {
-                    if drive.temp_c.is_some() {
-                        slot.value.temp_c = drive.temp_c;
+                    if let Some(t) = drive.temp_c {
+                        slot.value.temp_c = Some(t);
                         slot.at = at;
+                        slot.value.temp_source = drive.temp_source;
                     }
-                    slot.value.physical = drive.physical;
-                    slot.value.model = drive.model;
-                    slot.value.serial_masked = drive.serial_masked;
-                    slot.value.bus = drive.bus;
-                    slot.value.temp_source = drive.temp_source;
                     slot.value.rated_max_power_w = drive.rated_max_power_w;
                     if !drive.sensors_c.is_empty() {
                         slot.value.sensors_c = drive.sensors_c;
@@ -270,12 +270,24 @@ fn drive_loop(state: &Shared, log: &Log) {
         let started = Instant::now();
         let interval = cadence(reader.poll_interval());
         if let Some(drives) = poll("drive", log, &mut streak, || reader.poll()) {
-            lock(state).merge_drives(drives, started);
+            // Take the stamp *after* the slow smartctl sweep finishes, not at
+            // its start, so the reported age never reads shorter than the
+            // time the temperature actually took to arrive.
+            let at = Instant::now();
+            lock(state).merge_drives(drives, at);
         }
         if started.duration_since(last_ext) >= DRIVE_EXT_INTERVAL {
             last_ext = started;
+            // poll_ext's native temperatures are *cached* (the fast `poll`
+            // above measured them), so stamping when its smartctl sweep
+            // finishes would make every native reading look up to one sweep
+            // younger than it actually is. Stamp at the sweep's start: native
+            // ages stay honest, and the smartctl fields measured *inside*
+            // the sweep only read slightly older than they are — the safe
+            // direction for a freshness check.
+            let at = Instant::now();
             if let Some(drives) = poll("drive-ext", log, &mut streak, || reader.poll_ext()) {
-                lock(state).merge_drives(drives, started);
+                lock(state).merge_drives(drives, at);
                 let summary = reader.summary();
                 lock(state).storage_summary = summary;
             }
@@ -295,10 +307,11 @@ fn power_loop(state: &Shared, driver: crate::driver::Driver, log: &Log) {
         let started = Instant::now();
         if let Some(p) = poll("power", log, &mut streak, || sampler.sample(&driver, started)) {
             let mut s = lock(state);
-            if p != s.cpu_power || s.cpu_power_at.is_none() {
-                s.cpu_power = p;
-                s.cpu_power_at = Some(started);
-            }
+            // A completed sample is a fresh measurement even when the wattage
+            // is unchanged — a stable (or empty) reading must not age
+            // unboundedly and display as a dead telemetry source.
+            s.cpu_power = p;
+            s.cpu_power_at = Some(started);
         }
         sleep(started, POWER_INTERVAL);
     }
@@ -374,5 +387,24 @@ mod tests {
     fn cadence_never_spins() {
         assert_eq!(cadence(Duration::ZERO), MIN_POLL_INTERVAL);
         assert_eq!(cadence(Duration::from_secs(5)), Duration::from_secs(5));
+    }
+
+    /// H6: a failed smartctl sweep returns the drive with `temp_c = None`.
+    /// The previous temperature AND its original stamp must survive, so the
+    /// control pass ages it out and reaches safe duty rather than seeing a
+    /// permanently "fresh" stale temperature. The source label must survive
+    /// too (it must not flip to `None` just because one sweep failed).
+    #[test]
+    fn a_drive_without_a_temperature_keeps_its_stamp_and_source() {
+        let mut s = State::default();
+        let t0 = Instant::now();
+        let mut first = drive(0, Some(41.0));
+        first.temp_source = crate::nvme::TempSource::Smartctl;
+        s.merge_drives(vec![first], t0);
+        let failed = drive(0, None); // smartctl failed, no temperature
+        s.merge_drives(vec![failed], t0 + Duration::from_secs(30));
+        assert_eq!(s.drives[0].value.temp_c, Some(41.0));
+        assert_eq!(s.drives[0].at, t0, "the failed sweep must not re-stamp the drive");
+        assert_eq!(s.drives[0].value.temp_source, crate::nvme::TempSource::Smartctl);
     }
 }

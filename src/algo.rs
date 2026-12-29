@@ -209,9 +209,36 @@ pub fn channel_hottest(c: &FanChannelConfig, resolve: &dyn Fn(&str) -> Option<f3
 #[derive(Clone, Debug, Default)]
 pub struct ServerGuard {
     latched: Vec<bool>,
+    /// Guard threshold of the last `resync`; a change releases every latch.
+    last_guard_c: f32,
+    /// Per-channel signatures, so a hot reload that re-points or reorders a
+    /// channel does not inherit another channel's 100 % latch.
+    sigs: Vec<Option<ChannelSig>>,
 }
 
 impl ServerGuard {
+    /// Drop latches for channels whose identity, sources or guard threshold
+    /// changed on a hot reload; a latch from the old channel must not pin a new
+    /// one at 100 %. A channel newly added past the old latch vector starts
+    /// unlatched. `Engine::resync` has already reset `ChannelState` for changed
+    /// slots; the guard follows the same channel identity.
+    pub fn resync(&mut self, cfg: &AppConfig) {
+        self.latched.resize(cfg.channels.len(), false);
+        let server = matches!(cfg.profile, FanProfile::Server);
+        let mut sigs = Vec::with_capacity(cfg.channels.len());
+        for (i, c) in cfg.channels.iter().enumerate() {
+            let sig = ChannelSig::of(c);
+            let first = self.sigs.get(i).is_none();
+            let same = self.sigs.get(i).and_then(|s| s.as_ref()) == Some(&sig);
+            if !server || (!first && !same) || cfg.server_guard_c != self.last_guard_c {
+                self.latched[i] = false;
+            }
+            sigs.push(Some(sig));
+        }
+        self.sigs = sigs;
+        self.last_guard_c = cfg.server_guard_c;
+    }
+
     /// `hottest` = the channel's combined source reading (None = nothing
     /// resolved this tick; the guard is skipped).
     pub fn forced(&mut self, index: usize, guard_c: f32, hottest: Option<f32>) -> bool {
@@ -286,6 +313,15 @@ struct ChannelSig {
     /// value, and NaN (which never equals itself) would otherwise reset the
     /// channel on every reload.
     budget_bits: u32,
+    /// `hysteresis_c` bit-compared for the same reason as `budget_bits`: a
+    /// change moves the hold band and invalidates the old anchor.
+    hysteresis_bits: u32,
+    /// Curve points and the enabled/protected switches also change which duty
+    /// the channel should be producing — a reload must not inherit an old
+    /// hysteresis anchor or learned floor from the previous curve.
+    points: Vec<[u32; 2]>,
+    enabled: bool,
+    protected: bool,
 }
 
 impl ChannelSig {
@@ -296,6 +332,10 @@ impl ChannelSig {
             source: c.source.clone(),
             sources: c.sources.clone(),
             budget_bits: c.budget_c.to_bits(),
+            hysteresis_bits: c.hysteresis_c.to_bits(),
+            points: c.points.iter().map(|p| [p[0].to_bits(), p[1].to_bits()]).collect(),
+            enabled: c.enabled,
+            protected: c.protected,
         }
     }
 }
@@ -1477,5 +1517,40 @@ mod tests {
         e.resync(&cfg1);
         assert_eq!(e.states.len(), 1);
         assert_eq!(e.states[0].last_duty, 50.0, "shrinking keeps the survivors");
+    }
+
+    /// H14 / M: a hot reload that changes hysteresis, curve points, enabled or
+    /// protected must reset that channel's state (old anchor / learned floor),
+    /// and a ServerGuard latch from the old channel must not survive it.
+    #[test]
+    fn resync_invalidates_state_on_hysteresis_points_enabled_and_protected() {
+        let base = chan(linear());
+        let mut cfg = app(base.clone());
+        let mut e = Engine::new(1);
+        e.resync(&cfg);
+        let mut g = ServerGuard::default();
+        g.resync(&cfg);
+        let t0 = Instant::now();
+        assert!(duty_ok(e.targets(&cfg, &one(50.0), t0)[0], 50.0));
+        cfg.profile = FanProfile::Server;
+        cfg.server_guard_c = 80.0;
+        g.resync(&cfg);
+        assert!(g.forced(0, 80.0, Some(95.0)), "latch engaged");
+
+        let mutations = [
+            |c: &mut FanChannelConfig| c.hysteresis_c = 3.0,
+            |c: &mut FanChannelConfig| c.points = vec![[0.0, 20.0], [100.0, 90.0]],
+            |c: &mut FanChannelConfig| c.enabled = false,
+            |c: &mut FanChannelConfig| c.protected = true,
+        ];
+        for mutate in mutations {
+            let mut c = base.clone();
+            mutate(&mut c);
+            let cfg2 = app(c);
+            e.resync(&cfg2);
+            assert_eq!(e.states[0].last_duty, 0.0, "the old anchor must not survive");
+            g.resync(&cfg2);
+            assert!(!g.forced(0, 80.0, None), "a reloaded channel starts unlatched");
+        }
     }
 }

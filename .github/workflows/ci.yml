@@ -1,0 +1,178 @@
+# CI and release packaging for fan-tune.
+#
+# The MSVC leg is the supported build (build.rs embeds the
+# requireAdministrator manifest with the Windows SDK rc.exe + MSVC
+# cvtres.exe/lib.exe). The GNU leg is experimental and never blocks a
+# release. Only a `v*` tag publishes the MSVC bundle, so the zip and
+# SHA256SUMS.txt in a release always come from the same build.
+
+name: CI
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  msvc:
+    name: Windows x64 (MSVC)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Fetch PawnIO modules
+        # Pins the LibreHardwareMonitor v0.9.5 tag and checks SHA-256;
+        # WinRing0x64.sys is never fetched automatically.
+        shell: pwsh
+        run: powershell -ExecutionPolicy Bypass -File tools/fetch-driver-assets.ps1
+
+      - name: Fetch PawnIO_setup.exe (bundled installer)
+        # The installer is the author's own release artifact: pawnio.eu's
+        # download button points at the release-only namazso/PawnIO.Setup
+        # repository, and the URL below pins its 2.2.0 tag. Pin the SHA-256
+        # like the modules above — a mismatch fails the build instead of
+        # shipping an unknown binary. See driver/PAWNIO-MODULES-LICENSE.txt
+        # for the redistribution boundary.
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $url = 'https://github.com/namazso/PawnIO.Setup/releases/download/2.2.0/PawnIO_setup.exe'
+          $sha = '1f519a22e47187f70a1379a48ca604981c4fcf694f4e65b734aaa74a9fba3032'
+          $out = 'driver/PawnIO_setup.exe'
+          Invoke-WebRequest -Uri $url -OutFile $out -UseBasicParsing
+          $got = (Get-FileHash $out -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($got -cne $sha) {
+            Remove-Item $out -Force
+            throw "PawnIO_setup.exe hash mismatch`n  expected $sha`n  got      $got"
+          }
+          Write-Host "[ok]      PawnIO_setup.exe"
+
+      - name: Test
+        shell: pwsh
+        run: cargo test --locked
+
+      - name: Build release
+        shell: pwsh
+        run: cargo build --locked --release --bin fan-tune --bin rgb-tool
+
+      - name: Verify requireAdministrator manifest
+        shell: pwsh
+        run: powershell -File tools/verify-manifest.ps1 -Exe target/release/fan-tune.exe
+
+      - name: Package zip + SHA256SUMS.txt
+        shell: pwsh
+        run: |
+          $dist = Join-Path $PWD 'dist'
+          New-Item -ItemType Directory -Force -Path $dist | Out-Null
+          # Only the neutral default config, the built exes, the signed PawnIO
+          # modules, the unmodified signed installer (fetched above,
+          # hash-pinned) and the license/docs set. WinRing0x64.sys, the .gz
+          # blobs, private configs and runtime sidecars are deliberately
+          # excluded.
+          # Compress-Archive strips paths, so copy to a flat staging dir first
+          # to keep these files at the zip root.
+          $stage = Join-Path $env:RUNNER_TEMP 'fan-tune-release-stage'
+          New-Item -ItemType Directory -Force -Path $stage | Out-Null
+          $names = @{
+            'fan-tune.exe' = 'target/release/fan-tune.exe'
+            'rgb-tool.exe' = 'target/release/rgb-tool.exe'
+            'LpcIO.bin' = 'target/release/LpcIO.bin'
+            'IntelMSR.bin' = 'target/release/IntelMSR.bin'
+            'AMDFamily17.bin' = 'target/release/AMDFamily17.bin'
+            'PawnIO_setup.exe' = 'driver/PawnIO_setup.exe'
+            'fantune.json' = 'fantune.json'
+            'LICENSE' = 'LICENSE'
+            'NOTICE.md' = 'NOTICE.md'
+            'THIRD-PARTY-CRATES.md' = 'THIRD-PARTY-CRATES.md'
+            'README.md' = 'README.md'
+            'USAGE.zh-CN.md' = 'USAGE.zh-CN.md'
+            'CHANGELOG.md' = 'CHANGELOG.md'
+            'PAWNIO-MODULES-LICENSE.txt' = 'driver/PAWNIO-MODULES-LICENSE.txt'
+            'LGPL-2.1.txt' = 'driver/LGPL-2.1.txt'
+            'GPL-2.0.txt' = 'driver/GPL-2.0.txt'
+            'LHM-LICENSE' = 'refs/vendor/LHM-LICENSE'
+          }
+          foreach ($name in $names.Keys) {
+            $src = $names[$name]
+            if (-not (Test-Path $src)) { throw "missing release file: $src" }
+            Copy-Item -LiteralPath $src -Destination (Join-Path $stage $name) -Force
+          }
+          $zip = Join-Path $dist 'fan-tune-windows-x64.zip'
+          Compress-Archive -Path (Join-Path $stage '*') -DestinationPath $zip -Force
+          $hash = (Get-FileHash $zip -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$hash  fan-tune-windows-x64.zip" | Set-Content -Encoding ascii (Join-Path $dist 'SHA256SUMS.txt')
+          Write-Host "zip sha256: $hash"
+
+      - name: Upload release bundle
+        uses: actions/upload-artifact@v4
+        with:
+          name: fan-tune-windows-x64
+          path: dist/
+          if-no-files-found: error
+
+  gnu:
+    name: Windows x64 (GNU, experimental)
+    runs-on: windows-latest
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install GNU toolchain and mingw64
+        shell: pwsh
+        run: |
+          rustup toolchain install stable-x86_64-pc-windows-gnu --profile minimal
+          # Preinstalled on windows-latest; add explicitly so windres/ar are on PATH.
+          "C:\msys64\mingw64\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+
+      - name: Fetch PawnIO modules
+        shell: pwsh
+        run: powershell -ExecutionPolicy Bypass -File tools/fetch-driver-assets.ps1
+
+      - name: Test
+        shell: pwsh
+        run: cargo +stable-x86_64-pc-windows-gnu test --locked
+
+      - name: Build release
+        shell: pwsh
+        run: cargo +stable-x86_64-pc-windows-gnu build --locked --release --bin fan-tune --bin rgb-tool
+
+      - name: Re-embed manifest and verify
+        # MinGW's linker appends its own asInvoker manifest; update_manifest.ps1
+        # writes ours back via UpdateResource.
+        shell: pwsh
+        run: |
+          powershell -ExecutionPolicy Bypass -File ./update_manifest.ps1
+          powershell -File tools/verify-manifest.ps1 -Exe target/release/fan-tune.exe
+
+  release:
+    name: Publish v* release
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [msvc]
+    runs-on: windows-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download MSVC bundle
+        uses: actions/download-artifact@v4
+        with:
+          name: fan-tune-windows-x64
+          path: dist
+
+      - name: Create release with zip and checksums
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $tag = $env:GITHUB_REF_NAME
+          gh release create $tag --title $tag --generate-notes `
+            dist/fan-tune-windows-x64.zip dist/SHA256SUMS.txt

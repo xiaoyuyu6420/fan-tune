@@ -107,6 +107,7 @@ extern "system" {
     fn GetProcAddress(module: *mut c_void, proc_name: *const u8) -> *mut c_void;
     fn FreeLibrary(module: *mut c_void) -> i32;
     fn LocalAlloc(flags: u32, bytes: usize) -> *mut c_void;
+    fn LocalFree(handle: *mut c_void) -> *mut c_void;
 }
 
 /// Resolve one export. `transmute_copy` because `T` is generic (always a
@@ -205,7 +206,9 @@ const NVIDIA_SMI_QUERY: &str =
 /// the old code split the whole blob on commas, which silently merged every
 /// card after the first into garbage. Cells may be `"N/A"`, `"[N/A]"`,
 /// `"[Not Supported]"` or plain numbers (this driver even prints decimals:
-/// "36.69").
+/// "36.69"). A line is accepted only when it carries at least one valid
+/// temperature or utilization field, so an error message on stdout is never
+/// mistaken for a GPU.
 pub fn parse_nvidia_smi_csv(text: &str) -> Vec<GpuSample> {
     let mut entries = Vec::new();
     for line in text.lines() {
@@ -219,13 +222,19 @@ pub fn parse_nvidia_smi_csv(text: &str) -> Vec<GpuSample> {
                 .get(i)
                 .and_then(|f| parse_smi_number(f))
         };
+        // Temperatures get the same -50..150 °C window the NVML and IGCL
+        // backends apply: a CSV line is accepted on any numeric field, so a
+        // temperature-shaped number from an error page must not slip through
+        // into a fan target.
+        let temp_c = num(0).filter(|v| (-50.0..=150.0).contains(v));
+        let util_pct = num(2);
         let sample = GpuSample {
             index: 0, // filled in by assign_stable_indexes below
             name: "NVIDIA GPU".to_string(),
             vendor: GpuVendor::Nvidia,
-            temp_c: num(0),
-            mem_temp_c: num(1),
-            util_pct: num(2),
+            temp_c,
+            mem_temp_c: num(1).filter(|v| (-50.0..=150.0).contains(v)),
+            util_pct,
             vram_used_mb: num(3).map(|v| v as f64),
             vram_total_mb: num(4).map(|v| v as f64),
             fan_pct: num(6),
@@ -233,7 +242,20 @@ pub fn parse_nvidia_smi_csv(text: &str) -> Vec<GpuSample> {
             power_limit_w: None,
             driver_version: None,
         };
-        entries.push((None, sample));
+        // Accept a line only if it carries a valid temperature or utilization
+        // field (or any other usable numeric sensor field): nvidia-smi writes
+        // errors to stdout as plain text ("NVIDIA-SMI has failed ..."), which
+        // must never become a phantom `gpu:0` source.
+        let has_sensor = sample.temp_c.is_some()
+            || sample.util_pct.is_some()
+            || sample.mem_temp_c.is_some()
+            || sample.vram_used_mb.is_some()
+            || sample.vram_total_mb.is_some()
+            || sample.fan_pct.is_some()
+            || sample.power_w.is_some();
+        if has_sensor {
+            entries.push((None, sample));
+        }
     }
     assign_stable_indexes(entries)
 }
@@ -265,9 +287,12 @@ fn poll_nvidia_smi() -> Vec<GpuSample> {
         if let Some(bytes) = crate::nvme::run_tool(&mut cmd, crate::nvme::NVIDIA_TIMEOUT) {
             let text = String::from_utf8_lossy(&bytes);
             let samples = parse_nvidia_smi_csv(&text);
-            // A working nvidia-smi always prints one line per GPU; empty output
-            // would mean a driver in a broken state — still the honest answer.
-            return samples;
+            // A working nvidia-smi prints one CSV line per GPU; no valid
+            // temperature/utilization field means no usable driver answer —
+            // let the caller try the next candidate / backend.
+            if !samples.is_empty() {
+                return samples;
+            }
         }
     }
     Vec::new()
@@ -352,8 +377,7 @@ impl Nvml {
     /// Any failure unwinds the partial state and returns None.
     fn load() -> Option<Nvml> {
         let lib = load_system32("nvml.dll")?;
-        let Some(fns) = (unsafe { Self::resolve(lib) }).filter(|f| f.get_pci_v2.is_some() || f.get_pci_v3.is_some())
-        else {
+        let Some(fns) = (unsafe { Self::resolve(lib) }) else {
             unsafe { FreeLibrary(lib) };
             return None;
         };
@@ -466,7 +490,10 @@ impl Nvml {
             unsafe {
                 let mut temp: u32 = 0;
                 if (self.fns.get_temperature)(d.device, NVML_TEMPERATURE_GPU, &mut temp) == NVML_SUCCESS {
-                    s.temp_c = Some(temp as f32);
+                    // A garbage register value must never become a fan target.
+                    s.temp_c = ((temp as f32).is_finite()
+                        && (-50.0..=150.0).contains(&(temp as f32)))
+                        .then_some(temp as f32);
                 }
                 let mut util = std::mem::zeroed::<NvmlUtilization>();
                 if (self.fns.get_utilization)(d.device, &mut util) == NVML_SUCCESS {
@@ -819,9 +846,16 @@ impl AdlCtx {
                     size: std::mem::size_of::<AdlTemperature>() as c_int,
                     temperature: 0,
                 };
-                if f(self.context, index, 0, &mut t) == ADL_OK && t.temperature > 0 {
-                    s.temp_c = Some(t.temperature as f32 / 1000.0);
-                    return;
+                // Same sanity window as the OverdriveN branch below: ADL
+                // answers garbage for missing sensors (see ODN_TEMP_* above),
+                // and an out-of-window millidegree reading must never become
+                // a fan target.
+                if f(self.context, index, 0, &mut t) == ADL_OK {
+                    let c = t.temperature as f32 / 1000.0;
+                    if (ODN_TEMP_MIN_C..=ODN_TEMP_MAX_C).contains(&c) {
+                        s.temp_c = Some(c);
+                        return;
+                    }
                 }
             }
             if let Some(f) = self.fns.odn_temperature {
@@ -1092,6 +1126,13 @@ struct CtlBdf {
     function: u8,
 }
 
+/// Windows LUID for IGCL's `pDeviceID` (winnt.h: DWORD LowPart + LONG
+/// HighPart = 8 bytes), allocated by the caller before
+/// `ctlGetDeviceProperties`. The API rejects any other `device_id_size` —
+/// the IGCL samples and PresentMon all pass `sizeof(LUID)` — so an oversized
+/// buffer fails enumeration outright.
+const CTL_LUID_SIZE: usize = 8;
+
 /// ctl_device_adapter_properties_t with the current header's
 /// CTL_MAX_RESERVED_SIZE (108). LibreHardwareMonitor ships 112 — an older
 /// header; a driver compiled against either rejects a mismatched `Size`
@@ -1243,20 +1284,32 @@ impl IgclCtx {
                 if handle.is_null() {
                     continue;
                 }
+                // IGCL requires pDeviceID to point to a caller-owned LUID
+                // buffer (sizeof(LUID) = 8 bytes) and device_id_size to be
+                // set to sizeof(LUID); a zeroed props struct has pDeviceID =
+                // NULL and device_id_size = 0, so ctlGetDeviceProperties
+                // always fails with CTL_RESULT_ERROR_INVALID_ARGUMENT.
+                let mut luid = [0u8; CTL_LUID_SIZE];
                 let mut props = std::mem::zeroed::<CtlDeviceProps>();
                 props.size = std::mem::size_of::<CtlDeviceProps>() as u32;
                 props.version = 2; // >1 so adapter_bdf is filled
-                if (fns.properties)(handle, &mut props) != 0 {
-                    continue;
-                }
-                if props.device_type != CTL_DEVICE_TYPE_GRAPHICS || props.pci_vendor_id != INTEL_VENDOR_ID {
-                    continue;
-                }
+                props.p_device_id = luid.as_mut_ptr() as *mut c_void;
+                props.device_id_size = CTL_LUID_SIZE as u32;
+                let ok = (fns.properties)(handle, &mut props) == 0;
                 let name = cstr_to_string(&props.name);
+                let bdf = props.bdf.bus as u32;
+                let dev_type = props.device_type;
+                let vendor_id = props.pci_vendor_id;
+                // Free the LUID buffer before any early `continue`: the device
+                // handle borrows nothing from it.
+                drop(props);
+                if !ok || dev_type != CTL_DEVICE_TYPE_GRAPHICS || vendor_id != INTEL_VENDOR_ID {
+                    continue;
+                }
                 out.push(IgclDevState {
                     handle,
                     name: if name.is_empty() { "Intel GPU".to_string() } else { name },
-                    bus: Some(props.bdf.bus as u32),
+                    bus: Some(bdf),
                     ..Default::default()
                 });
             }
@@ -1283,8 +1336,10 @@ impl IgclCtx {
                 let dt_act = dt_since(d.last_activity, ts);
 
                 // Temperature sensors are instantaneous values.
-                s.temp_c = tel.gpu_current_temperature.value_f64().map(|v| v as f32);
-                s.mem_temp_c = tel.vram_current_temperature.value_f64().map(|v| v as f32);
+                s.temp_c = tel.gpu_current_temperature.value_f64().map(|v| v as f32)
+                    .filter(|v| (-50.0..=150.0).contains(v));
+                s.mem_temp_c = tel.vram_current_temperature.value_f64().map(|v| v as f32)
+                    .filter(|v| (-50.0..=150.0).contains(v));
 
                 // Fan: only percent units can be mapped to fan_pct; RPM-only
                 // cards report None rather than a wrong unit.
@@ -1315,11 +1370,15 @@ impl IgclCtx {
                 }
                 s.power_w = watts;
 
+                // Only advance a baseline when the span was long enough for
+                // Δenergy/Δt to be meaningful; a short interval rejects the
+                // sample (dt_since returns None) and must keep the old
+                // baseline so the next poll diffs the full span.
                 if let Some(now_ts) = ts {
-                    if card.is_some() {
+                    if dt_card.is_some() {
                         d.last_card_energy = card.map(|j| (j, now_ts));
                     }
-                    if gpu.is_some() {
+                    if dt_gpu.is_some() {
                         d.last_gpu_energy = gpu.map(|j| (j, now_ts));
                     }
                 }
@@ -1334,7 +1393,9 @@ impl IgclCtx {
                         }
                     }
                     if let Some(now_ts) = ts {
-                        d.last_activity = Some((act, now_ts));
+                        if dt_act.is_some() {
+                            d.last_activity = Some((act, now_ts));
+                        }
                     }
                 }
             }
@@ -1546,6 +1607,9 @@ mod tests {
     fn smi_csv_empty_and_garbage_output() {
         assert!(parse_nvidia_smi_csv("").is_empty());
         assert!(parse_nvidia_smi_csv("   \r\n \n").is_empty());
+        // nvidia-smi prints driver errors to stdout; they must not become a
+        // phantom GPU with a fabricated `gpu:0` source.
+        assert!(parse_nvidia_smi_csv("NVIDIA-SMI has failed because it couldn't communicate with the NVIDIA driver\n").is_empty());
         // Non-numeric junk becomes None per field, not a panic.
         let out = parse_nvidia_smi_csv("abc, def, , 1, 2, 3, 4\n");
         assert_eq!(out.len(), 1);

@@ -1,6 +1,8 @@
-# Budget 模式设计草案 —— "恒温器"式风扇控制
+# Budget 模式设计 —— "恒温器"式风扇控制
 
-> 目标：把风扇控制从「温度 → 转速」的静态映射，改成「温度预算 → 闭环调节」。
+> 状态：**阶段 1 与阶段 2 已在 v0.2.0 实现**（见 `src/algo.rs`、`USAGE.zh-CN.md` §5.1）；
+> 阶段 3（per-source 独立预算）仍未实现。本文原为设计草案，以下「待决策点」与
+> 「分阶段实施」保留为当时的设计记录，并标注实际落地结果。
 > 一句话原则：**温度不是要压低的东西，是要花的预算；预算内的温度免费，越线才付噪音。**
 
 ## 1. 问题定义
@@ -27,15 +29,19 @@
 
 | 概念 | 含义 | 配置字段 |
 |---|---|---|
-| `budget_c` | 越线阈值。温度高于它 = 必须加风 | 新增 |
-| 合格带 | `[budget_c - hysteresis_c, budget_c]`，温度落在这里 = 什么都不做 | 复用 `hysteresis_c` 作为带宽 |
-| 越线加风 | `temp > budget_c` → 目标 100%，由 `ramp_up_pct_s` 决定爬升速度 | 复用 |
-| 富余退风 | `temp < budget_c - band` → 目标 0%，由 `ramp_down_pct_s` 决定下降速度 | 复用 |
-| 紧急顶格 | `temp > budget_c + emergency_margin`（默认 8 °C）→ 绕过限速立即 100% | 新增常量 |
+| `budget_c` | 越线阈值。温度高于它 = 必须加风 | 已实现 |
+| 合格带 | `[budget_c - hysteresis_c, budget_c]`，温度落在这里 = 什么都不做 | 复用 `hysteresis_c` 作为带宽（已实现） |
+| 越线加风 | `temp > budget_c` → 目标 100%，由 `ramp_up_pct_s` 决定爬升速度 | 复用（已实现） |
+| 富余退风 | `temp < budget_c - band` → 目标 0%，由 `ramp_down_pct_s` 决定下降速度 | 复用（已实现） |
+| 紧急顶格 | `temp > budget_c + emergency_margin`（默认 8 °C）→ 绕过限速立即 100% | 已实现，`EMERGENCY_MARGIN_C = 8.0`、回落 `EMERGENCY_RELEASE_C = 3.0` |
+
+实际实现中 `budget_c = 0`（或非有限值）回退成普通曲线行为，不会停转；
+学习下探（阶段 2）以 `-2%`（`PROBE_STEP`）试探、冷却 300–1800 s
+指数退避。详见 `src/algo.rs::budget_decide` / `budget_probe`。
 
 **为什么用双阈值（bang-bang + deadband）而不是 PID**：风扇系统有大滞后 + 非线性，PID 调参困难且容易振荡。双阈值 + 变化率限制在工程上更稳，语义也和苹果的解法一致——**让温度停在预算里，而不是追一个精确值**。
 
-## 3. 决策层的接口（最小改动点）
+## 3. 决策层的接口（当时的最小改动点，现已落地）
 
 `algo.rs::channel_target()` 的链条是：
 
@@ -43,7 +49,9 @@
 组合源 → EMA → [决策] → 迟滞 → 限速 → spin-up → clamp
 ```
 
-**只替换 [决策] 一段**：
+**实际做法**：`[决策]` 一段由 `budget_decide()` 产出“目标占空比”，下面的
+迟滞/限速/spin-up 原样复用；状态保存在 `ChannelState`。以下为设计时的
+伪代码：
 
 ```rust
 // 现有
@@ -110,54 +118,51 @@ fn budget_decide(state: &ChannelState, c: &FanChannelConfig, temp: f32) -> f32 {
 - `budget_c` 的 serde default 设 0（0 = 未配置，engine 遇到则回退为 Curve 行为或返回 None，二选一，见 §9 决策点）；
 - 必须加 legacy 加载测试（有 `legacy_config_loads_with_defaults` 的先例）。
 
-## 7. UI 接入点（顺带收口的重复代码）
+## 7. UI 接入点（已收口的历史重复代码）
 
-`ui.rs` 里 mode 分发散在多处（`582`、`839`、`1755`、`2857` 附近），GUI 自己还带一套控制循环。**建议先抽一个公共函数**：
+设计时的痛点是 `ui.rs` 里 mode 分发散在多处，GUI 自己还带一套控制循环。
+**v0.2.0 已按 §3 抽出 `src/control.rs::ControlPass`**，GUI 与 daemon 共用同一
+控制通道，Input 与预算状态在 `algo.rs` 中统一维护；单选按钮与预算输入框
+在 `src/ui/mod.rs`。
 
-```rust
-// 建议：把"算目标占空比"从 GUI 和 daemon 各自的内联逻辑中抽出来
-fn mode_target(engine: &mut Engine, i: usize, c: &FanChannelConfig, ...) -> Option<f32>
-```
+## 8. 分阶段实施（实际状态）
 
-否则 Budget 会在 GUI/daemon 各实现一次——这正是 README 里"两个文件都要看"的重复实现问题的扩大版。
-
-单选按钮（`ui.rs:2857`）加一项：`预算`；模式旁显示 `预算 62°C` 的输入框（NumberDrag）。
-
-## 8. 分阶段实施
-
-### 阶段 1：基础恒温器（本次）
+### 阶段 1：基础恒温器（✅ v0.2.0 已交付）
 - `FanMode::Budget` + `budget_decide()` + 紧急路径；
 - 迟滞链条特判、限速复用；
 - 配置字段 `budget_c` + legacy 测试；
 - UI：单选 + 预算输入框；
 - **验收**：给定一个稳定负载，温度收敛到 `[budget - band, budget]` 区间内不振荡，转速停在某一定值。
 
-### 阶段 2：学习下探（"自适应最低转速"）
-- 状态新增 `learned_floor: f32`；
-- 温度在带内稳定 ≥ N 分钟 → 试探性 `-2%`；若温度越线 → 回退到试探前值并记为 `learned_floor`，试探间隔指数退避（最长 30 分钟一次）；
+### 阶段 2：学习下探（"自适应最低转速"，✅ v0.2.0 已交付）
+- 状态新增 `learned_floor: f32`（`ChannelState::learned_floor` / `learned_floor_at`）；
+- 温度在带内稳定 ≥ N 分钟 → 试探性 `-2%`（`PROBE_STEP`）；若温度越线 → 回退到试探前值并记为 `learned_floor`，试探间隔指数退避（300–1800 s，最长 30 分钟一次）；
 - 效果：系统自动收敛到"刚好够"的转速；**换季、积灰后自动重新学习**——这是曲线永远做不到的。
 - **验收**：人为加负载（堵滤网/升温）后，学习值自动上移；撤掉后自动下探。
 
-### 阶段 3：per-source 预算（多热源约束系统）
-- 配置升级为每源独立预算（`{"key": "gpu:0", "budget_c": 85}`），通道误差取"余量最小者"：
+### 阶段 3：per-source 预算（多热源约束系统，❌ 未实现）
+- 规划：配置升级为每源独立预算（`{"key": "gpu:0", "budget_c": 85}`），通道误差取"余量最小者"：
   `error = max_i(temp_i - budget_i)`，最接近越线的源主导；
 - 这是"动态追踪多个热源"的完整形态；
 - **验收**：两个源预算不同时，接近预算的那个单独拉动转速，另一个不参与。
 
-## 9. 待决策点
+## 9. 待决策点（设计时的开放项及实际取舍）
 
-1. **`budget_c` 未配置时的行为**：回退 Curve（保守）vs 通道报错（显式）——倾向回退 Curve + UI 红字提示；
-2. **预算默认值**：不给默认（用户必填）vs 按源前缀给预设表（`gpu:* → 85`, `nvme:* → 70`, `nct:* → 90`）——倾向 UI 提供预设按钮但不自动填；
+1. **`budget_c` 未配置时的行为**：回退 Curve（保守）vs 通道报错（显式）——**已定：回退 Curve**（`budget_decide` 对 `budget_c <= 0` 或非有限值直接走曲线），不会停转；
+2. **预算默认值**：不给默认（用户必填）vs 按源前缀给预设表（`gpu:* → 85`, `nvme:* → 70`, `nct:* → 90`）——**已定：不给默认**（`budget_c: 0.0`，UI 提示填写）；
 3. **先在哪条通道试点**：建议拿"前部进气"或"机箱扇"开刀，GPU 冷排通道暂留 Curve 对照；
-4. **阶段 2 是否同期做**：预算模式跑通后，学习下探是自然延伸，但会引入新的持续性状态（要写盘吗？建议只存内存，重启重学）。
+4. **阶段 2 是否同期做**：**已定：同期做**，学习状态只存内存（重启重学），不写盘。
 
-## 10. 测试清单（algo.rs 纪律）
+## 10. 测试清单（`algo.rs`，以上条目已覆盖）
+
+以下为现行 `src/algo.rs` 中实际交付的对应测试（名称与草案略有出入，以代码为准）：
 
 - `budget_holds_inside_band`：带内输入 → duty 不变；
-- `budget_ramps_up_when_over`：越线 → 按 ramp_up 速率爬升；
-- `budget_ramps_down_when_cool`：富余 → 按 ramp_down 速率退；
-- `budget_no_oscillation_at_boundary`：温度在预算线上 ±1 °C 抖动 → duty 不振荡；
-- `budget_emergency_bypasses_ramp`：超紧急线 → 立即 100（不等 ramp）；
-- `budget_multi_sources_use_combine`：多源按 combine 组合后比较预算；
+- `budget_ramp_up_paces_the_climb` / `budget_ramp_down_paces_the_backoff`：越线/富余按限速爬升/退风；
+- `budget_is_silent_around_the_line`：温度在预算线上 ±1 °C 抖动 → duty 不振荡；
+- `budget_emergency_bypasses_the_ramp` / `budget_emergency_latches_until_the_release_line`：超紧急线 → 立即 100，回落到释放线才解除；
+- `budget_uses_combined_sources`：多源按 combine 组合后比较预算；
 - `budget_skips_curve_hysteresis`：带内保持生效且不与曲线迟滞叠加；
-- `config.rs`: `legacy_config_loads_with_defaults` 扩展（无 `budget_c` 的旧文件照常加载）。
+- `budget_unset_falls_back_to_curve`：`budget_c = 0` 回退曲线；
+- `budget_probe_descends_a_steady_fan` / `budget_probe_failure_backs_off`：阶段 2 学习下探与失败回退；
+- `config.rs`: `legacy_config_loads_with_defaults`（无 `budget_c` 的旧文件照常加载）。

@@ -18,7 +18,6 @@ pub use fan_tune::i18n;
 use control::{ControlPass, PassInput};
 use chip::Chip;
 use config::AppConfig;
-use driver::Driver;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -130,27 +129,53 @@ fn main() {
             }
         }
         "daemon" => cmd_daemon(),
+        // Raise the panel of an already-running tray/GUI instance. The running
+        // instance consumes the sentinel on its own watcher thread and shows
+        // the window from inside itself: that is the only path that works when
+        // this process runs at a lower integrity level than the panel, because
+        // UIPI blocks SetForegroundWindow across the boundary.
+        "show" => {
+            let path = ui::show_sentinel_path();
+            if let Err(e) = std::fs::write(&path, b"show\n") {
+                eprintln!("cannot write {}: {e}", path.display());
+                std::process::exit(1);
+            }
+            println!("[+] asked the running fan-tune to show its panel ({})", path.display());
+        }
         "install" => cmd_install_task(),
         "uninstall" => cmd_uninstall_task(),
-        "help" | _ => {
-            println!(
-                "fan-tune — fan controller and hardware monitor\n\
-                 \x20                      (fan control: Nuvoton NCT6779D..6799D)\n\
-                 \x20 read                 print all sensors\n\
-                 \x20 set <ch> <pct>       set fan channel duty %\n\
-                 \x20 doctor               print a diagnostic report (for bug reports)\n\
-                 \x20 uninstall-driver     remove our own WinRing0 kernel service\n\
-                 \x20 gui                  graphical interface — owns the fan hardware\n\
-                 \x20                      while open; stops the daemon on start and\n\
-                 \x20                      hands control back to it on exit\n\
-                 \x20 tray                 same as gui, but starts hidden (autostart)\n\
-                 \x20                      and is the GUI-exit successor\n\
-                 \x20 daemon               headless background control loop\n\
-                 \x20 install              register tray GUI as logon autostart task (admin)\n\
-                 \x20 uninstall            remove the scheduled task"
-            );
+        "help" => {
+            print_help();
+        }
+        _ => {
+            eprintln!("unknown command: {cmd}");
+            print_help();
+            std::process::exit(2);
         }
     }
+}
+
+fn print_help() {
+    println!(
+        "fan-tune — fan controller and hardware monitor\n\
+         \x20                      (fan control: Nuvoton NCT6779D..6799D, NCT668x, ITE IT87xx)\n\
+         \x20 read                 print all sensors\n\
+         \x20 set <ch> <pct>       set fan channel duty %\n\
+         \x20 doctor               print a diagnostic report (for bug reports)\n\
+         \x20 uninstall-driver     remove our own WinRing0 kernel service\n\
+         \x20 gui                  graphical interface — owns the fan hardware\n\
+         \x20                      while open; stops a running daemon through\n\
+         \x20                      fan-tune-daemon-stop.req before taking over\n\
+         \x20                      and hands control back to a tray successor\n\
+         \x20                      on exit (maintenance: fan-tune-gui-stop.req)\n\
+         \x20 tray                 same as gui, but starts hidden (autostart)\n\
+         \x20                      and is the GUI-exit successor\n\
+         \x20 daemon               headless background control loop\n\
+         \x20 install              register tray GUI as logon autostart task (admin)\n\
+         \x20 uninstall            remove the scheduled task\n\
+         \x20 show                 raise the panel of the running tray instance\n\
+         \x20 help                 show this help"
+    );
 }
 
 fn open_chip() -> Chip {
@@ -311,7 +336,10 @@ pub(crate) fn civil_from_days(days: i64) -> (i64, i64, i64) {
 }
 
 /// Seconds to add to UTC to get local time, from the system time-zone settings
-/// (DST included). Cached: this is called for every log line.
+/// (DST included). Deliberately NOT cached in a OnceLock: the offset changes
+/// at DST transitions while the daemon runs for months, and `TIME_ZONE_ID_UNKNOWN`
+/// (0) means the system could not determine whether DST applies, so we fall
+/// back to standard bias rather than freezing a stale offset.
 fn local_utc_offset_secs() -> i64 {
     #[repr(C)]
     struct TimeZoneInformation {
@@ -327,29 +355,51 @@ fn local_utc_offset_secs() -> i64 {
     extern "system" {
         fn GetTimeZoneInformation(tzi: *mut TimeZoneInformation) -> u32;
     }
-    static OFFSET: std::sync::OnceLock<i64> = std::sync::OnceLock::new();
-    *OFFSET.get_or_init(|| unsafe {
-        let mut tzi: TimeZoneInformation = std::mem::zeroed();
-        let id = GetTimeZoneInformation(&mut tzi);
-        if id == 0xFFFF_FFFF {
-            return 0; // TIME_ZONE_ID_INVALID: fall back to UTC
-        }
-        // Bias reads "UTC = local + bias", and id 2 means DST is in effect.
-        let bias = if id == 2 {
-            tzi.bias + tzi.daylight_bias
-        } else {
-            tzi.bias
-        };
-        -(bias as i64) * 60
-    })
+    let mut tzi: TimeZoneInformation = unsafe { std::mem::zeroed() };
+    let id = unsafe { GetTimeZoneInformation(&mut tzi) };
+    if id == 0xFFFF_FFFF {
+        return 0; // TIME_ZONE_ID_INVALID: fall back to UTC
+    }
+    // Bias reads "UTC = local + bias", and id 2 (TIME_ZONE_ID_DAYLIGHT)
+    // means DST is in effect. id 0 (UNKNOWN) uses standard bias.
+    let bias = if id == 2 {
+        tzi.bias + tzi.daylight_bias
+    } else {
+        tzi.bias
+    };
+    -(bias as i64) * 60
+}
+
+/// A handover sentinel only asks *this* daemon to exit when it was written
+/// after the daemon started (plus tolerance for filesystem timestamp
+/// granularity) — the same rule the GUI applies to its own stop sentinel.
+/// The takeover path only writes the file after confirming the daemon is
+/// alive, so a live request is always newer than the daemon; anything older
+/// is a leftover. Unreadable metadata counts as stale: the fallback for a
+/// missed request is the GUI's force-kill, while a wrongly honoured stale
+/// file leaves the fans with no controller at all.
+const STOP_SENTINEL_SLACK: Duration = Duration::from_secs(2);
+
+fn stop_sentinel_is_fresh(
+    path: &std::path::Path,
+    process_start: std::time::SystemTime,
+) -> bool {
+    match std::fs::metadata(path).and_then(|m| m.modified()) {
+        Ok(mtime) => mtime > process_start + STOP_SENTINEL_SLACK,
+        Err(_) => false,
+    }
 }
 
 fn cmd_daemon() {
     let log = Log::new("fan-tune.log");
+    // Freshness reference for the handover sentinel (checked every loop pass).
+    let process_start = std::time::SystemTime::now();
     log.info(&format!("daemon starting, pid={}", std::process::id()));
     log.info(&format!("host: {}", smbios::read().summary()));
-    // clear any stale handover sentinel left by a crashed takeover
-    let _ = std::fs::remove_file(driver::stop_sentinel_path());
+    // Do NOT delete the handover sentinel here: a GUI that has already written
+    // `fan-tune-daemon-stop.req` and is waiting for us to exit would otherwise
+    // lose its request and fall back to force-killing us. The loop below
+    // removes the sentinel as soon as it acts on it.
 
     // ---- config (hot-reloaded on file change) ----
     let config_path = config::config_path();
@@ -374,6 +424,13 @@ fn cmd_daemon() {
                         if n.is_experimental() {
                             log.info("experimental chip support: not verified on real hardware");
                         }
+                        // Startup self-heal: hand back the persisted BIOS
+                        // originals (NCT and ITE alike) captured before the
+                        // previous run switched a channel to software mode.
+                        let healed = n.restore_pending();
+                        if healed > 0 {
+                            log.info(&format!("handed {healed} channel(s) back to the BIOS"));
+                        }
                         break (n, d);
                     }
                     Err(e) => log.err(&format!("detect failed (attempt {attempt}): {e}")),
@@ -394,6 +451,10 @@ fn cmd_daemon() {
     // Polled on their own threads, each reading stamped with when it was
     // taken. The daemon needs temperature sources only, so no power poller.
     let tel_log = Log::new("fan-tune.log");
+    // The daemon keeps its own handle for the CPU temperatures: the ITE SuperIO
+    // family exposes no PECI mirror, so a config bound to `PECI_0 (CPU)` (the
+    // default) has no chip-side source on those boards.
+    let cpu_driver = driver.clone();
     let tel = telemetry::Telemetry::spawn(
         driver,
         false,
@@ -411,18 +472,26 @@ fn cmd_daemon() {
 
     loop {
         // graceful handover: GUI takeover writes a sentinel; exit cleanly so
-        // the driver stays in a healthy state (no forced-kill zombie risk)
+        // the driver stays in a healthy state (no forced-kill zombie risk).
+        // Only a sentinel written for *this* run counts: a leftover from a GUI
+        // that was force-killed between writing and cleaning up must not make
+        // the next daemon quit — the fans would be left uncontrolled.
         let sentinel = driver::stop_sentinel_path();
         if sentinel.exists() {
+            let fresh = stop_sentinel_is_fresh(&sentinel, process_start);
             let _ = std::fs::remove_file(&sentinel);
-            log.info("stop request received — exiting cleanly for GUI takeover");
-            return;
+            if fresh {
+                log.info("stop request received — exiting cleanly for GUI takeover");
+                return;
+            }
+            log.info("ignoring a stale stop sentinel left by a previous run");
         }
         // one control pass; a panic here must not kill the daemon
         let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             // temperatures only: the control loop needs nothing else, and this
             // skips most of the chip's register traffic every tick
             let temps = nct.read_temps();
+            let cpu_temps = cpu::read_core_temps(&cpu_driver);
             let now = Instant::now();
             let snap = tel.snapshot();
             pass.run(
@@ -431,6 +500,7 @@ fn cmd_daemon() {
                 PassInput {
                     temps: &temps,
                     chip_age_ms: Some(now.elapsed().as_millis()),
+                    cpu: &cpu_temps,
                     drives: &snap.drives,
                     gpus: &snap.gpus,
                     overlay: None,
@@ -605,29 +675,66 @@ fn cmd_install_task() {
         .expect("schtasks");
     let o = String::from_utf8_lossy(&out.stdout).to_string();
     let e = String::from_utf8_lossy(&out.stderr).to_string();
-    println!("{o}{e}");
+    if !o.is_empty() {
+        eprint!("{o}");
+    }
+    if !e.is_empty() {
+        eprint!("{e}");
+    }
     // The exit code, not the stderr text: "拒绝"/"ERROR:" only appears on some
     // localisations, while schtasks sets a non-zero code on every failure.
+    let code = out.status.code().unwrap_or(1);
     if out.status.success() {
-        println!("[+] FanTune tray GUI registered (logon autostart, restart on failure)");
-        println!("[+] on exit it hands control to a background tray instance");
+        eprintln!("[+] FanTune tray GUI registered (logon autostart, restart on failure)");
+        eprintln!("[+] on exit it hands control to a background tray instance");
         // start it right away
         let run = std::process::Command::new("schtasks")
             .args(["/Run", "/TN", "FanTune"])
             .output()
             .expect("schtasks run");
-        println!("{}", String::from_utf8_lossy(&run.stdout));
+        eprintln!("{}", String::from_utf8_lossy(&run.stdout).trim());
+        if !run.status.success() {
+            eprintln!("[!] schtasks /Run failed (exit code {})", run.status.code().unwrap_or(1));
+            std::process::exit(run.status.code().unwrap_or(1));
+        }
+    } else {
+        eprintln!("[!] schtasks /Create failed (exit code {code})");
+        std::process::exit(code);
     }
 }
 
 fn cmd_uninstall_task() {
+    let mut code = 0;
     for tn in ["FanTune", "FanCurveDaemon"] {
         let out = std::process::Command::new("schtasks")
             .args(["/Delete", "/TN", tn, "/F"])
             .output()
             .expect("schtasks");
-        println!("[{tn}] {}", String::from_utf8_lossy(&out.stdout).trim());
+        let o = String::from_utf8_lossy(&out.stdout).to_string();
+        let e = String::from_utf8_lossy(&out.stderr).to_string();
+        if !o.is_empty() {
+            eprint!("{o}");
+        }
+        if !e.is_empty() {
+            eprint!("{e}");
+        }
+        if !out.status.success() {
+            // A task that was never registered is already uninstalled; schtasks
+            // returns 1 with a localized "file not found" message for that case.
+            let c = out.status.code().unwrap_or(1);
+            let text = format!("{o}{e}");
+            let missing = text.contains("0x80070002")
+                || text.contains("找不到指定的文件")
+                || text.contains("cannot find the file");
+            if !missing {
+                eprintln!("[!] schtasks /Delete {tn} failed (exit code {c})");
+                if code == 0 {
+                    code = c;
+                }
+            }
+        }
     }
+    std::process::exit(code);
 }
 
 fn xml_escape(s: &str) -> String {
@@ -873,4 +980,29 @@ fn cmd_doctor() {
     println!("  cpu temps: {}", if cores.is_empty() { "none".to_string() } else {
         cores.iter().map(|(n, t)| format!("{n} {t:.0}")).collect::<Vec<_>>().join(", ")
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A handover sentinel only stops the daemon when it was written after
+    /// the daemon started. The old code exited on `sentinel.exists()` alone,
+    /// so a leftover from a force-killed GUI made the next daemon quit on its
+    /// first loop pass — with nobody left controlling the fans.
+    #[test]
+    fn stop_sentinel_freshness_follows_process_start() {
+        let dir = std::env::temp_dir().join("fan-tune-sentinel-test");
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join("fan-tune-daemon-stop.req");
+        std::fs::write(&path, b"stop").expect("sentinel writable");
+
+        let now = std::time::SystemTime::now();
+        // written just now: a live request for a daemon that started 10 s ago
+        assert!(stop_sentinel_is_fresh(&path, now - Duration::from_secs(10)));
+        // …but predating the process, it is a leftover, not a request
+        assert!(!stop_sentinel_is_fresh(&path, now + Duration::from_secs(10)));
+
+        let _ = std::fs::remove_file(&path);
+    }
 }

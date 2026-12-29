@@ -28,8 +28,8 @@ use std::time::Instant;
 
 use crate::algo::{channel_hottest, Engine, ServerGuard, SAFE_DUTY, SOURCE_FAIL_LIMIT};
 use crate::chip::Chip;
-use crate::config::{AppConfig, FanChannelConfig, FanMode, FanProfile};
-use crate::nct::{Nct, FAN_COUNT};
+use crate::config::{fan_control_locked, AppConfig, FanChannelConfig, FanMode, FanProfile};
+use crate::nct::{Nct, MAX_CONTROL_CHANNELS};
 
 /// The three hardware operations one control pass performs.
 ///
@@ -119,6 +119,12 @@ pub struct PassInput<'a> {
     /// what the old `data_age_ms: None` meant, because "no clock" was how the
     /// daemon once followed a frozen reading for ever.
     pub chip_age_ms: Option<u128>,
+    /// CPU temperatures from the MSRs (`Tctl` on AMD, one `LPn` per logical
+    /// processor on Intel). The `cpu:IDX` source kind: the ITE SuperIO family
+    /// exposes no PECI mirror at all, so on those boards the chip's own
+    /// `Temperature #n` list has nothing that means "CPU" and a channel bound
+    /// to a PECI key would sit dead forever.
+    pub cpu: &'a [(String, f32)],
     /// `nvme:IDX` readings as `(index, °C, age_ms)` — each drive carries its
     /// own age, so one slow drive does not age its neighbours.
     pub drives: &'a [(usize, f32, Option<u128>)],
@@ -140,6 +146,7 @@ impl PassInput<'static> {
         PassInput {
             temps: &[],
             chip_age_ms: None,
+            cpu: &[],
             drives: &[],
             gpus: &[],
             overlay: None,
@@ -155,18 +162,21 @@ pub struct PassOutput {
     /// Channels whose temperature sources are unusable this tick.
     pub failures: u32,
     /// Duty actually written per channel; `None` = untouched this tick.
-    pub written: [Option<f32>; FAN_COUNT],
+    pub written: [Option<f32>; MAX_CONTROL_CHANNELS],
     /// [`SAFE_DUTY`] was written to at least one channel this tick.
     pub safe: bool,
     /// Per channel: in the safe-duty fallback right now.
-    pub safe_channels: [bool; FAN_COUNT],
+    pub safe_channels: [bool; MAX_CONTROL_CHANNELS],
     /// Per channel: a temperature source is dead, counting towards the
     /// fallback (and already past the limit when `safe_channels` is set).
-    pub failing: [bool; FAN_COUNT],
+    pub failing: [bool; MAX_CONTROL_CHANNELS],
     /// Per channel: the last duty write was rejected by the hardware.
-    pub write_failing: [bool; FAN_COUNT],
+    pub write_failing: [bool; MAX_CONTROL_CHANNELS],
     /// The pulse window closed this tick; the caller should clear it.
     pub pulse_expired: bool,
+    /// A channel handed back to the BIOS after a pulse could not be restored;
+    /// the caller should keep the pulse slot alive so the next pass retries.
+    pub pulse_handback_failed: bool,
 }
 
 /// Why a source did not resolve, for the log line that starts a failure
@@ -225,14 +235,44 @@ fn resolve(input: &PassInput, key: &str) -> (Option<f32>, SourceHealth) {
             None => (None, SourceHealth::Missing),
         };
     }
-    if let Some(name) = key.strip_prefix("nct:") {
-        return match input.temps.iter().find(|(n, _)| n == name) {
+    if let Some(idx) = key.strip_prefix("cpu:") {
+        // `cpu:0` = the primary CPU temperature (`Tctl` on AMD, the hottest
+        // logical processor on Intel); `cpu:NAME` = one exact entry.
+        let found = match idx.parse::<usize>() {
+            Ok(i) => input.cpu.get(i),
+            Err(_) => input.cpu.iter().find(|(n, _)| n == idx),
+        };
+        return match found {
             Some((_, t)) if t.is_finite() && usable(input.chip_age_ms, STALE_CHIP_MS) => {
                 (Some(*t), SourceHealth::Ok)
             }
             Some(_) => (None, SourceHealth::Stale(input.chip_age_ms)),
             None => (None, SourceHealth::Missing),
         };
+    }
+    if let Some(name) = key.strip_prefix("nct:") {
+        if let Some((_, t)) = input.temps.iter().find(|(n, _)| n == name) {
+            return if t.is_finite() && usable(input.chip_age_ms, STALE_CHIP_MS) {
+                (Some(*t), SourceHealth::Ok)
+            } else {
+                (None, SourceHealth::Stale(input.chip_age_ms))
+            };
+        }
+        // A board whose SuperIO exposes no PECI mirror (the whole ITE family)
+        // has no `PECI_0 (CPU)` entry, so a PECI-bound key used to resolve
+        // Missing → after SOURCE_FAIL_LIMIT passes the channel was pushed to
+        // SAFE_DUTY 70 % and stayed there. "PECI" means "the CPU": fall back
+        // to the MSR reading instead of leaving the channel dead.
+        if name.contains("PECI") {
+            if let Some((_, t)) = input.cpu.first() {
+                return if t.is_finite() && usable(input.chip_age_ms, STALE_CHIP_MS) {
+                    (Some(*t), SourceHealth::Ok)
+                } else {
+                    (None, SourceHealth::Stale(input.chip_age_ms))
+                };
+            }
+        }
+        return (None, SourceHealth::Missing);
     }
     (None, SourceHealth::Missing)
 }
@@ -252,21 +292,24 @@ pub struct ControlPass {
     engine: Engine,
     guard: ServerGuard,
     /// Consecutive passes each channel's sources have been unusable.
-    source_fail: [u32; FAN_COUNT],
+    source_fail: [u32; MAX_CONTROL_CHANNELS],
     /// Per channel: the safe-duty fallback is engaged.
-    safe_mode: [bool; FAN_COUNT],
+    safe_mode: [bool; MAX_CONTROL_CHANNELS],
     /// Per channel: a one-click override is hiding an engaged fallback, and
     /// that has been reported once.
-    suppressed_logged: [bool; FAN_COUNT],
+    suppressed_logged: [bool; MAX_CONTROL_CHANNELS],
     /// Consecutive rejected duty writes per channel.
-    write_fail: [u32; FAN_COUNT],
+    write_fail: [u32; MAX_CONTROL_CHANNELS],
     /// The last duty each channel actually accepted.
-    last_written: [Option<f32>; FAN_COUNT],
+    last_written: [Option<f32>; MAX_CONTROL_CHANNELS],
+    /// Whether an identification pulse handed a channel back to the BIOS
+    /// failed on the previous pass, so the failure is logged once per streak.
+    pulse_handback_logged: bool,
 }
 
 impl Default for ControlPass {
     fn default() -> Self {
-        ControlPass::new(FAN_COUNT)
+        ControlPass::new(MAX_CONTROL_CHANNELS)
     }
 }
 
@@ -275,11 +318,12 @@ impl ControlPass {
         ControlPass {
             engine: Engine::new(channels),
             guard: ServerGuard::default(),
-            source_fail: [0; FAN_COUNT],
-            safe_mode: [false; FAN_COUNT],
-            suppressed_logged: [false; FAN_COUNT],
-            write_fail: [0; FAN_COUNT],
-            last_written: [None; FAN_COUNT],
+            source_fail: [0; MAX_CONTROL_CHANNELS],
+            safe_mode: [false; MAX_CONTROL_CHANNELS],
+            suppressed_logged: [false; MAX_CONTROL_CHANNELS],
+            write_fail: [0; MAX_CONTROL_CHANNELS],
+            last_written: [None; MAX_CONTROL_CHANNELS],
+            pulse_handback_logged: false,
         }
     }
 
@@ -315,11 +359,16 @@ impl ControlPass {
         // inherit another channel's smoothed temperature, slew clock or
         // budget probe. Idempotent, and free when nothing changed.
         self.engine.resync(cfg);
+        self.guard.resync(cfg);
 
         // --- identification pulse: an explicit, temporary request ---
-        // It outranks the overlay and the curves — the user asked for it.
+        // It outranks the overlay and the curves — the user asked for it —
+        // but it is still a fan write, so it obeys the same `managed()` and
+        // laptop lock-out gates as every other path.
         if let Some((ch, until)) = input.pulse {
-            if now < until && ch < fans {
+            let managed = cfg.channels.get(ch).map_or(false, |c| c.managed())
+                && !fan_control_locked();
+            if now < until && ch < fans && managed {
                 if self.write(hw, ch, FULL_DUTY, now, &mut out, log) {
                     self.engine.note_write(ch, FULL_DUTY, now);
                 }
@@ -327,10 +376,47 @@ impl ControlPass {
                 return out;
             }
             out.pulse_expired = true;
-            // A channel we are not supposed to drive must not be left latched
-            // in software mode by the pulse.
-            if cfg.channels.get(ch).map_or(false, |c| !c.managed()) {
-                hw.restore_auto(ch);
+            // Whoever owns the channel after the pulse must get it back — the
+            // pulse put it into software mode at 100 %, and three cases here
+            // would otherwise leave it latched there for good:
+            // * an unmanaged channel (disabled, or under the laptop lock-out):
+            //   nothing in the pass ever writes it again;
+            // * a managed Auto channel: the loop below writes Auto channels
+            //   nothing — the BIOS owns it again, so hand it back;
+            // * a managed non-Auto channel while still warming up: the
+            //   `has_data` gate below returns before any write, so the pulse's
+            //   100 % would outlive the window the user asked for.
+            // Only a managed channel the loop re-drives below keeps its
+            // software mode. If the hand-back fails, say so and keep reporting
+            // `pulse_expired` so the caller keeps the pulse and the next pass
+            // retries instead of losing the originals.
+            let loop_drives = input.has_data
+                && cfg.channels.get(ch).map_or(false, |c| c.mode != FanMode::Auto);
+            if ch >= fans || (managed && loop_drives) {
+                // the loop re-drives the channel below, or there is no
+                // hardware behind it: nothing to hand back
+                self.pulse_handback_logged = false;
+            } else if hw.restore_auto(ch) {
+                // The BIOS owns the channel again: the pass no longer knows
+                // what duty the fan has, and a stale entry would brand the
+                // next pulse's legitimate "nothing to restore" as a failure.
+                self.last_written[ch] = None;
+                self.pulse_handback_logged = false;
+            } else {
+                // `false` also means "nothing to restore": only complain and
+                // keep retrying when we actually wrote the channel (so a
+                // hand-back really was owed).
+                if self.last_written.get(ch).copied().flatten().is_some() {
+                    out.pulse_handback_failed = true;
+                    if !self.pulse_handback_logged {
+                        self.pulse_handback_logged = true;
+                        log(&format!(
+                            "channel {ch}: identification pulse hand-back to BIOS failed — will retry"
+                        ));
+                    }
+                } else {
+                    self.pulse_handback_logged = false;
+                }
             }
         }
 
@@ -460,7 +546,10 @@ impl ControlPass {
                             let hottest = channel_hottest(c, &|k| resolve(&input, k).0);
                             self.guard.forced(i, cfg.server_guard_c, hottest)
                         };
-                        self.write(hw, i, if force { FULL_DUTY } else { duty }, now, &mut out, log);
+                        let duty = if force { FULL_DUTY } else { duty };
+                        if self.write(hw, i, duty, now, &mut out, log) {
+                            self.engine.note_write(i, duty, now);
+                        }
                     }
                 }
             }
@@ -523,9 +612,9 @@ impl ControlPass {
     /// clears every failure streak along with the fallbacks.
     fn reset_all(&mut self, log: &dyn Fn(&str)) {
         let had_safe = self.safe_mode.iter().any(|s| *s);
-        self.source_fail = [0; FAN_COUNT];
-        self.safe_mode = [false; FAN_COUNT];
-        self.suppressed_logged = [false; FAN_COUNT];
+        self.source_fail = [0; MAX_CONTROL_CHANNELS];
+        self.safe_mode = [false; MAX_CONTROL_CHANNELS];
+        self.suppressed_logged = [false; MAX_CONTROL_CHANNELS];
         if had_safe {
             log("identification pulse — safe mode cleared");
         }
@@ -537,7 +626,7 @@ mod tests {
     use super::*;
     use crate::config::{FanChannelConfig, FanMode, FanProfile};
     use std::sync::atomic::{AtomicBool, Ordering};
-    use std::sync::Mutex;
+    use std::sync::{Arc, Mutex};
 
     /// A fake chip: records every duty write and every BIOS hand-back, and
     /// reports however many fans the test asks for. Rejecting every write is
@@ -548,6 +637,8 @@ mod tests {
         reject_writes: AtomicBool,
         writes: Mutex<Vec<(usize, f32)>>,
         restored: Mutex<Vec<usize>>,
+        /// When false, `restore_auto` reports failure (e.g. refused port write).
+        restore_ok: Arc<AtomicBool>,
     }
 
     fn chip(fans: usize) -> FakeChip {
@@ -556,6 +647,7 @@ mod tests {
             reject_writes: AtomicBool::new(false),
             writes: Mutex::new(Vec::new()),
             restored: Mutex::new(Vec::new()),
+            restore_ok: Arc::new(AtomicBool::new(true)),
         }
     }
 
@@ -582,6 +674,7 @@ mod tests {
         PassInput {
             temps,
             chip_age_ms: Some(chip_age_ms),
+            cpu: &[],
             drives,
             gpus,
             overlay: None,
@@ -864,6 +957,183 @@ mod tests {
         assert!(out.pulse_expired, "the caller must be told to clear it");
     }
 
+    /// An identification pulse must obey `enabled: false` and the laptop
+    /// lock-out just like every other write path, and hand the channel back.
+    #[test]
+    fn pulse_obeys_managed_and_lockout() {
+        let mut p = ControlPass::new(1);
+        let hw = chip(1);
+        let mut cfg = cfg_with(FanMode::Curve, 1);
+        cfg.channels[0].enabled = false;
+        let mut inp = input(&[], 0, &[], &[]);
+        inp.pulse = Some((0, Instant::now() + std::time::Duration::from_secs(3)));
+        let out = p.run(&hw, &cfg, inp, Instant::now(), &|_| {});
+        assert!(writes(&hw, 0).is_empty(), "disabled channel must not be driven");
+        assert!(out.pulse_expired, "and the pulse must be cleared");
+        assert_eq!(*hw.restored.lock().unwrap(), vec![0], "handed back to BIOS");
+    }
+
+    /// An expired pulse on a managed Auto channel must be handed back too:
+    /// the loop writes Auto channels nothing, so nothing else ever would and
+    /// the fan would stay latched at the pulse's 100 % in software mode.
+    #[test]
+    fn expired_pulse_hands_a_managed_auto_channel_back_to_the_bios() {
+        let mut p = ControlPass::new(1);
+        let hw = chip(1);
+        let cfg = cfg_with(FanMode::Auto, 1);
+        let t = [fresh()];
+        let mut inp = input(&t, 900, &[], &[]);
+        inp.pulse = Some((0, Instant::now() - std::time::Duration::from_secs(1)));
+        let out = p.run(&hw, &cfg, inp, Instant::now(), &|_| {});
+        assert!(out.pulse_expired);
+        assert!(!out.pulse_handback_failed);
+        assert_eq!(*hw.restored.lock().unwrap(), vec![0], "Auto channel handed back");
+        assert!(writes(&hw, 0).is_empty(), "the loop writes Auto channels nothing");
+    }
+
+    /// An expired pulse while the first reading has not arrived yet must not
+    /// leave the pulse's 100 % latched either: the `has_data` gate below
+    /// returns before any write, so the channel is handed back and the loop
+    /// re-drives it (with a fresh capture) once data arrives.
+    #[test]
+    fn expired_pulse_during_warmup_is_handed_back() {
+        let mut p = ControlPass::new(1);
+        let hw = chip(1);
+        let cfg = cfg_with(FanMode::Curve, 1);
+        let mut inp = PassInput::empty();
+        inp.pulse = Some((0, Instant::now() - std::time::Duration::from_secs(1)));
+        let out = p.run(&hw, &cfg, inp, Instant::now(), &|_| {});
+        assert!(out.pulse_expired);
+        assert!(!out.pulse_handback_failed);
+        assert_eq!(
+            *hw.restored.lock().unwrap(),
+            vec![0],
+            "handed back while still warming up"
+        );
+    }
+
+    /// A managed channel the loop re-drives keeps its software mode: no BIOS
+    /// hand-back happens, the curve duty follows right in the same pass.
+    #[test]
+    fn expired_pulse_on_a_driven_channel_is_re_driven_not_restored() {
+        let mut p = ControlPass::new(1);
+        let hw = chip(1);
+        let mut cfg = cfg_with(FanMode::Curve, 1);
+        cfg.channels[0].points = vec![[0.0, 30.0], [100.0, 30.0]];
+        let t = [fresh()];
+        let mut inp = input(&t, 900, &[], &[]);
+        inp.pulse = Some((0, Instant::now() - std::time::Duration::from_secs(1)));
+        let out = p.run(&hw, &cfg, inp, Instant::now(), &|_| {});
+        assert!(out.pulse_expired);
+        assert!(hw.restored.lock().unwrap().is_empty(), "the loop owns the channel");
+        assert_eq!(out.written[0], Some(30.0), "re-driven from the curve");
+    }
+
+    /// A failed hand-back after a pulse must be reported to the caller so the
+    /// pulse is retried instead of leaving the fan latched in software mode.
+    #[test]
+    fn failed_pulse_handback_is_reported_and_retried() {
+        let mut p = ControlPass::new(1);
+        let hw = chip(1);
+        let mut cfg = cfg_with(FanMode::Curve, 1);
+        cfg.channels[0].enabled = false;
+        let t = [fresh()];
+        // First drive the channel with a legal pulse, then disable it.
+        let mut inp = input(&t, 900, &[], &[]);
+        inp.pulse = Some((0, Instant::now() + std::time::Duration::from_secs(3)));
+        p.run(&hw, &cfg_with(FanMode::Curve, 1), inp, Instant::now(), &|_| {});
+        assert_eq!(writes(&hw, 0), vec![FULL_DUTY]);
+
+        hw.restore_ok.store(false, Ordering::SeqCst);
+        let mut inp = input(&t, 900, &[], &[]);
+        inp.pulse = Some((0, Instant::now() - std::time::Duration::from_secs(1)));
+        let out = p.run(&hw, &cfg, inp, Instant::now(), &|_| {});
+        assert!(out.pulse_expired);
+        assert!(out.pulse_handback_failed, "caller must keep retrying");
+
+        hw.restore_ok.store(true, Ordering::SeqCst);
+        let mut inp2 = input(&t, 900, &[], &[]);
+        inp2.pulse = Some((0, Instant::now() - std::time::Duration::from_secs(1)));
+        let out = p.run(&hw, &cfg, inp2, Instant::now(), &|_| {});
+        assert!(!out.pulse_handback_failed, "hand-back succeeded");
+        assert_eq!(hw.restored.lock().unwrap().len(), 2);
+    }
+
+    /// After a successful hand-back the pass no longer owes a restore. The
+    /// real chip answers the next `restore_auto` with `false` ("nothing to
+    /// restore"): with `last_written` never cleared, that false read as a
+    /// failed hand-back, the failure flag stuck on and the UI never cleared
+    /// the pulse slot again.
+    #[test]
+    fn a_spent_pulse_is_not_reported_as_a_failed_handback() {
+        let mut p = ControlPass::new(1);
+        let hw = chip(1);
+        let t = [fresh()];
+        // Pulse a managed channel to 100 %, then let it expire disabled: the
+        // hand-back succeeds and the stale "last written" entry is dropped.
+        let mut inp = input(&t, 900, &[], &[]);
+        inp.pulse = Some((0, Instant::now() + std::time::Duration::from_secs(3)));
+        p.run(&hw, &cfg_with(FanMode::Curve, 1), inp, Instant::now(), &|_| {});
+        let mut cfg = cfg_with(FanMode::Curve, 1);
+        cfg.channels[0].enabled = false;
+        let mut inp = input(&t, 900, &[], &[]);
+        inp.pulse = Some((0, Instant::now() - std::time::Duration::from_secs(1)));
+        let out = p.run(&hw, &cfg, inp, Instant::now(), &|_| {});
+        assert!(out.pulse_expired);
+        assert!(!out.pulse_handback_failed);
+
+        // The next pulse on the disabled channel: nothing was ever written to
+        // it, and the chip reports "nothing to restore" — the pulse must be
+        // cleared, not stuck reporting a failure for a write that never
+        // happened.
+        hw.restore_ok.store(false, Ordering::SeqCst);
+        let mut inp = input(&t, 900, &[], &[]);
+        inp.pulse = Some((0, Instant::now() - std::time::Duration::from_secs(1)));
+        let out = p.run(&hw, &cfg, inp, Instant::now(), &|_| {});
+        assert!(out.pulse_expired);
+        assert!(!out.pulse_handback_failed, "nothing is owed: no failure");
+        assert!(!out.write_failing[0]);
+    }
+
+    /// NCT668x has 8 control channels; an identification pulse on channel 7
+    /// must not panic on the fixed-width state arrays.
+    #[test]
+    fn pulse_on_eighth_channel_does_not_panic() {
+        let mut p = ControlPass::new(8);
+        let hw = chip(8);
+        let cfg = cfg_with(FanMode::Curve, 8);
+        let mut inp = input(&[], 0, &[], &[]);
+        inp.pulse = Some((7, Instant::now() + std::time::Duration::from_secs(3)));
+        let _out = p.run(&hw, &cfg, inp, Instant::now(), &|_| {});
+        assert_eq!(writes(&hw, 7), vec![FULL_DUTY], "eighth channel was driven");
+    }
+
+    /// ServerGuard forces 100 % on an over-threshold channel; `note_write`
+    /// keeps the engine's slew clock honest when the guard releases.
+    #[test]
+    fn server_guard_forces_full_duty() {
+        let mut cfg = cfg_with(FanMode::Curve, 1);
+        cfg.profile = FanProfile::Server;
+        cfg.server_guard_c = 80.0;
+        cfg.channels[0].source = "nct:T".to_string();
+        cfg.channels[0].points = vec![[0.0, 10.0], [100.0, 10.0]];
+        cfg.channels[0].ramp_up_pct_s = 10.0;
+        let mut p = ControlPass::new(1);
+        let hw = chip(1);
+        let hot = [("T".to_string(), 95.0)];
+        let out = p.run(&hw, &cfg, input(&hot, 0, &[], &[]), Instant::now(), &|_| {});
+        assert_eq!(out.written[0], Some(100.0), "the guard must override the curve");
+        // Release with a cool reading: the engine must ramp down from 100 %,
+        // proving the forced write was re-anchored through `note_write`.
+        let cool = [("T".to_string(), 30.0)];
+        let out2 = p.run(&hw, &cfg, input(&cool, 0, &[], &[]), Instant::now(), &|_| {});
+        assert!(
+            out2.written[0].unwrap() > 50.0 && out2.written[0].unwrap() < 100.0,
+            "ramp down from the forced 100 %, not from the old 10 %: {:?}",
+            out2.written[0]
+        );
+    }
+
     /// Manual and Auto channels have no temperature source to lose: a dead
     /// sensor elsewhere must not touch them.
     #[test]
@@ -875,22 +1145,6 @@ mod tests {
         let out = p.run(&hw, &cfg, input(&[], 0, &[], &[]), Instant::now(), &|_| {});
         assert_eq!(out.failures, 0);
         assert_eq!(out.written[0], Some(33.0));
-    }
-
-    /// Server profile is the one caller-side addition: the guard forces 100 %
-    /// on a channel whose own hottest source is over the threshold.
-    #[test]
-    fn server_guard_forces_full_duty() {
-        let mut cfg = cfg_with(FanMode::Curve, 1);
-        cfg.profile = FanProfile::Server;
-        cfg.server_guard_c = 80.0;
-        cfg.channels[0].source = "nct:T".to_string();
-        cfg.channels[0].points = vec![[0.0, 10.0], [100.0, 10.0]];
-        let mut p = ControlPass::new(1);
-        let hw = chip(1);
-        let t = [("T".to_string(), 95.0)];
-        let out = p.run(&hw, &cfg, input(&t, 0, &[], &[]), Instant::now(), &|_| {});
-        assert_eq!(out.written[0], Some(100.0), "the guard must override the curve");
     }
 
     // ---- write failures ----
@@ -972,7 +1226,7 @@ mod tests {
         }
         fn restore_auto(&self, index: usize) -> bool {
             self.restored.lock().unwrap().push(index);
-            true
+            self.restore_ok.load(Ordering::SeqCst)
         }
     }
 }

@@ -26,10 +26,11 @@ use windows_sys::Win32::Storage::FileSystem::{
     CreateFileW, FILE_SHARE_NONE, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_ALWAYS, OPEN_EXISTING,
 };
 use windows_sys::Win32::System::Services::{
-    CloseServiceHandle, CreateServiceW, OpenSCManagerW, OpenServiceW, QueryServiceStatus,
-    StartServiceW, ControlService, DeleteService,
+    CloseServiceHandle, CreateServiceW, OpenSCManagerW, OpenServiceW, QueryServiceConfigW,
+    QueryServiceStatus, StartServiceW, ControlService, DeleteService,
     SC_MANAGER_ALL_ACCESS, SERVICE_ALL_ACCESS, SERVICE_CONTROL_STOP, SERVICE_DEMAND_START,
     SERVICE_ERROR_NORMAL, SERVICE_KERNEL_DRIVER, SERVICE_STATUS, SERVICE_STOPPED,
+    QUERY_SERVICE_CONFIGW,
 };
 
 const DEVICE_PATH: &str = "\\\\.\\WinRing0_1_2_0";
@@ -126,6 +127,11 @@ pub enum Backend {
 struct HardwareLock {
     handle: HANDLE,
 }
+
+// SAFETY: the lock file handle is an opaque kernel handle token; it is only
+// closed in `Drop`, after the last `Arc<HardwareLock>` is gone.
+unsafe impl Send for HardwareLock {}
+unsafe impl Sync for HardwareLock {}
 
 impl HardwareLock {
     fn acquire() -> Option<HardwareLock> {
@@ -278,16 +284,20 @@ fn msr_module_for_cpu() -> &'static str {
     }
 }
 
-/// Is PawnIO usable (driver reachable, port-I/O module present)? Used both as
-/// the `auto` backend gate and for the diagnostics shown when nothing works.
-///
-/// The MSR module is required on Intel but OPTIONAL on AMD: fan control needs
-/// only the LpcIO module, and `open_pawnio` degrades to a dead MSR handle when
-/// AMDFamily17.bin is missing (losing CPU temperature beats losing PawnIO to a
-/// WinRing0 fallback that Windows may refuse to load).
-pub fn pawnio_available() -> bool {
+/// Are the module files this CPU needs present (next to the exe, or the repo's
+/// `driver/` dir)? The MSR module is required on Intel but OPTIONAL on AMD:
+/// fan control needs only the LpcIO module, and `open_pawnio` degrades to a
+/// dead MSR handle when AMDFamily17.bin is missing (losing CPU temperature
+/// beats losing PawnIO to a WinRing0 fallback that Windows may refuse to load).
+fn pawnio_modules_present() -> bool {
     module_bytes(LPCIO_MODULE).is_some()
         && (crate::cpu::cpu_vendor_is_amd() || module_bytes(INTELMSR_MODULE).is_some())
+}
+
+/// Is PawnIO usable (driver reachable, port-I/O module present)? Used both as
+/// the `auto` backend gate and for the diagnostics shown when nothing works.
+pub fn pawnio_available() -> bool {
+    pawnio_modules_present()
         && {
             let wide = to_wide(PAWNIO_DEVICE);
             let h = unsafe {
@@ -307,6 +317,194 @@ pub fn pawnio_available() -> bool {
             }
             ok
         }
+}
+
+// ---------- bundled PawnIO_setup.exe auto-install ----------
+//
+// The release may carry the unmodified, namazso-signed `PawnIO_setup.exe`
+// next to the exe (see README "Bundled PawnIO auto-install" and
+// driver/PAWNIO-MODULES-LICENSE.txt). When PawnIO is missing, fan-tune —
+// already elevated via its requireAdministrator manifest — runs it once
+// silently instead of sending the user off to pawnio.eu. Only the exact
+// binary this hash pin names is ever executed: anything else next to the exe
+// is an arbitrary program we would be about to run as administrator.
+
+/// SHA-256 of the v0.3.0-era `PawnIO_setup.exe` (verified against the
+/// Authenticode-signed original, signer `CN=namazso.eu`). A different build —
+/// even a newer official one — must be re-pinned here deliberately before it
+/// will run.
+const PAWNIO_SETUP_SHA256: &str =
+    "1f519a22e47187f70a1379a48ca604981c4fcf694f4e65b734aaa74a9fba3032";
+
+/// The installer is attempted at most once per process: the daemon and the
+/// GUI both retry `install_and_open` in outer loops (30 × 3 s, ~8 min sweep),
+/// and re-running an installer that has already given its verdict would spawn
+/// it dozens of times.
+static PAWNIO_SETUP_TRIED: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+
+/// Last bundled-installer verdict, shown by [`environment_hint`] next to the
+/// generic "PawnIO missing" note: why the setup refused to run, failed, or
+/// what it still needs (a reboot). Empty when it never ran or simply worked.
+static PAWNIO_SETUP_NOTE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+
+/// Run the exe-adjacent `PawnIO_setup.exe -install -silent` once. Returns:
+///
+/// * `Ok(true)`  — the pinned installer ran and reported success (exit 0, or
+///   3010 = installed, driver loads after the next reboot). The caller
+///   re-probes [`pawnio_available`].
+/// * `Ok(false)` — nothing to do: no installer next to the exe, or it was
+///   already tried in this process.
+/// * `Err(msg)`  — the hash did not match, spawning failed, or the installer
+///   exited with another code. Never swallowed: logged, stored for the
+///   diagnostics, and it seeds the `install_and_open` failure message.
+fn try_install_pawnio_from_bundle() -> Result<bool, String> {
+    if PAWNIO_SETUP_TRIED.set(()).is_err() {
+        return Ok(false);
+    }
+    let setup = match std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|d| d.join("PawnIO_setup.exe")))
+    {
+        Some(p) => p,
+        None => return Ok(false),
+    };
+    if !setup.is_file() {
+        return Ok(false);
+    }
+    let bytes = std::fs::read(&setup).map_err(|e| format!("reading {}: {e}", setup.display()))?;
+    let got = sha256_hex(&bytes);
+    if got != PAWNIO_SETUP_SHA256 {
+        eprintln!("[driver] refusing PawnIO_setup.exe: SHA-256 mismatch");
+        // localized verdict for the diagnostics card; the Err itself stays in
+        // the plain English of the surrounding bring-up errors
+        let _ = PAWNIO_SETUP_NOTE.set(i18n::trf(
+            "exe 旁的 PawnIO_setup.exe 的 SHA-256（{}）与已知安装器不符，已拒绝以管理员身份运行来路不明的安装器——请从 pawnio.eu 手动安装。",
+            &[&got],
+        ));
+        return Err(format!(
+            "PawnIO_setup.exe has SHA-256 {got}, expected {PAWNIO_SETUP_SHA256} — refusing to run an unverified installer as admin"
+        ));
+    }
+    dlog("PawnIO absent — running bundled PawnIO_setup.exe -install -silent");
+    use std::os::windows::process::CommandExt;
+    let out = match std::process::Command::new(&setup)
+        .args(["-install", "-silent"])
+        .creation_flags(0x0800_0000) // CREATE_NO_WINDOW
+        .output()
+    {
+        Ok(o) => o,
+        Err(e) => {
+            let _ = PAWNIO_SETUP_NOTE.set(i18n::trf(
+                "包内的 PawnIO_setup.exe 无法启动（{}）——请从 pawnio.eu 手动安装。",
+                &[&e],
+            ));
+            return Err(format!("running PawnIO_setup.exe failed: {e}"));
+        }
+    };
+    // 0 = installed; 3010 = ERROR_SUCCESS_REBOOT_REQUIRED (installed, the
+    // kernel driver only loads after the next reboot). Anything else is a
+    // failure the user must see, not a silent fallback to WinRing0.
+    let code = out.status.code().unwrap_or(-1);
+    match code {
+        0 => {
+            dlog("pawnio installer: exit 0 (installed)");
+            Ok(true)
+        }
+        3010 => {
+            dlog("pawnio installer: exit 3010 — installed, reboot required");
+            let _ = PAWNIO_SETUP_NOTE.set(
+                i18n::tr("PawnIO 已用包内安装器装好，但需要重启一次才能加载驱动（退出码 3010）。").to_string(),
+            );
+            Ok(true)
+        }
+        other => {
+            eprintln!("[driver] pawnio installer failed, exit code {other}");
+            let _ = PAWNIO_SETUP_NOTE.set(i18n::trf(
+                "包内 PawnIO_setup.exe -install -silent 安装失败（退出码 {}）——请从 pawnio.eu 手动安装，或用 `sc query PawnIO` 查看详情。",
+                &[&other],
+            ));
+            Err(format!(
+                "PawnIO_setup.exe -install -silent failed with exit code {other} — install PawnIO from pawnio.eu"
+            ))
+        }
+    }
+}
+
+/// Minimal FIPS 180-4 SHA-256, for the installer hash pin above. `Cargo.toml`
+/// carries no digest crate, and a dependency (with its supply-chain surface)
+/// is not worth it for hashing one file a handful of times per boot. The
+/// known-answer tests below pin the implementation against the NIST vectors.
+fn sha256_hex(data: &[u8]) -> String {
+    const K: [u32; 64] = [
+        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,
+        0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe,
+        0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f,
+        0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7,
+        0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc,
+        0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b,
+        0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116,
+        0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7,
+        0xc67178f2,
+    ];
+    let mut h: [u32; 8] = [
+        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
+        0x5be0cd19,
+    ];
+    // padding: 0x80, zeros to 56 mod 64, then the bit length in big-endian
+    let bit_len = (data.len() as u64).wrapping_mul(8);
+    let mut msg = Vec::with_capacity((data.len() + 72) & !63);
+    msg.extend_from_slice(data);
+    msg.push(0x80);
+    while msg.len() % 64 != 56 {
+        msg.push(0);
+    }
+    msg.extend_from_slice(&bit_len.to_be_bytes());
+
+    for block in msg.chunks_exact(64) {
+        let mut w = [0u32; 64];
+        for (i, word) in block.chunks_exact(4).enumerate() {
+            w[i] = u32::from_be_bytes([word[0], word[1], word[2], word[3]]);
+        }
+        for i in 16..64 {
+            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16]
+                .wrapping_add(s0)
+                .wrapping_add(w[i - 7])
+                .wrapping_add(s1);
+        }
+        let (mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh) =
+            (h[0], h[1], h[2], h[3], h[4], h[5], h[6], h[7]);
+        for i in 0..64 {
+            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let ch = (e & f) ^ (!e & g);
+            let t1 = hh
+                .wrapping_add(s1)
+                .wrapping_add(ch)
+                .wrapping_add(K[i])
+                .wrapping_add(w[i]);
+            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let t2 = s0.wrapping_add(maj);
+            hh = g;
+            g = f;
+            f = e;
+            e = d.wrapping_add(t1);
+            d = c;
+            c = b;
+            b = a;
+            a = t1.wrapping_add(t2);
+        }
+        for (hi, v) in h.iter_mut().zip([a, b, c, d, e, f, g, hh]) {
+            *hi = hi.wrapping_add(v);
+        }
+    }
+    let mut hex = String::with_capacity(64);
+    for word in h {
+        hex.push_str(&format!("{word:08x}"));
+    }
+    hex
 }
 
 /// Open both PawnIO modules (ports + MSR).
@@ -346,14 +544,41 @@ fn open_pawnio() -> Result<(HANDLE, HANDLE), String> {
     Ok((lpc, msr))
 }
 
-pub struct Driver {
-    backend: Backend,
+/// RAII owner of the raw device handles. `Driver` is cloned freely (the GUI,
+/// daemon and pollers all share one handle set), so the handles live in an
+/// `Arc` and are closed exactly once — when the last `Driver` is dropped.
+/// Windows `HANDLE` is `*mut c_void` (Send + Sync), so the `Arc` needs no
+/// unsafe impls of its own.
+struct DeviceHandles {
     /// WinRing0 device handle (WinRing0 backend only)
     handle: HANDLE,
     /// PawnIO: one handle per loaded module — a handle carries its module, so
     /// ports and MSRs need one each.
     pawn_lpc: HANDLE,
     pawn_msr: HANDLE,
+}
+
+impl Drop for DeviceHandles {
+    fn drop(&mut self) {
+        for h in [self.handle, self.pawn_lpc, self.pawn_msr] {
+            if h != INVALID_HANDLE_VALUE && !h.is_null() {
+                unsafe { CloseHandle(h) };
+            }
+        }
+    }
+}
+
+// SAFETY: a `HANDLE` is an opaque kernel handle token; synchronous
+// DeviceIoControl calls on the same handle are thread-safe at the OS level.
+// `DeviceHandles` owns the handles and closes them only in `Drop`, which runs
+// after the last `Arc<DeviceHandles>` (and therefore every `Driver` clone) is
+// gone — no clone can ever use a closed handle.
+unsafe impl Send for DeviceHandles {}
+unsafe impl Sync for DeviceHandles {}
+
+pub struct Driver {
+    backend: Backend,
+    handles: Arc<DeviceHandles>,
     /// Exclusive ownership of the chip; held until the process exits.
     _lock: Arc<HardwareLock>,
 }
@@ -362,21 +587,26 @@ impl Clone for Driver {
     fn clone(&self) -> Self {
         Driver {
             backend: self.backend,
-            handle: self.handle,
-            pawn_lpc: self.pawn_lpc,
-            pawn_msr: self.pawn_msr,
+            handles: self.handles.clone(),
             _lock: self._lock.clone(),
         }
     }
 }
 
-// SAFETY: the raw HANDLE is only used for synchronous DeviceIoControl calls
-// which are thread-safe at the OS level; we never free it (Drop is a no-op).
-unsafe impl Send for Driver {}
-unsafe impl Sync for Driver {}
-
 impl Driver {
+    fn new(backend: Backend, handle: HANDLE, pawn_lpc: HANDLE, pawn_msr: HANDLE, lock: HardwareLock) -> Driver {
+        Driver {
+            backend,
+            handles: Arc::new(DeviceHandles { handle, pawn_lpc, pawn_msr }),
+            _lock: Arc::new(lock),
+        }
+    }
+
     /// Install (if needed), start and open a ring-0 backend. Requires admin.
+    ///
+    /// When PawnIO is missing and the release bundled `PawnIO_setup.exe`, that
+    /// installer is run first (hash-pinned, silent — see
+    /// [`try_install_pawnio_from_bundle`]).
     ///
     /// `pref` picks the *order*: both backends are always attempted, so a
     /// machine where one cannot load still works with the other — `auto` and
@@ -388,7 +618,29 @@ impl Driver {
         let wide: Vec<u16> = DEVICE_PATH.encode_utf16().collect();
         let mut last_err = String::from("unknown");
         // Probing PawnIO costs file reads; the machine either has it or not.
-        let pawnio = pawnio_available();
+        let mut pawnio = pawnio_available();
+        // PawnIO missing? Give the release's bundled `PawnIO_setup.exe` one
+        // hash-pinned, silent shot before the retry loop starts, then re-probe.
+        // Deliberately OUTSIDE the 20-attempt loop: it runs once per process,
+        // never 20 times.
+        if !pawnio {
+            match try_install_pawnio_from_bundle() {
+                Ok(true) => {
+                    pawnio = pawnio_available();
+                    if pawnio {
+                        dlog("pawnio: installed from the bundled setup — device is now available");
+                    }
+                }
+                Ok(false) => {}
+                Err(e) => {
+                    // Not swallowed: seeds the failure message below and stays
+                    // visible in `environment_hint` even when WinRing0 ends up
+                    // covering this session.
+                    dlog(&e);
+                    last_err = e;
+                }
+            }
+        }
         // `auto` prefers PawnIO whenever it can actually load: it needs no
         // service of ours, nothing is blocklisted, and on machines where
         // Windows refuses WinRing0 the failed start sweep cost 400+
@@ -436,13 +688,13 @@ impl Driver {
                             // that turns into an error 1072 later. Use
                             // `uninstall_service()` explicitly if cleanup is
                             // ever wanted.
-                            return Ok(Driver {
-                                backend: Backend::PawnIo,
-                                handle: INVALID_HANDLE_VALUE,
-                                pawn_lpc: lpc,
-                                pawn_msr: msr,
-                                _lock: Arc::new(lock),
-                            });
+                            return Ok(Driver::new(
+                                Backend::PawnIo,
+                                INVALID_HANDLE_VALUE,
+                                lpc,
+                                msr,
+                                lock,
+                            ));
                         }
                         Err(e) => last_err = format!("PawnIO: {e}"),
                     }
@@ -456,13 +708,13 @@ impl Driver {
                             dlog(&format!("device opened on attempt {attempt}"));
                         }
                         dlog("backend: WinRing0 (our own service)");
-                        return Ok(Driver {
-                            backend: Backend::WinRing0,
+                        return Ok(Driver::new(
+                            Backend::WinRing0,
                             handle,
-                            pawn_lpc: INVALID_HANDLE_VALUE,
-                            pawn_msr: INVALID_HANDLE_VALUE,
-                            _lock: Arc::new(lock),
-                        });
+                            INVALID_HANDLE_VALUE,
+                            INVALID_HANDLE_VALUE,
+                            lock,
+                        ));
                     }
                     // Device absent (service stopped, never registered, or
                     // uninstalled by an explicit cleanup): start it and wait
@@ -483,13 +735,13 @@ impl Driver {
                             }
                             if let Some(handle) = opened {
                                 dlog(&format!("backend: WinRing0 (service '{name}' (re)started)"));
-                                return Ok(Driver {
-                                    backend: Backend::WinRing0,
+                                return Ok(Driver::new(
+                                    Backend::WinRing0,
                                     handle,
-                                    pawn_lpc: INVALID_HANDLE_VALUE,
-                                    pawn_msr: INVALID_HANDLE_VALUE,
-                                    _lock: Arc::new(lock),
-                                });
+                                    INVALID_HANDLE_VALUE,
+                                    INVALID_HANDLE_VALUE,
+                                    lock,
+                                ));
                             }
                             last_err = format!("service '{name}' started but the device never appeared");
                         }
@@ -519,7 +771,7 @@ impl Driver {
         let mut ret = 0u32;
         let ok = unsafe {
             device_io_control(
-                self.handle,
+                self.handles.handle,
                 code,
                 in_buf.as_mut_ptr() as *mut c_void,
                 in_buf.len() as u32,
@@ -546,7 +798,7 @@ impl Driver {
     pub fn read_io_port_checked(&self, port: u16) -> Option<u8> {
         match self.backend {
             Backend::PawnIo => {
-                pawnio_execute(self.pawn_lpc, "ioctl_pio_inb", &[port as i64], true)
+                pawnio_execute(self.handles.pawn_lpc, "ioctl_pio_inb", &[port as i64], true)
                     .map(|v| v as u8)
             }
             Backend::WinRing0 => {
@@ -569,7 +821,7 @@ impl Driver {
     pub fn write_io_port(&self, port: u16, value: u8) -> Result<(), String> {
         match self.backend {
             Backend::PawnIo => {
-                if pawnio_execute(self.pawn_lpc, "ioctl_pio_outb", &[port as i64, value as i64], false)
+                if pawnio_execute(self.handles.pawn_lpc, "ioctl_pio_outb", &[port as i64, value as i64], false)
                     .is_some()
                 {
                     Ok(())
@@ -600,7 +852,7 @@ impl Driver {
             // The PawnIO MSR handle carries IntelMSR.bin on Intel/other CPUs
             // and AMDFamily17.bin on AMD — both export `ioctl_read_msr`, so no
             // routing beyond the module choice made at open time.
-            Backend::PawnIo => pawnio_execute(self.pawn_msr, "ioctl_read_msr", &[index as i64], true)
+            Backend::PawnIo => pawnio_execute(self.handles.pawn_msr, "ioctl_read_msr", &[index as i64], true)
                 .map(|v| v as u64),
             Backend::WinRing0 => {
                 let mut in_buf = [0u8; 4];
@@ -662,7 +914,7 @@ impl Driver {
             Backend::PawnIo => {
                 // AMDFamily17.bin exports ioctl_read_smn(offset) -> value; a
                 // missing module degrades to an invalid handle (None here).
-                pawnio_execute(self.pawn_msr, "ioctl_read_smn", &[address as i64], true)
+                pawnio_execute(self.handles.pawn_msr, "ioctl_read_smn", &[address as i64], true)
                     .map(|v| v as u32)
             }
             Backend::WinRing0 => {
@@ -682,7 +934,7 @@ impl Driver {
     /// in the same detection pass. No-op for the WinRing0 backend.
     pub fn pawnio_select_slot(&self, slot: i64) {
         if self.backend == Backend::PawnIo {
-            let r = pawnio_execute(self.pawn_lpc, "ioctl_select_slot", &[slot], false);
+            let r = pawnio_execute(self.handles.pawn_lpc, "ioctl_select_slot", &[slot], false);
             dlog(&format!("pawnio select_slot({slot}) -> {}", r.is_some()));
         }
     }
@@ -699,16 +951,9 @@ impl Driver {
     /// No-op for the WinRing0 backend, which has no such list.
     pub fn pawnio_find_bars(&self) {
         if self.backend == Backend::PawnIo {
-            let r = pawnio_execute(self.pawn_lpc, "ioctl_find_bars", &[], false);
+            let r = pawnio_execute(self.handles.pawn_lpc, "ioctl_find_bars", &[], false);
             dlog(&format!("pawnio find_bars -> {}", r.is_some()));
         }
-    }
-}
-
-impl Drop for Driver {
-    fn drop(&mut self) {
-        // NOTE: Clone produces shallow handle copies; we skip CloseHandle
-        // to avoid double-free. The OS reclaims the handle at process exit.
     }
 }
 
@@ -748,7 +993,8 @@ fn to_wide(s: &str) -> Vec<u16> {
 /// code. Name the real cause instead, with the one action that fixes it.
 pub fn environment_hint() -> Option<String> {
     let mut notes: Vec<String> = Vec::new();
-    if !pawnio_available() {
+    let pawnio = pawnio_available();
+    if !pawnio {
         let modules = if crate::cpu::cpu_vendor_is_amd() {
             "LpcIO.bin / AMDFamily17.bin"
         } else {
@@ -758,6 +1004,13 @@ pub fn environment_hint() -> Option<String> {
             "没有可用的 PawnIO（驱动没装，或 exe 旁边缺 {}）。装上它（pawnio.eu，约 5 MB）可以让本程序彻底绕开 WinRing0：微软签名驱动 + 签名模块，不在易受攻击驱动名单里，也不会被 Defender 报 HackTool。",
             &[&modules],
         ));
+        // What the bundled installer did about it: a hash mismatch, a failed
+        // install or a pending reboot must not collapse silently into the
+        // generic note above — its "install from pawnio.eu" advice may be
+        // exactly what the setup already tried.
+        if let Some(note) = PAWNIO_SETUP_NOTE.get() {
+            notes.push(note.clone());
+        }
     }
     // HVCI status key: code integrity writes `Enabled = 1` under Scenarios\
     // HypervisorEnforcedCodeIntegrity when memory integrity is actually
@@ -815,7 +1068,10 @@ pub fn environment_hint() -> Option<String> {
     if let Ok(exe) = std::env::current_exe() {
         if let Some(dir) = exe.parent() {
             let sys = dir.join(DRIVER_FILE);
-            if !sys.exists() {
+            // When PawnIO is available this process never uses WinRing0, so a
+            // missing .sys is normal (the release bundle does not even ship it)
+            // — do not cry "quarantined by antivirus" over it.
+            if !pawnio && !sys.exists() {
                 notes.push(i18n::trf(
                     "驱动文件不见了：{}\n多半被杀毒软件当成 HackTool 隔离了——在 Defender 的「保护历史记录」里恢复，并给它加排除项。",
                     &[&sys.display()],
@@ -856,6 +1112,12 @@ fn dlog(msg: &str) {
         .ok()
         .and_then(|p| p.parent().map(|d| d.join("fan-tune-driver.log")))
         .unwrap_or_else(|| std::path::PathBuf::from("fan-tune-driver.log"));
+    // rotate at 512KB, like the other fan-tune logs
+    if let Ok(meta) = std::fs::metadata(&path) {
+        if meta.len() > 512 * 1024 {
+            let _ = std::fs::rename(&path, path.with_extension("log.old"));
+        }
+    }
     if let Ok(mut f) = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
@@ -922,7 +1184,88 @@ fn wait_service_stopped(service: HANDLE) -> u32 {
     status.dwCurrentState
 }
 
+/// Absolute path to our WinRing0 driver binary: next to the exe first, then
+/// the repo's `driver/` dir (canonicalized so CreateServiceW never gets a
+/// CWD-relative path).
+fn winring0_binary() -> Result<std::path::PathBuf, String> {
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    let bin = exe
+        .parent()
+        .ok_or("no parent dir")?
+        .join(DRIVER_FILE);
+    if bin.exists() {
+        return std::fs::canonicalize(&bin).map_err(|e| e.to_string());
+    }
+    // also look next to cwd (dev runs), but always hand SCM an absolute path
+    let alt = std::path::Path::new("driver").join(DRIVER_FILE);
+    if alt.exists() {
+        return std::fs::canonicalize(&alt).map_err(|e| e.to_string());
+    }
+    Err(format!("driver file not found at {}", bin.display()))
+}
+
+/// Binary path currently registered for `service` (SCM stores it verbatim).
+unsafe fn service_binary_path(service: HANDLE) -> Option<String> {
+    let mut needed = 0u32;
+    QueryServiceConfigW(service, std::ptr::null_mut(), 0, &mut needed);
+    if needed == 0 {
+        return None;
+    }
+    let mut buf = vec![0u8; needed as usize];
+    let cfg = buf.as_mut_ptr() as *mut QUERY_SERVICE_CONFIGW;
+    if QueryServiceConfigW(service, cfg, needed, &mut needed) == 0 {
+        return None;
+    }
+    let ptr = (*cfg).lpBinaryPathName;
+    if ptr.is_null() {
+        return None;
+    }
+    let mut len = 0usize;
+    while *ptr.add(len) != 0 {
+        len += 1;
+    }
+    Some(String::from_utf16_lossy(std::slice::from_raw_parts(ptr, len)))
+}
+
+/// One path string, normalized for comparison: unquoted, and with the
+/// verbatim device prefix stripped. `winring0_binary` hands SCM the
+/// `canonicalize` form (`\\?\C:\...`), while builds before that registered
+/// the plain `C:\...` form — byte equality would then refuse our own already
+/// existing service after an upgrade.
+fn comparable_binary_path(s: &str) -> String {
+    let s = s.trim().trim_matches('"').trim();
+    if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
+        // verbatim UNC `\\?\UNC\server\share` is written `\\server\share`
+        return format!(r"\\{rest}");
+    }
+    s.strip_prefix(r"\\?\").unwrap_or(s).to_string()
+}
+
+/// Compare the path SCM has for `service` with our own driver binary.
+/// Accepts the quoted and unquoted form, the verbatim `\\?\` and the plain
+/// form, all case-insensitively (Windows paths are case-insensitive).
+fn same_binary_path(registered: &str, ours: &std::path::Path) -> bool {
+    let a_str = comparable_binary_path(registered);
+    let b_str = comparable_binary_path(&ours.to_string_lossy());
+    let a = std::path::Path::new(&a_str);
+    let b = std::path::Path::new(&b_str);
+    if a.is_absolute()
+        && b.is_absolute()
+        && a.to_string_lossy().eq_ignore_ascii_case(&b.to_string_lossy())
+    {
+        return true;
+    }
+    // Still different (8.3 short names, case drift, a subst drive): resolve
+    // both through the filesystem — the .sys must exist for either path to be
+    // startable at all — and compare the resolved forms.
+    match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
+        (Ok(ca), Ok(cb)) => ca.to_string_lossy().eq_ignore_ascii_case(&cb.to_string_lossy()),
+        _ => false,
+    }
+}
+
 fn ensure_service(service_name: &str) -> Result<(), String> {
+    let bin = winring0_binary()?;
     unsafe {
         let manager = OpenSCManagerW(std::ptr::null(), std::ptr::null(), SC_MANAGER_ALL_ACCESS);
         if manager.is_null() {
@@ -932,45 +1275,48 @@ fn ensure_service(service_name: &str) -> Result<(), String> {
         let name_w = to_wide(service_name);
         let service = OpenServiceW(manager, name_w.as_ptr(), SERVICE_ALL_ACCESS);
         if service.is_null() {
-            // create it, pointing at the driver file next to our exe
-            let exe = std::env::current_exe().map_err(|e| e.to_string())?;
-            let bin = exe
-                .parent()
-                .ok_or("no parent dir")?
-                .join(DRIVER_FILE);
-            if !bin.exists() {
-                // also look next to cwd (dev runs)
-                let alt = std::path::Path::new("driver").join(DRIVER_FILE);
-                if alt.exists() {
-                    let full = std::fs::canonicalize(alt).map_err(|e| e.to_string())?;
-                    return create_and_start(manager, &full, service_name);
-                }
-                return Err(format!("driver file not found at {}", bin.display()));
-            }
-            create_and_start(manager, &bin, service_name)
-        } else {
-            let _service = ScmGuard(service);
-            // service exists: force a clean STOPPED state, then start it.
-            // (After a forced daemon kill the SCM/driver can be stuck — the last
-            // start recorded ERROR_ALREADY_EXISTS while the previous instance was
-            // still unloading. A STOP round-trip clears that bookkeeping.)
-            let mut status: SERVICE_STATUS = std::mem::zeroed();
-            QueryServiceStatus(service, &mut status);
-            if status.dwCurrentState != SERVICE_STOPPED {
-                let _ = ControlService(service, SERVICE_CONTROL_STOP, &mut status);
-                wait_service_stopped(service);
-            }
-            if StartServiceW(service, 0, std::ptr::null()) == 0 {
-                let err = last_error();
-                // 1055 ERROR_SERVICE_REQUEST_FAILED (starting), 1056 already running,
-                // 183 ERROR_ALREADY_EXISTS (previous instance still unloading) —
-                // none are fatal here; the CreateFile retry loop decides.
-                if !matches!(err, 1055 | 1056 | 183) {
-                    return Err(format!("StartService failed, err={err}"));
-                }
-            }
-            Ok(())
+            return create_and_start(manager, &bin, service_name);
         }
+        let _service = ScmGuard(service);
+        // Verify the existing service actually points at OUR driver binary.
+        // Another tool may own a service with the same name, or a stale
+        // registration may still point at an old/relative path; starting it
+        // would drive the chip with something we did not vet.
+        match service_binary_path(service) {
+            Some(registered) if same_binary_path(&registered, &bin) => {}
+            Some(registered) => {
+                return Err(format!(
+                    "service '{service_name}' points at '{registered}', expected '{}'",
+                    bin.display()
+                ));
+            }
+            None => {
+                return Err(format!(
+                    "cannot read binary path of service '{service_name}', err={}",
+                    last_error()
+                ));
+            }
+        }
+        // service exists: force a clean STOPPED state, then start it.
+        // (After a forced daemon kill the SCM/driver can be stuck — the last
+        // start recorded ERROR_ALREADY_EXISTS while the previous instance was
+        // still unloading. A STOP round-trip clears that bookkeeping.)
+        let mut status: SERVICE_STATUS = std::mem::zeroed();
+        QueryServiceStatus(service, &mut status);
+        if status.dwCurrentState != SERVICE_STOPPED {
+            let _ = ControlService(service, SERVICE_CONTROL_STOP, &mut status);
+            wait_service_stopped(service);
+        }
+        if StartServiceW(service, 0, std::ptr::null()) == 0 {
+            let err = last_error();
+            // 1055 ERROR_SERVICE_REQUEST_FAILED (starting), 1056 already running,
+            // 183 ERROR_ALREADY_EXISTS (previous instance still unloading) —
+            // none are fatal here; the CreateFile retry loop decides.
+            if !matches!(err, 1055 | 1056 | 183) {
+                return Err(format!("StartService failed, err={err}"));
+            }
+        }
+        Ok(())
     }
 }
 
@@ -980,7 +1326,10 @@ unsafe fn create_and_start(
     service_name: &str,
 ) -> Result<(), String> {
     let name_w = to_wide(service_name);
-    let bin_str = bin.to_string_lossy();
+    // Quote the binary path: SCM does NOT quote arguments for kernel drivers,
+    // so an exe directory containing spaces (e.g. C:\Program Files\fan-tune)
+    // fails to create/start without this.
+    let bin_str = format!("\"{}\"", bin.to_string_lossy());
     let bin_w = to_wide(&bin_str);
     let service = CreateServiceW(
         manager,
@@ -1018,6 +1367,23 @@ unsafe fn create_and_start(
         ));
     }
     let _service = ScmGuard(service);
+    // Even on the 1073 (already exists) branch, verify the binary before
+    // starting: a foreign/relative registration must never be started.
+    match service_binary_path(service) {
+        Some(registered) if same_binary_path(&registered, bin) => {}
+        Some(registered) => {
+            return Err(format!(
+                "service '{service_name}' points at '{registered}', expected '{}'",
+                bin.display()
+            ));
+        }
+        None => {
+            return Err(format!(
+                "cannot read binary path of service '{service_name}', err={}",
+                last_error()
+            ));
+        }
+    }
     let start_err = if StartServiceW(service, 0, std::ptr::null()) == 0 {
         Some(last_error())
     } else {
@@ -1032,58 +1398,14 @@ unsafe fn create_and_start(
     }
 }
 
-/// Best-effort: stop leftover WinRing0 kernel-driver services from other
-/// tools and from our own earlier builds. Only called when our own driver
-/// repeatedly fails to load. We are the machine's single fan controller at
-/// that point, so evicting a dead driver is safe.
-fn stop_foreign_winring0() {
-    const FOREIGN: [&str; 6] = [
-        "R0FanControl",
-        "WinRing0",
-        "WinRing0x64",
-        "R0LibreHwMonitor",
-        SERVICE_NAME_LEGACY[0],
-        SERVICE_NAME_LEGACY[1],
-    ];
-    unsafe {
-        let manager = OpenSCManagerW(std::ptr::null(), std::ptr::null(), SC_MANAGER_ALL_ACCESS);
-        if manager.is_null() {
-            return;
-        }
-        for name in FOREIGN {
-            if name == SERVICE_NAME || name == SERVICE_NAME_ALT {
-                continue;
-            }
-            let name_w = to_wide(name);
-            let service = OpenServiceW(manager, name_w.as_ptr(), SERVICE_ALL_ACCESS);
-            if service.is_null() {
-                continue;
-            }
-            let mut status: SERVICE_STATUS = std::mem::zeroed();
-            if ControlService(service, SERVICE_CONTROL_STOP, &mut status) != 0 {
-                eprintln!("[driver] stopped zombie foreign service '{name}'");
-                std::thread::sleep(std::time::Duration::from_millis(2000));
-            }
-            if name.starts_with("Ftune") {
-                // our own experimental leftovers — retire them for good
-                DeleteService(service);
-            }
-            CloseServiceHandle(service);
-        }
-        CloseServiceHandle(manager);
-    }
-}
-
-/// Best-effort uninstall (stop, wait for STOPPED, then delete).
+/// Best-effort: stop leftover WinRing0 kernel-driver services from our own
+/// earlier builds. Only called when our own driver repeatedly fails to load.
 ///
-/// The wait matters: `DeleteService` on a running service only marks it for
-/// deletion, and a marked-for-delete service makes the next `StartServiceW`
-/// fail with 1072 (ERROR_SERVICE_MARKED_FOR_DELETE), which the start path
-/// rightly does not tolerate. Waiting for SERVICE_STOPPED first keeps the
-/// service cleanly deletable. 1072 from `DeleteService` itself (already
-/// marked, e.g. by a racing uninstall) is reported but not an error — the
-/// service disappears at reboot regardless.
-pub fn uninstall_service() {
+/// Third-party services (FanControl's `R0FanControl`, LibreHardwareMonitor's
+/// `R0LibreHwMonitor`, etc.) are NEVER touched: stopping one would cut off
+/// whatever other software is driving the machine's fans. Only our own
+/// `SERVICE_NAME*` / `SERVICE_NAME_LEGACY` names are ours to retire.
+fn stop_foreign_winring0() {
     let mut names: Vec<&str> = vec![SERVICE_NAME, SERVICE_NAME_ALT];
     names.extend(SERVICE_NAME_LEGACY);
     unsafe {
@@ -1100,10 +1422,61 @@ pub fn uninstall_service() {
             }
             let _service = ScmGuard(service);
             let mut status: SERVICE_STATUS = std::mem::zeroed();
-            if ControlService(service, SERVICE_CONTROL_STOP, &mut status) != 0
-                && status.dwCurrentState != SERVICE_STOPPED
-            {
-                wait_service_stopped(service);
+            if ControlService(service, SERVICE_CONTROL_STOP, &mut status) != 0 {
+                eprintln!("[driver] stopped leftover service '{name}'");
+                std::thread::sleep(std::time::Duration::from_millis(2000));
+            }
+            // our own experimental leftovers — retire them for good
+            if SERVICE_NAME_LEGACY.contains(&name) {
+                DeleteService(service);
+            }
+        }
+    }
+}
+
+/// Best-effort uninstall (stop, wait for STOPPED, then delete).
+///
+/// The wait matters: `DeleteService` on a running service only marks it for
+/// deletion, and a marked-for-delete service makes the next `StartServiceW`
+/// fail with 1072 (ERROR_SERVICE_MARKED_FOR_DELETE), which the start path
+/// rightly does not tolerate. Waiting for SERVICE_STOPPED first keeps the
+/// service cleanly deletable — and a service that never reaches STOPPED is
+/// left installed rather than marked (a stopped service starts fine; a
+/// marked one is wedged until reboot). 1072 from `DeleteService` itself
+/// (already marked, e.g. by a racing uninstall) is reported but not an
+/// error — the service disappears at reboot regardless.
+pub fn uninstall_service() {
+    let mut names: Vec<&str> = vec![SERVICE_NAME, SERVICE_NAME_ALT];
+    names.extend(SERVICE_NAME_LEGACY);
+    unsafe {
+        let manager = OpenSCManagerW(std::ptr::null(), std::ptr::null(), SC_MANAGER_ALL_ACCESS);
+        if manager.is_null() {
+            return;
+        }
+        let _manager = ScmGuard(manager);
+        for name in names {
+            let name_w = to_wide(name);
+            let service = OpenServiceW(manager, name_w.as_ptr(), SERVICE_ALL_ACCESS);
+            if service.is_null() {
+                continue;
+            }
+            let _service = ScmGuard(service);
+            // Stop first — and ALWAYS wait for SERVICE_STOPPED before
+            // deleting, whatever ControlService reported: a service in
+            // STOP_PENDING (or one whose stop control is refused with 1062)
+            // is still running, and DeleteService on it only marks it
+            // pending-delete, which makes every later start fail with 1072
+            // until reboot. The wait decides, not the control call.
+            let mut status: SERVICE_STATUS = std::mem::zeroed();
+            QueryServiceStatus(service, &mut status);
+            if status.dwCurrentState != SERVICE_STOPPED {
+                let _ = ControlService(service, SERVICE_CONTROL_STOP, &mut status);
+                if wait_service_stopped(service) != SERVICE_STOPPED {
+                    eprintln!(
+                        "[driver] service '{name}' did not reach SERVICE_STOPPED — left installed instead of marking it for deletion (starts would fail with 1072 until reboot)"
+                    );
+                    continue;
+                }
             }
             if DeleteService(service) == 0 {
                 let err = last_error();
@@ -1128,8 +1501,7 @@ mod tests {
     /// every one of its 20 retries.
     #[test]
     fn hardware_lock_is_exclusive_and_released_on_drop() {
-        let first = HardwareLock::acquire();
-        assert!(first.is_some(), "first acquire must succeed");
+        let first = acquire_eventually();
 
         // exclusive: a second opener must fail while the first is held
         assert!(HardwareLock::acquire().is_none(), "a second live lock must be refused");
@@ -1138,14 +1510,40 @@ mod tests {
         // and it must become available again — install_and_open re-acquires on
         // every one of its retries, so a lock that leaks would leave every
         // later attempt unable to take ownership.
-        let second = HardwareLock::acquire();
-        assert!(second.is_some(), "the lock must be released on drop");
+        let second = acquire_eventually();
         drop(second);
         assert!(
             HardwareLock::acquire().is_some(),
             "still releasable after a second round trip"
         );
 
+    }
+
+    /// Take the lock with a bounded retry. The full suite has been observed to
+    /// hit a transient first-acquire failure exactly once, on the cold first
+    /// run of a freshly linked exe in a brand-new `target/debug/deps` (an
+    /// antivirus/indexer scan window over the newly created files); nine warm
+    /// reruns of the same suite never reproduced it. Production code never
+    /// assumes a single attempt succeeds either — `install_and_open` re-runs
+    /// this very `acquire()` on each of its 20 retries — so the test mirrors
+    /// that reality instead of asserting on one attempt. This only tolerates
+    /// *transient* refusals: a leaked lock (Drop not closing the handle) keeps
+    /// every retry failing and the test still panics, and the exclusivity
+    /// assertion above stays strict because a second opener against a held
+    /// `FILE_SHARE_NONE` lock cannot be interfered with from outside.
+    /// The window is 60 × 100 ms = 6 s: a CI runner's cold first run sits
+    /// behind Defender scanning every fresh dep exe, which has been observed
+    /// to eat more than the previous 40 × 50 ms = 2 s budget on exactly one
+    /// cold run (the same failure has never repeated warm). A real leak still
+    /// fails: every attempt errors, the full window elapses, and the panic.
+    fn acquire_eventually() -> HardwareLock {
+        for _ in 0..60 {
+            if let Some(lock) = HardwareLock::acquire() {
+                return lock;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        panic!("HardwareLock::acquire never succeeded within 6s of retries");
     }
 
     /// The PCI configuration IOCTLs and the packed bus/dev/func address must
@@ -1166,5 +1564,82 @@ mod tests {
         // out-of-range inputs clamp exactly like the C macro does
         // (device 0x20 & 0x1F == 0)
         assert_eq!(pci_address(0x12, 0x20, 0x2), 0x1202);
+    }
+
+    /// NIST FIPS 180-4 known-answer vectors. This implementation decides
+    /// whether an elevated installer may run, so a broken or mis-keyed SHA-256
+    /// must fail loudly here rather than bless (or refuse) the wrong binary.
+    #[test]
+    fn sha256_matches_nist_vectors() {
+        assert_eq!(
+            sha256_hex(b""),
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
+        assert_eq!(
+            sha256_hex(b"abc"),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+        // 56 bytes: the padding edge that spills into a second block
+        assert_eq!(
+            sha256_hex(b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"),
+            "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"
+        );
+        // 112 bytes: two full compression blocks
+        assert_eq!(
+            sha256_hex(
+                b"abcdefghbcdefghicdefghijdefghijkefghijklfghijklmghijklmnhijklmnoijklmnopjklmnopqklmnopqrlmnopqrsmnopqrstnopqrstu"
+            ),
+            "cf5b16a778af8380036ce59e7b0492370b249b11e8f07a51afac45037afee9d1"
+        );
+    }
+
+    /// The pin must be exactly the 64 lowercase hex chars `sha256sum` reports
+    /// for the real v0.3.0-era installer — one stray character (a duplicated
+    /// `f`, say) would refuse the genuine installer or bless another binary.
+    #[test]
+    fn pawnio_setup_pin_is_the_verified_64_char_hash() {
+        assert_eq!(
+            PAWNIO_SETUP_SHA256,
+            "1f519a22e47187f70a1379a48ca604981c4fcf694f4e65b734aaa74a9fba3032"
+        );
+        assert_eq!(PAWNIO_SETUP_SHA256.len(), 64);
+        assert!(
+            PAWNIO_SETUP_SHA256
+                .bytes()
+                .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')),
+            "the pin is 64 lowercase hex digits"
+        );
+    }
+
+    /// The SCM comparison must accept every binary-path form a fan-tune build
+    /// has ever registered, or an upgrade refuses its own still-registered
+    /// service and cannot start the driver at all.
+    #[test]
+    fn same_binary_path_accepts_verbatim_plain_and_quoted_forms() {
+        // what winring0_binary hands SCM today: canonicalize's verbatim form
+        let ours = std::path::Path::new(r"\\?\C:\Program Files\fan-tune\WinRing0x64.sys");
+        // the form this build itself registers (quoted verbatim)
+        assert!(same_binary_path(
+            r#""\\?\C:\Program Files\fan-tune\WinRing0x64.sys""#,
+            ours
+        ));
+        // the plain unquoted form pre-canonicalize builds registered — the
+        // upgrade case that used to be rejected byte-for-byte
+        assert!(same_binary_path(r"C:\Program Files\fan-tune\WinRing0x64.sys", ours));
+        // case and quoting drift on the same path
+        assert!(same_binary_path(
+            r#" "c:\program files\FAN-TUNE\winring0x64.sys" "#,
+            ours
+        ));
+        // verbatim UNC maps back to its written form
+        assert!(same_binary_path(
+            r"\\?\UNC\server\share\WinRing0x64.sys",
+            std::path::Path::new(r"\\server\share\WinRing0x64.sys")
+        ));
+        // a genuinely different registration stays refused
+        assert!(!same_binary_path(
+            r"C:\Program Files\FanControl\WinRing0x64.sys",
+            ours
+        ));
     }
 }

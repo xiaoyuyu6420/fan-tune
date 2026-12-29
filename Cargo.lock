@@ -1159,10 +1159,13 @@ dependencies = [
 name = "fan-tune"
 version = "0.3.0"
 dependencies = [
+ "ab_glyph",
  "eframe",
+ "egui-wgpu",
  "serde",
  "serde_json",
  "tray-icon",
+ "wgpu",
  "windows-sys 0.59.0",
 ]
 

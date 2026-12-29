@@ -6,7 +6,7 @@
 >
 > 路径更正：任务里给的 `.../Hardware/Motherboard/SuperIO/ITE/IT87XX.cs`、`.../SuperIO/Nuvoton/Nct677X.cs` 在现行 master 里不存在。GitHub tree API 全量列目录后，实际路径在 `LibreHardwareMonitorLib/Hardware/Motherboard/Lpc/` 下，文件名分别是 `IT87XX.cs`、`Nct677X.cs`。
 >
-> **行号基准要分清**：本文所有 **LHM 上游** 行号按 master @ `7da52322...`；所有 `src/...` 行号按本仓库 HEAD `41d264b69eadda195947c155ce03012fa7b52c1f`；`refs/vendor/...` 是 LHM 0.9.5 的旧副本，**不是**同一份源码（见文首复核 R6）。
+> **行号基准要分清**：本文所有 **LHM 上游** 行号按 master @ `7da52322...`；所有 `src/...` 旧行号按 v0.2.0 时期本仓库 HEAD `41d264b69eadda195947c155ce03012fa7b52c1f`（v0.3.0 已重构，见「v0.3.0 现状对照」）；`refs/vendor/...` 是 LHM 0.9.5 的旧副本，**不是**同一份源码（见文首复核 R6）。
 
 ## 抓取与校验记录
 
@@ -15,51 +15,85 @@
 - GitHub tree API `GET /repos/LibreHardwareMonitor/LibreHardwareMonitor/git/trees/master?recursive=1`：全量路径里没有 `.../SuperIO/ITE/`、`.../SuperIO/Nuvoton/`；实际是 `LibreHardwareMonitorLib/Hardware/Motherboard/Lpc/IT87XX.cs` 与 `.../Lpc/Nct677X.cs`。
 - 本地复核（2026-12-24，复核员指出后重跑）：`git rev-parse HEAD` → `41d264b69eadda195947c155ce03012fa7b52c1f`；`wc -l refs/vendor/Nct677X.cs` → `1380`；`sha256sum refs/vendor/Nct677X.cs` → `f7bc74b760fbc8935f18d686b77abb4dc56ca531b4a490cfe55cbd8d2be3cf92`；同 commit 拉取的 `Nct677X.cs`（/tmp 下）`wc -l` → `1641`、`sha256sum` → `2ebd862e7f6922721f0351f63cad5664eb6ad6713e7f4c0e7a27379e27c7b049`；`rg -n "enum Chip" src` → 无输出（exit 1）；`rg -n "NCT6687DR_REG|CF8|FAN_CFG|FAN_ENGINE" refs/vendor/Nct677X.cs` → 无输出（exit 1）。
 
-## 复核修正（2026-12-24，前置必读：与本地仓库对照后必须改）
+## 复核修正（2026-12-24，历史开工前结论；v0.3.0 已落地，见下方「v0.3.0 现状对照」）
 
-复核员指出笔记与本地 `src/` 现状有冲突。下面 6 条是本轮实查后的修正结论。**现有的 `ChipSpec` 和 `FAN_COUNT = 7` 都只是 NCT6779D..NCT6799D 的私有假设，不能直接承接 ITE / NCT668x。**
+复核员指出笔记与当时本地 `src/` 现状有冲突。下面 6 条是**开工前**的实查结论，当时 `ChipSpec` 和 `FAN_COUNT = 7` 还只是 NCT6779D..NCT6799D 的私有假设，不能直接承接 ITE / NCT668x。v0.3.0 已经按这些结论完成改造，逐条落地情况见本节末尾对照表；原文保留作为设计依据。
 
-### R1. NCT6686D 在本地识别表里被误判为 ambiguous（开工前必须改）
+### R1. NCT6686D 的旧识别表误判（v0.3.0 已修正）
 
 - **上游事实**：master `LpcIO.cs` 的 `DetectWinbondFintek()` 中，id=0xD4 的 `case 0x40:` / `case 0x41:` 只有一个结果 `Chip.NCT6686D`（`LpcIO.cs` L375-406，具体 L399-403）。
 - `Chip.NCT6796DS` 不在 0xD4 分支：它在 id=0xD8 / revision 0x02 分支，靠主板型号区分：`Model.X870E_NOVA_WIFI or Model.B650M_HDV_M_2 => Chip.NCT6796DS`，否则 `Chip.NCT6799D`（`LpcIO.cs` L431-439，具体 L437-438）。
-- **本地现状**：`src/nct.rs:192-193` 把 `0xD4/0x40`、`0xD4/0x41` 两种 `ChipMatch` 都指向 `SP_AMBIGUOUS`，注释 `// 6686D / 6796DS`；`src/nct.rs:125-140` 的 `SP_AMBIGUOUS` 文案是“与另一颗不同芯片同 id/rev”；`README.md:41`、`USAGE.zh-CN.md:281` 也把 `NCT6686D` 列为“id/revision 歧义、拒绝驱动”。
-- **结论**：这是本地旧表的误判。不改 `src/nct.rs:192-193`，NCT6686D 永远进不了 `usable` 分支。修法：把这两行改为 NCT6686D 的 spec（需要新建），并同步 `README.md:41` / `USAGE.zh-CN.md:281` 的歧义名单；`0xD8/0x02`（6799D / 6796DS）保持单独的歧义判断，不要混在一起。
+- **旧本地现状（v0.2.0 及以前）**：`src/nct.rs` 曾把 `0xD4/0x40`、`0xD4/0x41`
+  两种 `ChipMatch` 指向 `SP_AMBIGUOUS`（注释 `6686D / 6796DS`）；旧版
+  `README.md` / `USAGE.zh-CN.md` 也把 `NCT6686D` 列为“id/revision 歧义、
+  拒绝驱动”。
+- **结论（已落地）**：v0.3.0 把这两行改为 NCT6686D 的 spec，并同步了
+  `README.md` / `USAGE.zh-CN.md` 的歧义名单；`0xD8/0x02`
+  （6799D / 6796DS）仍保持单独的歧义判断。
 
-### R2. 统一接口不存在；`ChipSpec` 装不下 ITE / NCT668x
+### R2. 统一接口与 `ChipSpec`（v0.3.0 已引入 `src/chip.rs`）
 
-- 实查 `rg -n "enum Chip" src` → 无输出（exit 1）；本仓库没有统一的 `enum Chip`。现有是 `src/nct.rs:17-39` 的 `ChipSpec`、`src/nct.rs:170-197` 的 `CHIPS`、`src/nct.rs:266` 的 `pub struct Nct<D>`。
-- `ChipSpec` 只有 `name / usable / note / fans / rpm / pwm_out / pwm_cmd / mode / temps / voltages`（`src/nct.rs:17-39`），缺少：access kind（`BankedIndexedIo` / `IndexedIo` / `NuvotonEsio`，以及 ITE 的配置端口进入/退出路径）、`Controls` 长度、`_hasExtReg`、`_bankCount`、`_requiresBankSelect`、`ValidateSelectedRegister`、`voltageGain`、16-bit tach 开关。
-- `temps` 是必须带 `source_reg` 的 4 元组 `[(u16, u16, i32, u16)]`（`src/nct.rs:36`）；NCT668x 是固定温度表（`new TemperatureSourceData(null, 0x100) ...`，`Nct677X.cs:522-535`），没有 source reg，套不进这个结构。
-- 而且 `read_reg_cached()` / `write_reg_cached()`（`src/nct.rs:495-520`）把访问路径写死为写 `0x4E` 到 `port+5`、再写 bank 到 `port+6`（NCT677x 的 BankedIndexedIo）；NCT668x 的 NuvotonEsio（`base+0x04` page、`base+0x05` idx、`base+0x06` data）和 ITE 的 IndexedIo（`base+0x05/06`、没有 0x4E bank）都走不了。
-- **结论**：开工前必须先定义 `enum`（芯片/系列）+ `access kind` + 扩展字段（以及 `temps` 双形态）；否则“统一 enum”只是两个私有大类。
+- 旧实现：`rg -n "enum Chip" src` → 无输出（exit 1）；v0.2.0 只有 `src/nct.rs`
+  的 `ChipSpec` / `CHIPS` / `Nct<D>`，缺少 access kind、Controls 长度、
+  `_hasExtReg`、`_bankCount`、`_requiresBankSelect`、
+  `ValidateSelectedRegister`、`voltageGain`、16-bit tach 开关，且
+  `temps` 是必须带 `source_reg` 的 4 元组，套不进 NCT668x 的固定温度表。
+- **v0.3.0 现状**：新增 `src/chip.rs` 的 `Chip` 句柄（Nuvoton / ITE 两个变体），
+  `src/ite.rs` 的 `IteChipSpec` 与 `src/nct.rs` 的 ESIO 路径分别承载两族的
+  寄存器表和访问方式；CLI、daemon、GUI 和 `doctor` 共用 `Chip::detect`。
+  NCT668x 的固定温度表与 ITE 的 `IteOriginal` BIOS 原值结构也各自独立建模。
 
-### R3. `FAN_COUNT = 7` 是编译期常量，NCT668x 的 17 个 Fans 会越界
+### R3. 旧 `FAN_COUNT = 7` 常量与槽位扩展（v0.3.0 已改为 `ChannelSlots`）
 
-- `pub const FAN_COUNT: usize = 7`（`src/nct.rs:13`）贯穿全项目：`NctReading.fans_rpm / controls_pct` 是 `[Option<f32>; FAN_COUNT]`（`src/nct.rs:321-322`）；`read_all()` 按 `0..self.spec.fans` 下标写入（`src/nct.rs:673-703`）。
-- 其他写死处：`src/ui/mod.rs:456-462`（`[Option<f32>; 7]` / `[bool; 7]`）、`src/ui/mod.rs:1853-1856`（`[None; 7]` / `[false; 7]`）、`src/ui/mod.rs:1344-1356`；`src/control.rs:145-154`、`242-269`、`513-515`；`src/config.rs:418-424`、`458`。
-- 上游 NCT6683D/6686D/6687D 是 `Fans = new float?[17]`（`Nct677X.cs:506`；本笔记 B3），照现状 `read_all()` 会越界 panic。
-- **结论**：接 NCT668x 前必须先把 `FAN_COUNT` 策略定下来：改为 `MAX_CHANNELS` / `Vec`，或定义明确的截断规则（例如最多 8 路控制 + 17 路转速的长度分开），否则不要改 `SP_EC_SPACE` 为 `usable`。
+- 旧实现：`pub const FAN_COUNT: usize = 7` 贯穿全项目，`NctReading.fans_rpm /
+  controls_pct` 是 `[Option<f32>; FAN_COUNT]`，`read_all()` 按
+  `0..self.spec.fans` 下标写入，接 NCT668x 的 17 个 Fans 会越界 panic。
+- **v0.3.0 现状**：`NctReading` 的 `fans_rpm` / `controls_pct` 改为
+  `ChannelSlots`（至少 7 槽，最多 17 路转速 / 8 路控制），越界读返回
+  `None`，BIOS 原值存档也按 17 槽分配；ITE 侧用 `MAX_FAN_HEADERS`。
 
-### R4. 既有 BIOS 原值存档 `(u8,u8)` 装不下 ITE 的恢复状态
+### R4. BIOS 原值存档分族（v0.3.0 已按芯片族区分）
 
-- 现有 `src/nct.rs:274` 的 `initial` 是 `[Option<(u8,u8)>; FAN_COUNT]`；`OriginalsFile`（`src/nct.rs:882-890`）的 `orig` 是 `Vec<Option<(u8,u8)>>`；`set_control_raw()`（`src/nct.rs:775-788`）就保存/使用这两个字节（NCT6779D..6799D 的 `(mode, pwm_cmd)`）。
-- ITE 恢复需要：`FAN_PWM_CTRL_REG[index]`（含 bit7 自动位）、`FAN_PWM_CTRL_EXT_REG[index]`、`index < 3` 的 `FAN_MAIN_CTRL_REG (0x13)` 原 bit、以及 `_restoreDefaultFanPwmControlRequired[index]` 状态（`IT87XX.cs:600-650`、`320-342`；`RestoreDefaultFanPwmControl` 按这些还原）。
-- **结论**：沿用两字节会把 ITE 的“BIOS 原值”存错，`restore_auto` 会写坏。需要新存档结构（按芯片系列区分，并带 chip 身份/版本），且要考虑 NCT6687DR 等不同恢复流程。
+- 旧实现：`src/nct.rs` 的 `initial` 是 `[Option<(u8,u8)>; FAN_COUNT]`，
+  `OriginalsFile` 的 `orig` 是 `Vec<Option<(u8,u8)>>`——两字节装不下 ITE 的
+  `FAN_PWM_CTRL_REG`（含 bit7 自动位）、`FAN_PWM_CTRL_EXT_REG`、
+  `FAN_MAIN_CTRL_REG (0x13)` 的原 bit 与恢复状态。
+- **v0.3.0 现状**：ITE 侧用独立的 `IteOriginal`（`pwm_ctrl`、`pwm_ctrl_ext`、
+  `output_mode_enabled`）保存并写回；Nuvoton 侧用 `(mode, pwm_cmd)` 两字节。
+  两族都落盘到各自的 sidecar（`fan-tune-originals-<芯片>-<端口:04X>.json` /
+  `fan-tune-ite-originals-<芯片>-<端口:04X>.json`），并按**机器开机时间戳**
+  （`now − uptime`）校验：跨进程重启仍然有效——这正是启动自愈
+  （`restore_pending`）能把上次崩溃遗留的软件模式通道交还 BIOS 的机制；
+  真正的重启（BIOS 重新 POST）之后旧文件被忽略，首次接管重新抓取。
 
-### R5. 写入通道上限必须用 `Controls.Length`，不是 `Fans.Length`
+### R5. 写入通道上限用 `Controls.Length`，不是 `Fans.Length`（v0.3.0 已落地）
 
 - 上游 `SetControl` 对越界 `index >= Controls.Length` 直接 `throw new ArgumentOutOfRangeException`（`Nct677X.cs:693-694`；`IT87XX.cs:313-314` 同）。
-- 本笔记 A2 表里的 `Fans` 与 `Controls` 长度不同：IT8686E/IT8688E 是 `6 → 5`、IT8613E `5 → 4`、default `5 → 3`（`IT87XX.cs:118-232`，具体 `IT87XX.cs:162-167`、`169-174`、`120-125`、`226-231`）；NCT6683D/6686D/6687D 是 `17 → 8`（`Nct677X.cs:506-507`，本笔记 B3）。
-- **本地现状**：`src/nct.rs:760`、`797` 的护栏只用 `self.spec.fans`，没有 `controls` 长度；照它写会把写请求发到 LHM 都不暴露的通道。
-- **结论**：新增 `controls: usize`（或等价字段），`set_control_raw` / `restore_auto` / UI 可写通道数一律以 Controls 数封顶，Fans 只用于读数数组（并注意 R3 的 17 槽）。
+- 本笔记 A2 表里的 `Fans` 与 `Controls` 长度不同：IT8686E/IT8688E 是 `6 → 5`、IT8613E `5 → 4`、default `5 → 3`（`IT87XX.cs:118-232`）；NCT6683D/6686D/6687D 是 `17 → 8`（`Nct677X.cs:506-507`，本笔记 B3）。
+- **v0.3.0 现状**：`ChipSpec::controls` / `IteChipSpec.controls` 已就位，
+  `set_duty_pct` / `restore_auto` 及 UI 可写通道数一律以 Controls 数封顶，
+  与上游 `SetControl` 的边界一致。
 
 ### R6. 引用基准：`refs/vendor` 是 LHM 0.9.5，不是本笔记的 master
 
 - 本笔记所有 LHM 行号/逻辑基于 master @ `7da52322f125211eb1a0f2a57b09dcb73333a1b1`（`Nct677X.cs` 1641 行，sha256 `2ebd862e7f6922721f0351f63cad5664eb6ad6713e7f4c0e7a27379e27c7b049`）。
-- 本地 `refs/vendor/Nct677X.cs` 不是同一份：`src/nct.rs:4` 写明 `Register maps ported from LibreHardwareMonitor Nct677X.cs / LpcIO.cs (0.9.5)`；实查 `refs/vendor/Nct677X.cs` 1380 行、sha256 `f7bc74b760fbc8935f18d686b77abb4dc56ca531b4a490cfe55cbd8d2be3cf92`；且 `rg -n "NCT6687DR_REG|CF8|FAN_CFG|FAN_ENGINE" refs/vendor/Nct677X.cs` → 无输出（exit 1）。
+- 本地 `refs/vendor/Nct677X.cs` 仍是 LHM 0.9.5 的旧副本（1380 行、sha256 `f7bc74b760fbc8935f18d686b77abb4dc56ca531b4a490cfe55cbd8d2be3cf92`；`src/nct.rs` 的旧注释标明 0.9.5 来源），且 `rg -n "NCT6687DR_REG|CF8|FAN_CFG|FAN_ENGINE" refs/vendor/Nct677X.cs` → 无输出（exit 1）。
 - 具体差异示例：0.9.5 `refs/vendor/Nct677X.cs:69` 的 NCT6687DR `FAN_PWM_COMMAND_REG` 是 `0xBE0,0xC70,...`，master（`Nct677X.cs:112`）是 `0x8E9,0x265,...`；0.9.5 没有 master `Nct677X.cs:27-38` 的 NCT6687DR 握手常量。
 - **结论**：实现或评审引用 LHM 时必须写成 master commit `7da52322...` 的路径/行号（raw URL 带 commit），不要写成 0.9.5 / `refs/vendor` 的行号；两者不可逐条互对。要与 `refs/vendor` 对照时只对照 0.9.5 的部分并单独标注。
+
+### v0.3.0 现状对照（R1–R6 落地结果）
+
+| 条目 | 开工前判断 | v0.3.0 实际状态 |
+|---|---|---|
+| R1 | `0xD4/0x40,0x41` 误判为 ambiguous | 已识别为 NCT6686D；仅 `0xD8/0x02` 仍歧义拒绝 |
+| R2 | 无统一 `Chip` 句柄 | `src/chip.rs` 的 `Chip` 统一 Nuvoton / ITE |
+| R3 | `FAN_COUNT = 7` 越界 | `ChannelSlots` 至少 7 槽、最多 17 路转速 / 8 路控制 |
+| R4 | 两字节 `(u8,u8)` 装不下 ITE | ITE 用 `IteOriginal` 与自己的 `fan-tune-ite-originals-*.json` 落盘；Nuvoton 用 `fan-tune-originals-*.json` |
+| R5 | 护栏只看 `fans` | 写操作以 `controls` 数量封顶 |
+| R6 | `refs/vendor` 为 0.9.5 旧副本 | 仍是 0.9.5；新芯片表按 master `7da52322...` 移植，引用时勿混用 |
+
+下文所有 `src/...` 行号仍按 v0.2.0 时期的 HEAD `41d264b69eadda195947c155ce03012fa7b52c1f`，
+用来记录当时的审读位置；v0.3.0 文件结构已变，请以现行源码为准。
 
 ## 0. 文件别名（引用里的文件名 → 仓库路径）
 
@@ -205,7 +239,7 @@ if (port.RegisterPort != 0x4E || !port.TryReadWord(CHIP_ID_REGISTER, out ushort 
 
 - `SetControl(index, ...)` 在 `index >= Controls.Length` 时直接 `throw new ArgumentOutOfRangeException`（Nct677X.cs:693-694）；`IT87XX.SetControl` 同样在 `index >= Controls.Length` 时抛（IT87XX.cs:313-314）。
 - 因此**可写通道数 = Controls 数**，Fans 只用于读数。表里二者不同：IT8686E / IT8688E `Fans 6 → Controls 5`（IT87XX.cs:162-174）、IT8613E `5 → 4`（IT87XX.cs:120-125）、default `5 → 3`（IT87XX.cs:226-231）；NCT6683D/6686D/6687D 是 `Fans 17 → Controls 8`（Nct677X.cs:506-507，本笔记 B3）。
-- 本地 `src/nct.rs:760`、`797` 的护栏只用 `self.spec.fans`；照它写会越界到 LHM 都不暴露的通道（详见文首 R5）。
+- 本地 `src/nct.rs:760`、`797` 的旧护栏只用 `self.spec.fans`；v0.3.0 已改为按 `controls` 封顶（见文首 R5）。
   `来源：Nct677X.cs → SetControl() L693-694；IT87XX.cs → SetControl() L313-314、构造函数 L118-232；src/nct.rs → set_control_raw() L760、restore_auto() L797`
 
 ## A3. IT87xx 的 LDN 4、基址与 bank
@@ -318,7 +352,7 @@ API 语义：`ISuperIO.SetControl(index, null)` 表示恢复自动/default，非
    `来源：IT87XX.cs → SetControl()，L344-360`
 6. 释放 ISA 锁（L362-365）。
 
-### 恢复原值：`RestoreDefaultFanPwmControl(index)`（⚠ 本地现有 `(u8,u8)` 存档装不下 ITE，见文首 R4）
+### 恢复原值：`RestoreDefaultFanPwmControl(index)`（⚠ 旧两字节 `(u8,u8)` 存档装不下 ITE；v0.3.0 已用 `IteOriginal` 分族，见文首 R4）
 
 只有 `_restoreDefaultFanPwmControlRequired[index]` 为 true 才做（L624-650）：
 
@@ -392,7 +426,7 @@ NCT668x 走 `DetectWinbondFintek()`：先 `port.WinbondNuvotonFintekEnter()`，�
 - 这些型号的 `IsNuvotonVendor()` 直接按 `Chip is ...` 返回 true（`Nct677X.cs → IsNuvotonVendor()，L1320-1326`），所以不依赖通常的 Nuvoton vendor ID 0x5CA3（`NUVOTON_VENDOR_ID`，L25）。NCT668x 没有像 NCT679x 那样在 `DetectWinbondFintek` 里调用 `NuvotonDisableIOSpaceLock`（条件表 L488-492 不含 668x）。
 - 识别后仍走 `FindBars(); Select(WINBOND_NUVOTON_HARDWARE_MONITOR_LDN = 0x0B);` 读 0x60 的字两次（sleep 1 验证），详见 `LpcIO.cs` L462-475；`WINBOND_NUVOTON_HARDWARE_MONITOR_LDN` 常量 L933；地址合法性同 `IsInvalidRuntimeBase` L774-777。
 
-> ⚠ **本地冲突（R1）**：上表 0xD4/0x40、0xD4/0x41 在上游是**唯一**结果 `NCT6686D`（`LpcIO.cs` L399-403）；本地 `src/nct.rs:192-193` 却把这两种 `ChipMatch` 指向 `SP_AMBIGUOUS`（注释 `6686D / 6796DS`），`README.md:41` / `USAGE.zh-CN.md:281` 也列为歧义拒绝。不改这两行，NCT6686D 永远进不了可驱动分支。`NCT6796DS` 实际在 `0xD8/0x02`（`LpcIO.cs` L431-439）。详见文首 R1。
+> ⚠ **历史冲突（R1，v0.3.0 已修正）**：上表 0xD4/0x40、0xD4/0x41 在上游是**唯一**结果 `NCT6686D`（`LpcIO.cs` L399-403）；v0.2.0 的 `src/nct.rs` 曾把这两种 `ChipMatch` 指向 `SP_AMBIGUOUS`，旧 `README.md` / `USAGE.zh-CN.md` 也列为歧义拒绝。v0.3.0 已改为 NCT6686D，`0xD8/0x02`（6799D / 6796DS）仍歧义。详见文首 R1 与「v0.3.0 现状对照」。
 
 ## B2. 与 NCT677x 不同的访问路径（关键）
 
@@ -470,7 +504,7 @@ BankSelectRegister = usesNuvotonEsio ? (byte)0 : (byte)0x4E,
 
 ### 风扇（Fan）地址
 
-**NCT6683D / NCT6686D / NCT6687D**（17 个槽位，`Fans = new float?[17]`，L506；⚠ 本地 `FAN_COUNT=7` 会越界，见文首 R3）：
+**NCT6683D / NCT6686D / NCT6687D**（17 个槽位，`Fans = new float?[17]`，L506；旧 `FAN_COUNT=7` 越界问题已由 `ChannelSlots` 解决，见文首 R3）：
 
 | index | 0 | 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 | 10 | 11 | 12 | 13 | 14 | 15 | 16 |
 |---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
@@ -558,7 +592,7 @@ BankSelectRegister = usesNuvotonEsio ? (byte)0 : (byte)0x4E,
 
 ---
 
-## 附：上游寄存器层面的 7 条实现硬坑（本地仓库阻塞项另见文首 R1-R6）
+## 附：上游寄存器层面的 7 条实现硬坑（旧本地阻塞项已解决，见文首 R1-R6）
 
 1. **NCT668x 不是 NCT677x 的 bank 写法**：`base+0x04` 是 ESIO page 端口，写前轮询到 0xFF，写完用 0xFF 释放（500ms 超时强释放）；`base+0x05` index、`base+0x06` data。NCT677x 是 `base+0x05=0x4E` → `base+0x06=bank`。
 2. **ITE 有 ext 的芯片写 PWM 要先清 `FAN_PWM_CTRL_REG` 的 bit7（自动位）**：`initial & 0x7F`（IT8689E 是固定 0x7F）再写 `FAN_PWM_CTRL_EXT_REG = 0..255`；无 ext 的芯片只能 `value >> 1` 写 7 位（0..127）。

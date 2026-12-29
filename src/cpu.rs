@@ -31,6 +31,11 @@ const MSR_IA32_THERM_STATUS: u32 = 0x19C;
 const MSR_IA32_TEMPERATURE_TARGET: u32 = 0x1A2;
 /// Fallback when IA32_TEMPERATURE_TARGET is unreadable or reports 0.
 const TJMAX_FALLBACK: f32 = 100.0;
+/// Sanity ceiling for the TjMax byte (bits 16-23 of 0x1A2). Real silicon
+/// stays at or below ~110 °C; a garbage read of 0xFF (255) would push every
+/// `tjmax - readout` past the 0..=125 window in `read_therm` and silently
+/// drop ALL core temperatures — out of window means fall back, not fail.
+const TJMAX_MAX_C: f32 = 150.0;
 
 /// AMD Zen (family 17h+): SMN address of `THM_TCON_CUR_TMP`, the current
 /// temperature register of the thermalmonitor — the same constant
@@ -144,16 +149,13 @@ extern "system" {
 }
 
 /// One temperature per logical processor across ALL processor groups.
-/// Tjmax is a package-level value, read once from MSR 0x1A2 (bits 16-23) and
-/// shared by every core. Cores whose affinity pin or MSR read fails are
-/// skipped silently — no partial read is reported as an error.
+/// IA32_TEMPERATURE_TARGET (MSR 0x1A2, bits 16-23) is read on each core
+/// while the thread is pinned there: on Intel hybrid (P-core/E-core) parts
+/// Tjmax can differ between core types, so a single package-level value
+/// would misstate the temperature of every core of the other type. Cores
+/// whose affinity pin or MSR read fails are skipped silently — no partial
+/// read is reported as an error.
 fn read_intel_core_temps(driver: &Driver) -> Vec<(String, f32)> {
-    let tjmax = driver
-        .read_msr(MSR_IA32_TEMPERATURE_TARGET)
-        .map(|m| ((m >> 16) & 0xFF) as f32)
-        .filter(|v| *v > 0.0)
-        .unwrap_or(TJMAX_FALLBACK);
-
     let groups = unsafe { GetActiveProcessorGroupCount() }.max(1);
     let thread = unsafe { GetCurrentThread() };
     let mut out = Vec::new();
@@ -181,6 +183,15 @@ fn read_intel_core_temps(driver: &Driver) -> Vec<(String, f32)> {
                 lp += 1;
                 continue; // core outside this process's affinity — skip it
             }
+            // Read both MSRs while pinned to this logical processor: 0x1A2
+            // and 0x19C are per-core on hybrid Intel parts.
+            let tjmax = driver
+                .read_msr(MSR_IA32_TEMPERATURE_TARGET)
+                .map(|m| ((m >> 16) & 0xFF) as f32)
+                // out-of-window byte (0, or garbage ≥ TJMAX_MAX_C) → the
+                // fallback, never a Tjmax that discards every core temp
+                .filter(|v| *v > 0.0 && *v <= TJMAX_MAX_C)
+                .unwrap_or(TJMAX_FALLBACK);
             let temp = read_therm(driver, tjmax);
             unsafe { SetThreadGroupAffinity(thread, &previous, std::ptr::null_mut()) };
             if let Some(t) = temp {

@@ -13,10 +13,13 @@ use crate::driver::Driver;
 use crate::i18n;
 
 /// The application's channel count — the UI, the config and the control engine
-/// are built around 7 channels. The detected chip may have fewer fans: those
-/// extra channels have no hardware and their registers belong to something
-/// else, so writes above [`Nct::fan_count`] are refused (see `set_control_raw`).
+/// are built around 7 channels, while NCT668x has 8 writable controls. State
+/// arrays are sized to the larger of the two so channel 7 cannot be indexed
+/// out of bounds; channels above [`Nct::fan_count`] still have no hardware and
+/// writes there are refused (see `set_control_raw`).
 pub const FAN_COUNT: usize = 7;
+/// Largest writable control count of any supported chip (NCT668x has 8).
+pub const MAX_CONTROL_CHANNELS: usize = 8;
 
 /// Largest tachometer slot count of any supported profile (NCT668x exposes
 /// 17 fan slots while only 8 of them have a PWM control channel). The
@@ -604,9 +607,15 @@ impl Nct<Driver> {
             let _ = driver.write_io_port(reg_port, 0xAA);
 
             if bar != verify {
-                return Err(format!(
-                    "BAR verification failed: 0x{bar:04X} != 0x{verify:04X}"
-                ));
+                seen.push(format!("BAR verification failed: 0x{bar:04X} != 0x{verify:04X}"));
+                continue;
+            }
+            // The runtime window (base+4..=base+6 for ESIO, base+5/+6 for LPC)
+            // must fit in u16; otherwise port+5/+6 wraps around and hits an
+            // unrelated port. Reject and keep probing the other config port.
+            if bar > 0xFFF9 {
+                seen.push(format!("BAR out of range: 0x{bar:04X}"));
+                continue;
             }
             let port = if bar & 0x07 == 0x05 { bar & 0xFFF8 } else { bar };
             if spec.access == AccessKind::Ec {
@@ -614,17 +623,27 @@ impl Nct<Driver> {
                 // invalid window is rejected outright. This also gates the
                 // one-time constructor writes below — no probe candidate, no
                 // config-space-only probe ever reaches them.
-                if port < 0x100 || (port & 0xF007) != 0 {
-                    return Err(i18n::trf(
+                if port < 0x100 || (port & 0xF007) != 0 || port > 0xFFF9 {
+                    seen.push(i18n::trf(
                         "检测到 {} 但运行时基址非法：0x{:04X}",
                         &[&i18n::tr(spec.name), &format!("{:04X}", port)],
                     ));
+                    continue;
                 }
                 let nct = Nct { driver: driver.clone(), port, spec, initial: std::sync::Mutex::new(std::array::from_fn(|_| None)), originals_loaded: std::sync::Once::new(), io: std::sync::Arc::new(std::sync::Mutex::new(())), slow: Default::default(), originals: std::path::PathBuf::new() };
                 // id + base confirmed: the only place the NCT668x init
                 // sequence (0x180 bit7, 0x1BB..0x1BF voltage enable) runs.
                 nct.init_ec_registers();
                 return Ok(nct);
+            }
+            // LpcIO.cs:531-537 applies this same IsInvalidRuntimeBase check to
+            // every Nuvoton chip: a pseudo-BAR (0x0000, stray low bits) would
+            // make the vendor check below write bank selects to an unrelated
+            // port. (The NCT668x branch above gates its own window the same
+            // way before its one-time constructor writes.)
+            if port < 0x100 || (port & 0xF007) != 0 {
+                seen.push(format!("BAR unusable as a runtime window: 0x{bar:04X}"));
+                continue;
             }
             let nct = Nct { driver: driver.clone(), port, spec, initial: std::sync::Mutex::new(std::array::from_fn(|_| None)), originals_loaded: std::sync::Once::new(), io: std::sync::Arc::new(std::sync::Mutex::new(())), slow: Default::default(), originals: std::path::PathBuf::new() };
             if nct.vendor_ok() {
@@ -650,6 +669,9 @@ impl Nct<Driver> {
             // the same way); the list consists of classic SuperIO decode
             // ranges whose registers are read-mostly monitor registers.
             for try_port in [0x290u16, 0xA00, 0x800, 0x500, 0x250, 0xA20, 0x228, 0xFF00] {
+                if try_port > 0xFFF9 {
+                    continue; // port+5/+6 would overflow u16
+                }
                 let (idx_probe, dat_probe) = (
                     driver.read_io_port_checked(try_port + 5),
                     driver.read_io_port_checked(try_port + 6),
@@ -671,6 +693,13 @@ impl Nct<Driver> {
             // try bar2 too
             let port2 = if bar2 & 0x07 == 0x05 { bar2 & 0xFFF8 } else { bar2 };
             if port2 != port && port2 != 0 {
+                // Same runtime-window gate as the primary BAR: a pseudo-BAR2
+                // must not turn the vendor check into writes to an unrelated
+                // port.
+                if port2 < 0x100 || (port2 & 0xF007) != 0 || port2 > 0xFFF9 {
+                    seen.push(format!("BAR2 out of range: 0x{bar2:04X}"));
+                    continue;
+                }
                 let nct3 = Nct { driver, port: port2, spec, initial: std::sync::Mutex::new(std::array::from_fn(|_| None)), originals_loaded: std::sync::Once::new(), io: std::sync::Arc::new(std::sync::Mutex::new(())), slow: Default::default(), originals: std::path::PathBuf::new() };
                 if nct3.vendor_ok() {
                     return Ok(nct3);
@@ -1219,8 +1248,18 @@ impl<D: PortIo + Clone> Nct<D> {
         {
             let mut g = self.initial.lock().unwrap_or_else(|e| e.into_inner());
             if g[index].is_none() {
-                let m = self.read_reg(self.spec.mode[index]);
-                let p = self.read_reg(self.spec.pwm_cmd[index]);
+                let Some(m) = self.read_reg_cached(self.spec.mode[index], &mut None) else {
+                    return Err(i18n::trf(
+                        "读取 {} 风扇控制模式寄存器 0x{:03X} 失败",
+                        &[&i18n::tr(self.spec.name), &format!("{:03X}", self.spec.mode[index])],
+                    ));
+                };
+                let Some(p) = self.read_reg_cached(self.spec.pwm_cmd[index], &mut None) else {
+                    return Err(i18n::trf(
+                        "读取 {} 风扇 PWM 命令寄存器 0x{:03X} 失败",
+                        &[&i18n::tr(self.spec.name), &format!("{:03X}", self.spec.pwm_cmd[index])],
+                    ));
+                };
                 g[index] = Some((m, p));
                 let snapshot = *g;
                 self.persist_originals(&snapshot);
@@ -1263,8 +1302,9 @@ impl<D: PortIo + Clone> Nct<D> {
                     )
                 })?;
                 g[index] = Some((mode & (1u8 << index), cmd));
-                let snapshot = *g;
-                self.persist_originals(&snapshot);
+                // keep the lock held while persisting, so a concurrent channel
+                // cannot overwrite the sidecar with a snapshot missing this one
+                self.persist_originals(&g);
             }
         }
         let mut mode = self.read_ec_reg(mode_reg).ok_or_else(|| {
@@ -1344,17 +1384,35 @@ impl<D: PortIo + Clone> Nct<D> {
                 return false;
             }
             g[index] = None;
-            let snapshot = *g;
             // Keep the sidecar in sync, so a later process does not "restore" a
             // channel that is already back on the BIOS.
-            self.persist_originals(&snapshot);
+            self.persist_originals(&g);
             true
         } else {
             false
         }
     }
 
+    /// Startup self-heal: hand back every channel with a captured original,
+    /// same contract as `ite::Ite::restore_pending`. A crash while a channel
+    /// was in software mode leaves no BIOS-side restore trigger on NCT either,
+    /// and the daemon path has no Auto-channel loop of its own — so whatever
+    /// process comes up next finishes the hand-back from the sidecar.
+    pub fn restore_pending(&self) -> usize {
+        self.load_originals();
+        let mut healed = 0;
+        for i in 0..self.spec.controls {
+            if self.restore_auto(i) {
+                healed += 1;
+            }
+        }
+        healed
+    }
+
     pub fn set_duty_pct(&self, index: usize, pct: f32) -> Result<(), String> {
+        if !pct.is_finite() {
+            return Err(i18n::trf("非法的风扇占空比：{}", &[&pct.to_string()]));
+        }
         let duty = ((pct.clamp(0.0, 100.0) / 100.0) * 255.0).round() as u8;
         self.set_control_raw(index, duty)
     }
@@ -1363,14 +1421,26 @@ impl<D: PortIo + Clone> Nct<D> {
     /// the in-memory copy dies with the process while the chip stays in software
     /// mode, so without this file a restart (or the successor instance) could no
     /// longer hand a channel back to the BIOS.
+    /// Dual-SuperIO boards can have two Nuvoton chips, so the file name carries
+    /// the chip name and runtime base port to keep their originals apart.
     fn originals_path(&self) -> std::path::PathBuf {
         if !self.originals.as_os_str().is_empty() {
             return self.originals.clone();
         }
+        let name = format!(
+            "fan-tune-originals-{}-{:04X}.json",
+            self.spec.name, self.port
+        );
         std::env::current_exe()
             .ok()
-            .and_then(|p| p.parent().map(|d| d.join("fan-tune-originals.json")))
-            .unwrap_or_else(|| std::path::PathBuf::from("fan-tune-originals.json"))
+            .and_then(|p| p.parent().map(|d| d.join(&name)))
+            .unwrap_or_else(|| std::path::PathBuf::from(name))
+    }
+
+    /// Identity recorded in the sidecar: a file written by another chip (or
+    /// another base port on a dual-SuperIO board) must never be loaded as ours.
+    pub fn originals_identity(&self) -> String {
+        format!("{}@{:04X}", self.spec.name, self.port)
     }
 
     /// Fill cache slots that are still empty from the sidecar — exactly once
@@ -1395,6 +1465,11 @@ impl<D: PortIo + Clone> Nct<D> {
             if saved.boot != boot_stamp() {
                 return;
             }
+            // A sidecar from another chip / another SuperIO slot on the same
+            // board describes different registers: never use it as ours.
+            if saved.chip != self.originals_identity() {
+                return;
+            }
             let Ok(mut g) = self.initial.lock() else { return };
             for (i, e) in saved.orig.into_iter().enumerate().take(MAX_FAN_SLOTS) {
                 if i < g.len() && g[i].is_none() {
@@ -1407,15 +1482,30 @@ impl<D: PortIo + Clone> Nct<D> {
     fn persist_originals(&self, g: &[Option<(u8, u8)>; MAX_FAN_SLOTS]) {
         let file = OriginalsFile {
             boot: boot_stamp(),
+            chip: self.originals_identity(),
             orig: g.to_vec(),
         };
         if let Ok(text) = serde_json::to_string(&file) {
-            let _ = std::fs::write(self.originals_path(), text);
+            write_originals_atomic(&self.originals_path(), &text);
         }
     }
 }
 
-/// The captured BIOS fan registers plus the boot they were captured in.
+/// Write a sidecar file atomically: temp file next to the target, then a
+/// rename within the same directory. A plain write cut short by a crash or
+/// power loss used to leave a truncated JSON behind; the loader silently
+/// ignores that — and the next capture would then record our own software-mode
+/// registers as the "BIOS original", losing the real one for good. The worst
+/// case now is the previous complete file staying in place.
+fn write_originals_atomic(path: &std::path::Path, text: &str) {
+    let tmp = path.with_extension("json.tmp");
+    if std::fs::write(&tmp, text).is_ok() {
+        let _ = std::fs::rename(&tmp, path);
+    }
+}
+
+/// The captured BIOS fan registers plus the boot they were captured in and the
+/// chip identity they belong to.
 #[derive(serde::Serialize, serde::Deserialize)]
 struct OriginalsFile {
     /// Boot instant (unix seconds). The BIOS re-initializes the chip at POST, so
@@ -1423,6 +1513,9 @@ struct OriginalsFile {
     /// exists — and it may well be our own leftover software mode, captured
     /// after a previous run had already taken the channel over.
     boot: u64,
+    /// Chip name + runtime base port, e.g. "NCT6796D-R@0290". Prevents two
+    /// SuperIO chips on the same board from swapping each other's originals.
+    chip: String,
     orig: Vec<Option<(u8, u8)>>,
 }
 
@@ -2136,6 +2229,44 @@ mod hw_tests {
         assert_eq!(ec.get(FAM_CMD[0]), 0x33);
     }
 
+    /// The startup self-heal the daemon relies on (`Chip::restore_pending`
+    /// → `Nct::restore_pending`): a fresh instance whose predecessor crashed
+    /// with channels in software mode reads the sidecar and hands every
+    /// captured channel back, the same contract as `ite::Ite::restore_pending`.
+    #[test]
+    fn restore_pending_heals_every_captured_channel_from_the_sidecar() {
+        let ec = FakeEc::new(0x290);
+        ec.set(FAM_MODE[0], 0x81);
+        ec.set(FAM_CMD[0], 0x33);
+        ec.set(FAM_MODE[1], 0x82);
+        ec.set(FAM_CMD[1], 0x44);
+        let nct = nct_on(ec.clone(), 0x290);
+        assert!(nct.set_control_raw(0, 200).is_ok());
+        assert!(nct.set_control_raw(1, 100).is_ok());
+        let path = nct.originals_path();
+        assert!(path.exists(), "capture wrote the sidecar");
+
+        // The next process: same boot, same chip — its registers carry the
+        // leftover software mode, and the sidecar describes what the BIOS had.
+        let ec2 = FakeEc::new(0x290);
+        ec2.set(FAM_MODE[0], ec.get(FAM_MODE[0]));
+        ec2.set(FAM_CMD[0], ec.get(FAM_CMD[0]));
+        ec2.set(FAM_MODE[1], ec.get(FAM_MODE[1]));
+        ec2.set(FAM_CMD[1], ec.get(FAM_CMD[1]));
+        let mut nct2 = nct_on(ec2.clone(), 0x290);
+        nct2.originals = path.clone();
+        assert_eq!(nct2.restore_pending(), 2, "both channels handed back");
+        assert_eq!(ec2.get(FAM_MODE[0]), 0x81, "BIOS mode restored");
+        assert_eq!(ec2.get(FAM_CMD[0]), 0x33, "BIOS duty restored");
+        assert_eq!(ec2.get(FAM_MODE[1]), 0x82);
+        assert_eq!(ec2.get(FAM_CMD[1]), 0x44);
+        assert_eq!(nct2.restore_pending(), 0, "nothing left to restore");
+        let saved: OriginalsFile =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert!(saved.orig[..2].iter().all(|o| o.is_none()), "sidecar cleared");
+        let _ = std::fs::remove_file(&path);
+    }
+
     // ---------- originals sidecar cache (B2) ----------
 
     /// The sidecar is read exactly once per instance. Rewriting the file after
@@ -2153,7 +2284,16 @@ mod hw_tests {
         let path = nct.originals_path();
         let mut orig = vec![None; FAN_COUNT];
         orig[0] = Some((0x81, 0x33));
-        std::fs::write(&path, serde_json::to_string(&OriginalsFile { boot: boot_stamp(), orig }).unwrap()).unwrap();
+        std::fs::write(
+            &path,
+            serde_json::to_string(&OriginalsFile {
+                boot: boot_stamp(),
+                chip: nct.originals_identity(),
+                orig,
+            })
+            .unwrap(),
+        )
+        .unwrap();
 
         assert!(nct.set_control_raw(0, 200).is_ok());
         assert!(nct.restore_auto(0), "sidecar originals must restore ch0");
@@ -2163,7 +2303,16 @@ mod hw_tests {
         // first load these must be ignored
         let mut orig2 = vec![None; FAN_COUNT];
         orig2[1] = Some((0x55, 0x77));
-        std::fs::write(&path, serde_json::to_string(&OriginalsFile { boot: boot_stamp(), orig: orig2 }).unwrap()).unwrap();
+        std::fs::write(
+            &path,
+            serde_json::to_string(&OriginalsFile {
+                boot: boot_stamp(),
+                chip: nct.originals_identity(),
+                orig: orig2,
+            })
+            .unwrap(),
+        )
+        .unwrap();
 
         // ch1 was never captured before: live registers (0, 0) are the truth,
         // and the freshly written (0x55, 0x77) must stay unused
@@ -2175,6 +2324,80 @@ mod hw_tests {
             "the rewritten sidecar must not leak into a later capture"
         );
         let _ = std::fs::remove_file(&path);
+    }
+
+    /// A failed read of either BIOS register must refuse the override and
+    /// leave NO (0, 0) pseudo-original in memory or in the sidecar; once the
+    /// bus recovers the next attempt captures the real BIOS values.
+    #[test]
+    fn dead_read_capture_refuses_the_override_and_never_persists_zeros() {
+        let ec = FakeEc::new(0x290);
+        ec.set(FAM_MODE[0], 0x81);
+        ec.set(FAM_CMD[0], 0x33);
+        let nct = nct_on(ec.clone(), 0x290);
+        let path = nct.originals_path();
+
+        ec.dead_reads.store(true, std::sync::atomic::Ordering::Relaxed);
+        assert!(nct.set_control_raw(0, 200).is_err(), "cannot capture originals");
+        assert!(
+            nct.initial.lock().unwrap()[0].is_none(),
+            "no (0, 0) pseudo-original in memory"
+        );
+        assert!(!path.exists(), "no sidecar written on a failed capture");
+        assert_eq!(ec.get(FAM_MODE[0]), 0x81, "chip was not touched");
+        assert_eq!(ec.get(FAM_CMD[0]), 0x33);
+
+        ec.dead_reads.store(false, std::sync::atomic::Ordering::Relaxed);
+        assert!(nct.set_control_raw(0, 200).is_ok(), "retry after recovery");
+        assert!(nct.restore_auto(0));
+        assert_eq!(ec.get(FAM_MODE[0]), 0x81);
+        assert_eq!(ec.get(FAM_CMD[0]), 0x33);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// A sidecar written by a different chip (or a different SuperIO slot on
+    /// the same board) must be ignored, not used to hand back our channel.
+    #[test]
+    fn sidecar_from_another_chip_is_ignored() {
+        let ec = FakeEc::new(0x290);
+        ec.set(FAM_MODE[0], 0x81);
+        ec.set(FAM_CMD[0], 0x33);
+        let nct = nct_on(ec.clone(), 0x290);
+        let path = nct.originals_path();
+        let mut orig = vec![None; FAN_COUNT];
+        orig[0] = Some((0x55, 0x77));
+        std::fs::write(
+            &path,
+            serde_json::to_string(&OriginalsFile {
+                boot: boot_stamp(),
+                chip: "NCT6687D@0A00".to_string(),
+                orig,
+            })
+            .unwrap(),
+        )
+        .unwrap();
+        assert!(nct.set_control_raw(0, 200).is_ok());
+        assert!(nct.restore_auto(0));
+        assert_eq!(ec.get(FAM_MODE[0]), 0x81, "our own BIOS values, not the other chip's");
+        assert_eq!(ec.get(FAM_CMD[0]), 0x33);
+        let saved: OriginalsFile =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(saved.chip, nct.originals_identity());
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// Non-finite duty must be refused before any port write.
+    #[test]
+    fn set_duty_pct_rejects_non_finite_pct() {
+        let ec = FakeEc::new(0x290);
+        let nct = nct_on(ec.clone(), 0x290);
+        ec.set(FAM_MODE[0], 0x81);
+        ec.set(FAM_CMD[0], 0x33);
+        for pct in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert!(nct.set_duty_pct(0, pct).is_err(), "{pct} must be refused");
+        }
+        assert_eq!(ec.get(FAM_MODE[0]), 0x81, "no register was touched");
+        assert_eq!(ec.get(FAM_CMD[0]), 0x33);
     }
 
     // ---------- NCT668x ESIO path ----------

@@ -92,10 +92,13 @@ fn default_server_guard() -> f32 {
     85.0
 }
 
-/// serde default for `ui_scale`: 1.2 — the token type scale runs small on
-/// purpose (it is an instrument aesthetic), so the out-of-box zoom leans up.
+/// serde default for `ui_scale`: 1.0 — the zoom multiplies the OS DPI, so 1.0
+/// means "the size Windows chose". It used to default to 1.2, which on a 175 %
+/// display produced 210 % type and a logical canvas too small for the stage
+/// (the layout fell back to the cramped narrow mode); a user who wants larger
+/// text still has 1.2 / 1.4 / ... in the Appearance view.
 fn default_ui_scale() -> f32 {
-    1.2
+    1.0
 }
 
 /// serde default for `ema_alpha`: 1.0 = no filtering.
@@ -491,7 +494,14 @@ impl AppConfig {
         std::fs::write(&tmp, text)
             .map_err(|e| i18n::trf("写入 {} 失败：{}", &[&tmp.display(), &e]))?;
         if path.exists() {
-            let _ = std::fs::copy(&path, path.with_extension("json.bak"));
+            let bak = path.with_extension("json.bak");
+            std::fs::copy(&path, &bak).map_err(|e| {
+                i18n::trf("备份 {} 到 {} 失败：{}（已保留原配置，未覆盖）", &[
+                    &path.display(),
+                    &bak.display(),
+                    &e,
+                ])
+            })?;
         }
         std::fs::rename(&tmp, &path)
             .map_err(|e| i18n::trf("替换 {} 失败：{}", &[&path.display(), &e]))
@@ -638,7 +648,7 @@ mod tests {
         assert_eq!(ex_cfg.channels.len(), 7);
         assert_eq!(ex_cfg.channels[0].label, "机箱扇");
         assert_eq!(ex_cfg.channels[1].label, "280冷排");
-        assert_eq!(ex_cfg.channels[5].label, "水泵");
+        assert_eq!(ex_cfg.channels[5].label, "");
         assert!(ex_cfg.channels[2].label.is_empty());
     }
 
