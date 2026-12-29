@@ -222,8 +222,38 @@ pub const PAPER: Tokens = Tokens {
     dark: false,
 };
 
+/// ARCHIVE — the original fan-tune palette: warm grey, one orange accent.
+/// Restored from upstream v0.3.0 (`ARCHIVE_DARK`) and made the default, so
+/// the app opens looking like the project it came from.
+pub const ARCHIVE: Tokens = Tokens {
+    bg: hex(0x0B0B0B),
+    panel: hex(0x171716),
+    panel_hi: hex(0x1E1E1D),
+    case: hex(0x212120),
+    case_hi: hex(0x31312F),
+    well: hex(0x151514),
+    fg: hex(0xF2F0EA),
+    fg_soft: hex(0xC9C7C2),
+    muted: hex(0x9E9C97),
+    mark: hex(0x96958F),
+    line_dim: hex(0x84837F),
+    line_faint: hex(0x454543),
+    hair: hex(0x4A4A48),
+    highlight: hex(0x3B3A37),
+    accent: hex(0xFF7A01),
+    silver: hex(0xFFC48A),
+    on_accent: hex(0x0B0B0B),
+    warn: hex(0xFF7A01),
+    hot: hex(0xFF5D52),
+    core_glow: hex(0x2A1A0C),
+    core_edge: hex(0x0B0B0B),
+    hero: hex(0xFFFAF2),
+    dark: true,
+};
+
 /// Every theme the user can pick, in presentation order.
-pub static THEMES: [Theme; 5] = [
+pub static THEMES: [Theme; 6] = [
+    Theme { id: "archive", name: "原版 · 橙", tokens: ARCHIVE },
     Theme { id: "core", name: "银蓝 · 仪器", tokens: CORE_DARK },
     Theme { id: "graphite", name: "石墨 · 中性", tokens: GRAPHITE },
     Theme { id: "ember", name: "炭火 · 暖调", tokens: EMBER },
@@ -1239,9 +1269,21 @@ mod tests {
     }
 
     #[test]
-    fn core_dark_invariant_holds() {
+    fn archive_theme_is_the_default() {
         let tk = t();
-        assert_eq!(tk, CORE_DARK);
+        assert_eq!(tk, ARCHIVE);
+        assert_eq!(tk.bg, hex(0x0B0B0B));
+        assert_eq!(tk.panel, hex(0x171716));
+        assert_eq!(tk.case, hex(0x212120));
+        assert_eq!(tk.case_hi, hex(0x31312F));
+        assert_eq!(tk.accent, hex(0xFF7A01));
+        assert_eq!(tk.warn, hex(0xFF7A01));
+        assert_eq!(tk.hot, hex(0xFF5D52));
+    }
+
+    #[test]
+    fn core_dark_palette_is_unchanged() {
+        let tk = CORE_DARK;
         assert_eq!(tk.bg, hex(0x08090B));
         assert_eq!(tk.panel, hex(0x0D0F12));
         assert_eq!(tk.case, hex(0x12161B));

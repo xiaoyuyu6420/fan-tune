@@ -6050,6 +6050,7 @@ mod tests {
             ("src/rgb/profile.rs", "board: \"铭瑄 B760M", "factory profile content"),
             // Theme display names are const table data; the appearance panel
             // wraps them with i18n::tr when it renders the picker.
+            ("src/ui/theme.rs", "name: \"原版 · 橙\"", "Theme display key, translated at use site"),
             ("src/ui/theme.rs", "name: \"银蓝 · 仪器\"", "Theme display key, translated at use site"),
             ("src/ui/theme.rs", "name: \"石墨 · 中性\"", "Theme display key, translated at use site"),
             ("src/ui/theme.rs", "name: \"炭火 · 暖调\"", "Theme display key, translated at use site"),
